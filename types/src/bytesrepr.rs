@@ -26,6 +26,9 @@ use num_rational::Ratio;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "std")]
+use crate::{DESERIALIZATION_STACK_RED_ZONE, DESERIALIZATION_STACK_SEGMENT_SIZE};
+
 pub use bytes::Bytes;
 
 /// The number of bytes in a serialized `()`.
@@ -236,10 +239,11 @@ pub fn serialize(t: impl ToBytes) -> Result<Vec<u8>, Error> {
 
 #[cfg(feature = "std")]
 fn maybe_grow_deserialization_stack<R>(f: impl FnOnce() -> R) -> R {
-    const RED_ZONE: usize = 64 * 1024;
-    const STACK_SIZE: usize = 2 * 1024 * 1024;
-
-    stacker::maybe_grow(RED_ZONE, STACK_SIZE, f)
+    stacker::maybe_grow(
+        DESERIALIZATION_STACK_RED_ZONE,
+        DESERIALIZATION_STACK_SEGMENT_SIZE,
+        f,
+    )
 }
 
 #[cfg(not(feature = "std"))]

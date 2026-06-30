@@ -10,6 +10,8 @@ use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio_serde::{Deserializer, Serializer};
 
+use crate::utils::stacked_serde::deserialize_with_stack;
+
 /// msgpack encoder/decoder for messages.
 #[derive(Debug)]
 pub struct MessagePackFormat;
@@ -39,8 +41,8 @@ where
     #[inline]
     fn deserialize(self: Pin<&mut Self>, src: &BytesMut) -> Result<M, Self::Error> {
         let mut deserializer = rmp_serde::Deserializer::from_read_ref(src);
-        let deserializer = serde_stacker::Deserializer::new(&mut deserializer);
-        M::deserialize(deserializer).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        deserialize_with_stack(&mut deserializer)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 
