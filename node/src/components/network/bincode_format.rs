@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio_serde::{Deserializer, Serializer};
 
 use super::Message;
+use crate::utils::stacked_serde::StackedDeserialize;
 
 /// bincode encoder/decoder for messages.
 #[allow(clippy::type_complexity)]
@@ -86,7 +87,7 @@ where
     #[inline]
     fn deserialize(self: Pin<&mut Self>, src: &BytesMut) -> Result<Message<P>, Self::Error> {
         self.0
-            .deserialize(src)
+            .deserialize_seed(StackedDeserialize::<Message<P>>::new(), src)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }

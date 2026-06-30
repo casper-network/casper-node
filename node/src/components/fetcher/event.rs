@@ -1,5 +1,6 @@
 use std::fmt::{self, Debug, Display, Formatter};
 
+use bincode::Options;
 use serde::Serialize;
 use tracing::error;
 
@@ -9,7 +10,7 @@ use super::{FetchItem, FetchResponder, FetchResponse};
 use crate::{
     effect::{announcements::TransactionAcceptorAnnouncement, requests::FetcherRequest},
     types::NodeId,
-    utils::Source,
+    utils::{stacked_serde::StackedDeserialize, Source},
 };
 
 /// `Fetcher` events.
@@ -45,7 +46,14 @@ impl<T: FetchItem> Event<T> {
         peer: NodeId,
         serialized_item: &[u8],
     ) -> Option<Self> {
-        match bincode::deserialize::<FetchResponse<T, T::Id>>(serialized_item) {
+        let response = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .deserialize_seed(
+                StackedDeserialize::<FetchResponse<T, T::Id>>::new(),
+                serialized_item,
+            );
+        match response {
             Ok(FetchResponse::Fetched(item)) => Some(Event::GotRemotely {
                 item: Box::new(item),
                 source: Source::Peer(peer),
