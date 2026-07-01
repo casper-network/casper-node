@@ -142,12 +142,19 @@ impl<T: FetchItem> Display for Event<T> {
 #[cfg(test)]
 mod tests {
     use casper_types::{
-        bytesrepr::Bytes, CLType, CLValue, Deploy, DeployHash, DeployHeader, Digest,
-        ExecutableDeployItem, PublicKey, RuntimeArgs, TimeDiff, Timestamp,
+        bytesrepr::Bytes,
+        execution::{
+            execution_result_v1::{ExecutionEffect, TransformKindV1, TransformV1},
+            ExecutionResult, ExecutionResultV1,
+        },
+        BlockHash, CLType, CLValue, Deploy, DeployHash, DeployHeader, Digest, ExecutableDeployItem,
+        PublicKey, RuntimeArgs, TimeDiff, Timestamp, U512,
     };
 
     use super::*;
-    use crate::types::{LegacyDeploy, NodeId};
+    use crate::types::{
+        BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId, LegacyDeploy, NodeId,
+    };
 
     fn nested_option_cl_type(depth: usize) -> CLType {
         let mut cl_type = CLType::Bool;
@@ -191,6 +198,31 @@ mod tests {
         bincode::serialize(&response).expect("should serialize fetch response")
     }
 
+    fn serialized_block_execution_results_response_with_cl_type_depth(depth: usize) -> Vec<u8> {
+        let cl_value = CLValue::from_components(nested_option_cl_type(depth), Vec::new());
+        let execution_result = ExecutionResult::V1(ExecutionResultV1::Success {
+            effect: ExecutionEffect {
+                operations: Vec::new(),
+                transforms: vec![TransformV1 {
+                    key: "fetch-response-regression".to_string(),
+                    transform: TransformKindV1::WriteCLValue(cl_value),
+                }],
+            },
+            transfers: Vec::new(),
+            cost: U512::from(0),
+        });
+        let block_execution_results = BlockExecutionResultsOrChunk::new(
+            BlockHash::new(Digest::hash(b"block-execution-results-regression")),
+            0,
+            vec![execution_result],
+        )
+        .expect("should construct block execution results");
+        let response: FetchResponse<BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId> =
+            FetchResponse::Fetched(block_execution_results);
+
+        bincode::serialize(&response).expect("should serialize fetch response")
+    }
+
     #[test]
     fn rejects_legacy_deploy_fetch_response_with_overdeep_cl_type() {
         let serialized_item = serialized_legacy_deploy_response_with_cl_type_depth(64);
@@ -205,6 +237,23 @@ mod tests {
         assert!(
             event.is_none(),
             "over-depth CLType in a peer fetch response should be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_block_execution_results_fetch_response_with_overdeep_cl_type() {
+        let serialized_item = serialized_block_execution_results_response_with_cl_type_depth(64);
+        let mut rng = crate::new_rng();
+        let peer = NodeId::random(&mut rng);
+
+        let event = Event::<BlockExecutionResultsOrChunk>::from_get_response_serialized_item(
+            peer,
+            serialized_item.as_slice(),
+        );
+
+        assert!(
+            event.is_none(),
+            "over-depth CLType in a block execution results fetch response should be rejected"
         );
     }
 }
