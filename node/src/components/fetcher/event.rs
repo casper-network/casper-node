@@ -1,5 +1,6 @@
 use std::fmt::{self, Debug, Display, Formatter};
 
+use bincode::Options;
 use serde::Serialize;
 use tracing::error;
 
@@ -9,7 +10,7 @@ use super::{FetchItem, FetchResponder, FetchResponse};
 use crate::{
     effect::{announcements::TransactionAcceptorAnnouncement, requests::FetcherRequest},
     types::NodeId,
-    utils::Source,
+    utils::{stacked_serde::StackedDeserialize, Source},
 };
 
 /// `Fetcher` events.
@@ -45,7 +46,14 @@ impl<T: FetchItem> Event<T> {
         peer: NodeId,
         serialized_item: &[u8],
     ) -> Option<Self> {
-        match bincode::deserialize::<FetchResponse<T, T::Id>>(serialized_item) {
+        let response = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .deserialize_seed(
+                StackedDeserialize::<FetchResponse<T, T::Id>>::new(),
+                serialized_item,
+            );
+        match response {
             Ok(FetchResponse::Fetched(item)) => Some(Event::GotRemotely {
                 item: Box::new(item),
                 source: Source::Peer(peer),
@@ -128,5 +136,75 @@ impl<T: FetchItem> Display for Event<T> {
                 write!(formatter, "item {} was put to storage", item.fetch_id())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use casper_types::{
+        bytesrepr::Bytes, CLType, CLValue, Deploy, DeployHash, DeployHeader, Digest,
+        ExecutableDeployItem, PublicKey, RuntimeArgs, TimeDiff, Timestamp,
+    };
+
+    use super::*;
+    use crate::types::{LegacyDeploy, NodeId};
+
+    fn nested_option_cl_type(depth: usize) -> CLType {
+        let mut cl_type = CLType::Bool;
+        for _ in 0..depth {
+            cl_type = CLType::Option(Box::new(cl_type));
+        }
+        cl_type
+    }
+
+    fn serialized_legacy_deploy_response_with_cl_type_depth(depth: usize) -> Vec<u8> {
+        let cl_value = CLValue::from_components(nested_option_cl_type(depth), Vec::new());
+        let mut args = RuntimeArgs::new();
+        args.insert_cl_value("x", cl_value);
+
+        let session = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args,
+        };
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: RuntimeArgs::new(),
+        };
+        let header = DeployHeader::new(
+            PublicKey::System,
+            Timestamp::now(),
+            TimeDiff::from_seconds(3600),
+            1,
+            Digest::hash(b"fetch-response-regression-body"),
+            Vec::new(),
+            "casper-net-1".to_string(),
+        );
+        let deploy = Deploy::new(
+            DeployHash::new(Digest::hash(b"fetch-response-regression")),
+            header,
+            payment,
+            session,
+        );
+        let response: FetchResponse<LegacyDeploy, DeployHash> =
+            FetchResponse::Fetched(LegacyDeploy::from(deploy));
+
+        bincode::serialize(&response).expect("should serialize fetch response")
+    }
+
+    #[test]
+    fn rejects_legacy_deploy_fetch_response_with_overdeep_cl_type() {
+        let serialized_item = serialized_legacy_deploy_response_with_cl_type_depth(64);
+        let mut rng = crate::new_rng();
+        let peer = NodeId::random(&mut rng);
+
+        let event = Event::<LegacyDeploy>::from_get_response_serialized_item(
+            peer,
+            serialized_item.as_slice(),
+        );
+
+        assert!(
+            event.is_none(),
+            "over-depth CLType in a peer fetch response should be rejected"
+        );
     }
 }

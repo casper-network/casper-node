@@ -26,6 +26,9 @@ use num_rational::Ratio;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "std")]
+use crate::{DESERIALIZATION_STACK_RED_ZONE, DESERIALIZATION_STACK_SEGMENT_SIZE};
+
 pub use bytes::Bytes;
 
 /// The number of bytes in a serialized `()`.
@@ -204,12 +207,14 @@ impl StdError for Error {}
 /// Returns an error if the bytes cannot be deserialized into `T` or if not all of the input bytes
 /// are consumed in the operation.
 pub fn deserialize<T: FromBytes>(bytes: Vec<u8>) -> Result<T, Error> {
-    let (t, remainder) = T::from_bytes(&bytes)?;
-    if remainder.is_empty() {
-        Ok(t)
-    } else {
-        Err(Error::LeftOverBytes)
-    }
+    maybe_grow_deserialization_stack(|| {
+        let (t, remainder) = T::from_bytes(&bytes)?;
+        if remainder.is_empty() {
+            Ok(t)
+        } else {
+            Err(Error::LeftOverBytes)
+        }
+    })
 }
 
 /// Deserializes a slice of bytes into an instance of `T`.
@@ -217,17 +222,33 @@ pub fn deserialize<T: FromBytes>(bytes: Vec<u8>) -> Result<T, Error> {
 /// Returns an error if the bytes cannot be deserialized into `T` or if not all of the input bytes
 /// are consumed in the operation.
 pub fn deserialize_from_slice<I: AsRef<[u8]>, O: FromBytes>(bytes: I) -> Result<O, Error> {
-    let (t, remainder) = O::from_bytes(bytes.as_ref())?;
-    if remainder.is_empty() {
-        Ok(t)
-    } else {
-        Err(Error::LeftOverBytes)
-    }
+    maybe_grow_deserialization_stack(|| {
+        let (t, remainder) = O::from_bytes(bytes.as_ref())?;
+        if remainder.is_empty() {
+            Ok(t)
+        } else {
+            Err(Error::LeftOverBytes)
+        }
+    })
 }
 
 /// Serializes `t` into a `Vec<u8>`.
 pub fn serialize(t: impl ToBytes) -> Result<Vec<u8>, Error> {
     t.into_bytes()
+}
+
+#[cfg(feature = "std")]
+fn maybe_grow_deserialization_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(
+        DESERIALIZATION_STACK_RED_ZONE,
+        DESERIALIZATION_STACK_SEGMENT_SIZE,
+        f,
+    )
+}
+
+#[cfg(not(feature = "std"))]
+fn maybe_grow_deserialization_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Safely splits the slice at the given point.
