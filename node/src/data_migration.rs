@@ -11,7 +11,8 @@ use casper_types::{
 use crate::{
     reactor::main_reactor::Config,
     utils::{
-        chain_specification::error::Error as LoadChainspecError, LoadError, Loadable, WithDir,
+        chain_specification::error::Error as LoadChainspecError,
+        stacked_serde::deserialize_bincode_with_stack, LoadError, Loadable, WithDir,
     },
 };
 
@@ -108,7 +109,8 @@ fn do_read_post_migration_info(
         error,
     })?;
     let signed_info: SignedPostMigrationInfo =
-        bincode::deserialize(&serialized_signed_info).map_err(Error::DeserializeStateHashInfo)?;
+        deserialize_bincode_with_stack(&serialized_signed_info)
+            .map_err(Error::DeserializeStateHashInfo)?;
 
     // Validate the signature.
     crypto::verify(
@@ -119,7 +121,7 @@ fn do_read_post_migration_info(
     .map_err(|_| Error::InvalidSignatureOfStateHashInfo)?;
 
     // Deserialize the info.
-    let info: PostMigrationInfo = bincode::deserialize(&signed_info.serialized_info)
+    let info: PostMigrationInfo = deserialize_bincode_with_stack(&signed_info.serialized_info)
         .map_err(Error::DeserializeStateHashInfo)?;
 
     if info.protocol_version == protocol_version {

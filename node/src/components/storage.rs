@@ -95,7 +95,7 @@ use crate::{
         ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap, SyncLeapIdentifier,
         TransactionHeader, VariantMismatch,
     },
-    utils::{display_error, WithDir},
+    utils::{display_error, stacked_serde::deserialize_bincode_with_stack, WithDir},
 };
 
 use crate::types::transaction::ProposedTransaction;
@@ -2090,7 +2090,7 @@ fn decode_item_id<T>(raw: &[u8]) -> Result<T::Id, GetRequestError>
 where
     T: FetchItem,
 {
-    bincode::deserialize(raw).map_err(GetRequestError::MalformedIncomingItemId)
+    deserialize_bincode_with_stack(raw).map_err(GetRequestError::MalformedIncomingItemId)
 }
 
 fn should_move_storage_files_to_network_subdir(

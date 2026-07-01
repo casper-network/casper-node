@@ -66,6 +66,7 @@ use crate::{
         BlockPayload, ExecutableBlock, FinalizedBlock, InternalEraReport, MetaBlockState,
         TrieOrChunk, TrieOrChunkId,
     },
+    utils::stacked_serde::deserialize_bincode_with_stack,
     NodeRng,
 };
 pub(crate) use config::Config;
@@ -802,7 +803,7 @@ impl ContractRuntime {
         serialized_id: &[u8],
     ) -> Result<FetchResponse<TrieOrChunk, TrieOrChunkId>, ContractRuntimeError> {
         trace!(?serialized_id, "get_trie");
-        let trie_or_chunk_id: TrieOrChunkId = bincode::deserialize(serialized_id)?;
+        let trie_or_chunk_id: TrieOrChunkId = deserialize_bincode_with_stack(serialized_id)?;
         let data_access_layer = Arc::clone(&self.data_access_layer);
         let maybe_trie = {
             let start = Instant::now();
