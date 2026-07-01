@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use bincode::Options;
 use casper_types::{DESERIALIZATION_STACK_RED_ZONE, DESERIALIZATION_STACK_SEGMENT_SIZE};
 use serde::{
     de::{DeserializeSeed, Deserializer},
@@ -30,6 +31,17 @@ where
         red_zone: DESERIALIZATION_STACK_RED_ZONE,
         stack_size: DESERIALIZATION_STACK_SEGMENT_SIZE,
     })
+}
+
+/// Deserializes with the same bincode options as `bincode::deserialize`, under `serde_stacker`.
+pub(crate) fn deserialize_bincode_with_stack<'de, T>(bytes: &'de [u8]) -> bincode::Result<T>
+where
+    T: Deserialize<'de>,
+{
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .deserialize_seed(StackedDeserialize::<T>::new(), bytes)
 }
 
 impl<'de, T> DeserializeSeed<'de> for StackedDeserialize<T>

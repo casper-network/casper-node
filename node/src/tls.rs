@@ -55,6 +55,8 @@ use rand::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::utils::stacked_serde::deserialize_bincode_with_stack;
+
 // This is inside a private module so that the generated `BigArray` does not form part of this
 // crate's public API, and hence also doesn't appear in the rustdocs.
 mod big_array {
@@ -815,7 +817,7 @@ where
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         // Decode the data here, even if it is expensive.
-        match bincode::deserialize::<T>(self.data.as_slice()) {
+        match deserialize_bincode_with_stack::<T>(self.data.as_slice()) {
             Ok(item) => write!(f, "signed[{}]<{} bytes>", self.signature, item),
             Err(_err) => write!(f, "signed[{}]<CORRUPT>", self.signature),
         }

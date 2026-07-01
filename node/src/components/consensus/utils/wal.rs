@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
+use crate::utils::stacked_serde::deserialize_bincode_with_stack;
+
 pub(crate) trait WalEntry: Serialize + for<'de> Deserialize<'de> {}
 
 /// A Write-Ahead Log to store every message on disk when we add it to the protocol state.
@@ -136,7 +138,8 @@ impl<E: WalEntry> ReadWal<E> {
         }
 
         // Deserialize and return the entry.
-        let entry = bincode::deserialize(&entry_buf).map_err(ReadWalError::CouldNotDeserialize)?;
+        let entry = deserialize_bincode_with_stack(&entry_buf)
+            .map_err(ReadWalError::CouldNotDeserialize)?;
         Ok(Some(entry))
     }
 

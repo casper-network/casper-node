@@ -64,6 +64,7 @@ use crate::{
         create_single_block_rewarded_signatures, BlockWithMetadata, ExecutableBlock,
         FinalizedBlock, InternalEraReport, MetaBlockState, NodeId, ValidatorMatrix,
     },
+    utils::stacked_serde::deserialize_bincode_with_stack,
     NodeRng,
 };
 
@@ -1361,7 +1362,7 @@ impl SerializedMessage {
     where
         T: ConsensusNetworkMessage + DeserializeOwned,
     {
-        bincode::deserialize(&self.0)
+        deserialize_bincode_with_stack(&self.0)
     }
 
     /// Returns the inner raw bytes.

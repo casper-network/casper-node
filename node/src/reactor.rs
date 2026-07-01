@@ -91,7 +91,9 @@ use crate::{
         NodeId, SyncLeap, TransactionProvenance, TrieOrChunk,
     },
     unregister_metric,
-    utils::{self, SharedFlag, Source, WeightedRoundRobin},
+    utils::{
+        self, stacked_serde::deserialize_bincode_with_stack, SharedFlag, Source, WeightedRoundRobin,
+    },
     NodeRng, TERMINATION_REQUESTED,
 };
 use casper_storage::block_store::types::ApprovalsHashes;
@@ -1050,9 +1052,10 @@ where
             serialized_item,
         ),
         NetResponse::ProposedTransaction(ref serialized_item) => {
-            match bincode::deserialize::<fetcher::FetchResponse<ProposedTransaction, TransactionId>>(
-                serialized_item,
-            ) {
+            match deserialize_bincode_with_stack::<
+                fetcher::FetchResponse<ProposedTransaction, TransactionId>,
+            >(serialized_item)
+            {
                 Ok(fetcher::FetchResponse::Fetched(item)) => {
                     let transaction = item.transaction().clone();
                     let acceptor_event = transaction_acceptor::Event::Accept {
@@ -1125,5 +1128,73 @@ where
                 serialized_item,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use casper_types::{
+        bytesrepr::Bytes, CLType, CLValue, Deploy, DeployHash, DeployHeader, Digest,
+        ExecutableDeployItem, PublicKey, RuntimeArgs, TimeDiff, Timestamp, Transaction,
+    };
+
+    use super::*;
+
+    fn nested_option_cl_type(depth: usize) -> CLType {
+        let mut cl_type = CLType::Bool;
+        for _ in 0..depth {
+            cl_type = CLType::Option(Box::new(cl_type));
+        }
+        cl_type
+    }
+
+    fn transaction_with_cl_type_depth(depth: usize) -> Transaction {
+        let cl_value = CLValue::from_components(nested_option_cl_type(depth), Vec::new());
+        let mut args = RuntimeArgs::new();
+        args.insert_cl_value("x", cl_value);
+
+        let session = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args,
+        };
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: RuntimeArgs::new(),
+        };
+        let header = DeployHeader::new(
+            PublicKey::System,
+            Timestamp::now(),
+            TimeDiff::from_seconds(3600),
+            1,
+            Digest::hash(b"proposed-transaction-regression-body"),
+            Vec::new(),
+            "casper-net-1".to_string(),
+        );
+        let deploy = Deploy::new(
+            DeployHash::new(Digest::hash(b"proposed-transaction-regression")),
+            header,
+            payment,
+            session,
+        );
+
+        Transaction::Deploy(deploy)
+    }
+
+    #[test]
+    fn rejects_proposed_transaction_fetch_response_with_overdeep_cl_type() {
+        let transaction = transaction_with_cl_type_depth(64);
+        let response: fetcher::FetchResponse<ProposedTransaction, TransactionId> =
+            fetcher::FetchResponse::Fetched(ProposedTransaction::new(transaction));
+        let serialized_item = bincode::serialize(&response).expect("should serialize response");
+
+        // Mirrors the current special ProposedTransaction branch in `handle_get_response`.
+        let result = deserialize_bincode_with_stack::<
+            fetcher::FetchResponse<ProposedTransaction, TransactionId>,
+        >(&serialized_item);
+
+        assert!(
+            result.is_err(),
+            "over-depth CLType in a proposed transaction fetch response should be rejected"
+        );
     }
 }
