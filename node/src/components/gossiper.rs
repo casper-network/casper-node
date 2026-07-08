@@ -6,6 +6,10 @@ mod gossip_item;
 mod gossip_table;
 mod item_provider;
 mod message;
+#[cfg(test)]
+mod message_injection_tests;
+#[cfg(test)]
+mod message_injector;
 mod metrics;
 mod provider_impls;
 mod tests;

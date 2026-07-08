@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::{BTreeMap, HashMap},
     fmt::Debug,
-    ops::Range,
+    ops::{Mul, Range},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -36,7 +36,7 @@ use casper_storage::{
     },
     global_state::state::{lmdb::LmdbGlobalState, CommitProvider, StateProvider},
 };
-use casper_types::{BlockHash, Chainspec, Digest, EraId, Gas, Key, ProtocolUpgradeConfig};
+use casper_types::{BlockHash, Chainspec, Digest, EraId, Gas, Key, ProtocolUpgradeConfig, U512};
 
 /// Maximum number of resource intensive tasks that can be run in parallel.
 ///
@@ -172,29 +172,32 @@ pub(super) async fn exec_or_requeue<REv>(
                     Ratio::new(total_size_of_transactions * 100, max_block_size).to_integer()
                 };
                 let gas_utilization: u64 = {
-                    let total_gas_limit: u64 = executable_block
+                    let total_gas_limit: U512 = executable_block
                         .transactions
                         .iter()
                         .map(|transaction| {
                             match transaction_hash_to_lane_id.get(&transaction.hash()) {
                                 Some(lane_id) => {
                                     match &transaction.gas_limit(&chainspec, *lane_id) {
-                                        Ok(gas_limit) => gas_limit.value().as_u64(),
+                                        Ok(gas_limit) => gas_limit.value(),
                                         Err(_) => {
                                             warn!("Unable to determine gas limit");
-                                            0u64
+                                            U512::zero()
                                         }
                                     }
                                 }
                                 None => {
                                     warn!("Unable to determine gas limit");
-                                    0u64
+                                    U512::zero()
                                 }
                             }
                         })
                         .sum();
-
-                    Ratio::new(total_gas_limit * 100, block_gas_limit).to_integer()
+                    (total_gas_limit.mul(U512::from(100)))
+                        .try_into()
+                        .map(|tgl| Ratio::new(tgl, block_gas_limit))
+                        .unwrap_or(Ratio::new(100, 1))
+                        .to_integer()
                 };
 
                 let slot_utilization = Ratio::new(

@@ -56,6 +56,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, OpenOptions},
     io::ErrorKind,
+    ops::Mul,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1103,11 +1104,13 @@ impl Storage {
                         ExecutionResult::V2(v2_result) => v2_result.limit.value(),
                     })
                     .sum();
-
-                let consumed: u64 = total_gas_limit.as_u64();
                 let block_gas_limit = transaction_config.block_gas_limit;
-
-                Ratio::new(consumed * 100u64, block_gas_limit).to_integer()
+                total_gas_limit
+                    .mul(U512::from(100u64))
+                    .try_into()
+                    .map(|tgl| Ratio::new(tgl, block_gas_limit))
+                    .unwrap_or(Ratio::new(100, 1))
+                    .to_integer()
             };
             debug!("Gas utilization at {total_gas_utilization}");
 
