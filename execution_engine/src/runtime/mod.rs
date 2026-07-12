@@ -975,6 +975,16 @@ where
 
                 let purse: URef =
                     Self::get_named_argument(runtime_args, handle_payment::ARG_PURSE)?;
+
+                if let Some(uref) =
+                    runtime.purse_by_key(Key::Account(PublicKey::System.to_account_hash()), 0)
+                {
+                    // not permitted to set the system purse as the refund purse
+                    if purse.addr() == uref.addr() {
+                        Err(Self::reverter(ApiError::PermissionDenied))?;
+                    }
+                }
+
                 runtime.set_refund_purse(purse).map_err(Self::reverter)?;
                 CLValue::from_t(()).map_err(Self::reverter)
             })(),
@@ -3710,6 +3720,25 @@ where
     ) -> Result<TransferResult, ExecError> {
         let source = self.context.get_main_purse()?;
         self.transfer_from_purse_to_account_hash(source, target, amount, id)
+    }
+
+    fn purse_by_key(&mut self, key: Key, mut depth: u8) -> Option<URef> {
+        let _scoped_host_function_flag = self.host_function_flag.enter_host_function_scope();
+        depth += 1;
+        if depth > 1 {
+            return None;
+        }
+        match self.context.read_gs(&key) {
+            Ok(Some(StoredValue::Account(account))) => Some(account.main_purse()),
+            Ok(Some(StoredValue::AddressableEntity(entity))) => Some(entity.main_purse()),
+            Ok(Some(StoredValue::CLValue(entity_key_value))) => {
+                match CLValue::into_t::<Key>(entity_key_value) {
+                    Ok(key) => self.purse_by_key(key, depth),
+                    Err(_) => None,
+                }
+            }
+            Ok(Some(_)) | Ok(None) | Err(_) => None,
+        }
     }
 
     /// Transfers `amount` of motes from `source` purse to `target` account's main purse.

@@ -54,6 +54,8 @@ pub enum BalanceIdentifier {
     Payment,
     /// Use system accumulate purse (held by handle payment system contract).
     Accumulate,
+    /// Used to identify the System Account purse.
+    SystemAccount,
     /// Use purse associated to specified uref.
     Purse(URef),
     /// Use main purse of entity derived from public key.
@@ -83,7 +85,8 @@ impl BalanceIdentifier {
             | BalanceIdentifier::Entity(_)
             | BalanceIdentifier::Refund
             | BalanceIdentifier::Payment
-            | BalanceIdentifier::Accumulate => None,
+            | BalanceIdentifier::Accumulate
+            | BalanceIdentifier::SystemAccount => None,
         }
     }
 
@@ -99,6 +102,15 @@ impl BalanceIdentifier {
         let purse_uref = match self {
             BalanceIdentifier::Internal(addr) => URef::new(*addr, AccessRights::READ),
             BalanceIdentifier::Purse(purse_uref) => *purse_uref,
+            BalanceIdentifier::SystemAccount => {
+                let account_hash = PublicKey::System.to_account_hash();
+                match tc.runtime_footprint_by_account_hash(protocol_version, account_hash) {
+                    Ok((_, entity)) => entity
+                        .main_purse()
+                        .ok_or(TrackingCopyError::Authorization)?,
+                    Err(tce) => return Err(tce),
+                }
+            }
             BalanceIdentifier::Public(public_key) => {
                 let account_hash = public_key.to_account_hash();
                 match tc.runtime_footprint_by_account_hash(protocol_version, account_hash) {

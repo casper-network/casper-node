@@ -896,15 +896,6 @@ pub trait StateProvider: Send + Sync + Sized {
                             remaining_balance,
                         });
                     } else {
-                        // currently this is always the default HoldRemaining variant.
-                        // the purse holder has insufficient balance to cover the hold,
-                        // but the system will put a hold on whatever balance remains.
-                        // this is basically punitive to block an edge case resource consumption
-                        // attack whereby a malicious purse holder drains a balance to not-zero
-                        // but not-enough-to-cover-holds and then spams a bunch of transactions
-                        // knowing that they will fail due to insufficient funds, but only
-                        // after making the system do the work of processing the balance
-                        // check without penalty to themselves.
                         remaining_balance
                     }
                 };
@@ -1606,6 +1597,18 @@ pub trait StateProvider: Send + Sync + Sized {
             HandleRefundMode::SetRefundPurse { target } => {
                 let target_purse = match target.purse_uref(&mut tc.borrow_mut(), protocol_version) {
                     Ok(value) => value,
+                    Err(tce) => return HandleRefundResult::Failure(tce),
+                };
+                match BalanceIdentifier::SystemAccount
+                    .purse_uref(&mut tc.borrow_mut(), protocol_version)
+                {
+                    Ok(system_account_uref) => {
+                        let system_account_uref_addr = system_account_uref.addr();
+                        if system_account_uref.addr() == target_purse.addr() {
+                            // the system account purse cannot be used as the refund purse
+                            return HandleRefundResult::InvalidPurse(system_account_uref_addr);
+                        }
+                    }
                     Err(tce) => return HandleRefundResult::Failure(tce),
                 };
                 match runtime.set_refund_purse(target_purse) {
@@ -2577,11 +2580,10 @@ fn get_snapshot_data<T: StateProvider>(
                     Ok(rewards_handling) => {
                         match rewards_handling.get(&REWARDS_HANDLING_RATIO_TAG) {
                             Some(bytes) => {
-                                let ratio =
-                                    match casper_types::bytesrepr::FromBytes::from_bytes(bytes) {
-                                        Ok((ratio, _)) => ratio,
-                                        Err(_) => Ratio::new(0, 1),
-                                    };
+                                let ratio = match bytesrepr::FromBytes::from_bytes(bytes) {
+                                    Ok((ratio, _)) => ratio,
+                                    Err(_) => Ratio::new(0, 1),
+                                };
 
                                 ratio
                             }
