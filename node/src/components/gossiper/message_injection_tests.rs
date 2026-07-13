@@ -356,7 +356,10 @@ async fn gossip_injected_deploy_with_oversized_payment_amount_does_not_crash_nod
         .await;
 }
 
-/// Regression test - passing a bytesrepr args in transaction_args and injecting it as if it was a fetched transaction used to trickle all the way down to the execution engine and translate into a fatal! that would kill the node. Currently the flow forces a TransactionAcceptor run which will reject the proposal.
+/// Regression test - passing a bytesrepr args in transaction_args and injecting it as if it was a
+/// fetched transaction used to trickle all the way down to the execution engine and translate into
+/// a fatal! that would kill the node. Currently the flow forces a TransactionAcceptor run which
+/// will reject the proposal.
 #[tokio::test]
 async fn injected_proposed_transaction_with_bytesrepr_args_does_not_halt_node() {
     let mut fixture = TestFixture::new(
