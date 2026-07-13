@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::{BTreeMap, HashMap},
     fmt::Debug,
-    ops::{Mul, Range},
+    ops::Range,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -193,11 +193,14 @@ pub(super) async fn exec_or_requeue<REv>(
                             }
                         })
                         .sum();
-                    (total_gas_limit.mul(U512::from(100)))
-                        .try_into()
-                        .map(|tgl| Ratio::new(tgl, block_gas_limit))
-                        .unwrap_or(Ratio::new(100, 1))
-                        .to_integer()
+                    u64::try_from(
+                        Ratio::new(
+                            total_gas_limit * U512::from(100),
+                            U512::from(block_gas_limit),
+                        )
+                        .to_integer(),
+                    )
+                    .unwrap_or(100)
                 };
 
                 let slot_utilization = Ratio::new(
