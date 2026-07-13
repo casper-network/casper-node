@@ -10,7 +10,8 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use casper_types::{
     BlockHash, CLType, CLValue, Chainspec, Deploy, DeployHash, DeployHeader, Digest,
-    ExecutableDeployItem, NamedArg, PublicKey, RuntimeArgs, TimeDiff, Timestamp, Transaction, U512,
+    ExecutableDeployItem, NamedArg, PublicKey, RuntimeArgs, TimeDiff, Timestamp, Transaction,
+    TransactionId, U512,
 };
 
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
     },
     protocol::Message as ProtocolMessage,
     tls,
-    types::{GossipedTransaction, LegacyDeploy},
+    types::{transaction::ProposedTransaction, GossipedTransaction, LegacyDeploy},
 };
 
 /// Connects to a running node's P2P port and injects messages,
@@ -210,6 +211,28 @@ impl MessageInjector {
                 gossiped_transaction,
             ))),
         ))
+        .await;
+    }
+
+    /// Sends a `GetResponse { tag: ProposedTransaction, serialized_item }` carrying `transaction`.
+    ///
+    /// This mimics what a peer holding `transaction` (e.g. a malicious block-proposing
+    /// validator) sends in response to the `block_validator`'s fetch of a transaction
+    /// referenced by a proposed block: it is the wire path that bypasses the normal
+    /// `GossipedTransactionGossiper` route used by [`Self::gossip_transaction`].
+    pub async fn send_proposed_transaction_get_response(&mut self, transaction: Transaction) {
+        let serialized_item = bincode::serialize(&FetchResponse::<
+            ProposedTransaction,
+            TransactionId,
+        >::Fetched(ProposedTransaction::new(
+            transaction,
+        )))
+        .expect("should serialize ProposedTransaction fetch response");
+
+        self.send_payload(NetworkMessage::Payload(ProtocolMessage::GetResponse {
+            tag: Tag::ProposedTransaction,
+            serialized_item: Arc::from(serialized_item),
+        }))
         .await;
     }
 }

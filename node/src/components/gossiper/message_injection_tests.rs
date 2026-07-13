@@ -1,8 +1,9 @@
 use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use casper_types::{
-    BlockHash, Deploy, ExecutableDeployItem, InitiatorAddr, PricingMode, PublicKey, RuntimeArgs,
-    SecretKey, TimeDiff, Timestamp, Transaction, TransactionHash, U512,
+    bytesrepr::Bytes, BlockHash, Deploy, ExecutableDeployItem, InitiatorAddr, PricingMode,
+    PublicKey, RuntimeArgs, SecretKey, TimeDiff, Timestamp, Transaction, TransactionArgs,
+    TransactionHash, U512,
 };
 
 use crate::{
@@ -355,6 +356,65 @@ async fn gossip_injected_deploy_with_oversized_payment_amount_does_not_crash_nod
         .await;
 }
 
+/// Regression test - passing a bytesrepr args in transaction_args and injecting it as if it was a fetched transaction used to trickle all the way down to the execution engine and translate into a fatal! that would kill the node. Currently the flow forces a TransactionAcceptor run which will reject the proposal.
+#[tokio::test]
+async fn injected_proposed_transaction_with_bytesrepr_args_does_not_halt_node() {
+    let mut fixture = TestFixture::new(
+        InitialStakes::AllEqual {
+            count: 2,
+            stake: 100,
+        },
+        Some(
+            ConfigsOverride::default()
+                .with_minimum_era_height(5)
+                .with_chain_name("bytesrepr-native-args-test".to_string()),
+        ),
+    )
+    .await;
+
+    let chainspec = Arc::clone(&fixture.chainspec);
+    let chain_name = chainspec.network_config.name.clone();
+
+    let alice_secret = Arc::clone(&fixture.node_contexts[0].secret_key);
+    let bob_public = PublicKey::from(fixture.node_contexts[1].secret_key.as_ref());
+    let p2p_addr = p2p_addr_of_node_zero(&fixture);
+
+    let malformed_burn = make_burn_with_bytesrepr_args(&chain_name, &alice_secret);
+    let malformed_hash = malformed_burn.hash();
+
+    let follow_up_transfer = make_transfer(&chain_name, &alice_secret, bob_public, 2_500_000_000);
+    let follow_up_hash = follow_up_transfer.hash();
+
+    fixture
+        .run_until_block_height(1, Duration::from_secs(30))
+        .await;
+    let block_hash = tip_block_hash(&fixture);
+
+    tokio::spawn(async move {
+        let mut injector = MessageInjector::connect(p2p_addr, &chainspec).await;
+        injector
+            .send_proposed_transaction_get_response(malformed_burn)
+            .await;
+        // Give the node time to process (and, pre-fix, fatal on) the malformed transaction
+        // before proving liveness with a legitimate follow-up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        injector
+            .gossip_transaction(follow_up_transfer, block_hash)
+            .await;
+    });
+
+    // If the malformed transaction had reached block execution, the node would `fatal!` and
+    // this would never resolve.
+    fixture
+        .run_until_executed_transaction(&follow_up_hash, Duration::from_secs(60))
+        .await;
+
+    // The malformed transaction itself must never be executed.
+    assert!(fixture
+        .maybe_transaction_execution_result(&malformed_hash)
+        .is_none());
+}
+
 /// Returns a signed native transfer `Transaction`.
 fn make_transfer(
     chain_name: &str,
@@ -410,6 +470,28 @@ fn p2p_addr_of_node_zero(fixture: &TestFixture) -> SocketAddr {
 /// against.
 fn tip_block_hash(fixture: &TestFixture) -> BlockHash {
     *fixture.highest_complete_block().hash()
+}
+
+/// Returns a signed native MINT-lane BURN `Transaction` whose args are the `Bytesrepr`
+/// variant of `TransactionArgs` instead of the `Named` variant the MINT/AUCTION lanes
+/// require. `MetaTransactionV1::as_named()` yields `None` for such a transaction, which is
+/// exactly what `contract_runtime::operations` unwraps with a hard `?` during native-lane
+/// dispatch.
+fn make_burn_with_bytesrepr_args(chain_name: &str, secret_key: &SecretKey) -> Transaction {
+    let txn_v1 = TransactionV1Builder::new_burn(U512::from(5_000_000_000u64), None)
+        .expect("should build burn args")
+        .with_transaction_args(TransactionArgs::Bytesrepr(Bytes::from(vec![1u8, 2, 3])))
+        .with_chain_name(chain_name)
+        .with_pricing_mode(PricingMode::PaymentLimited {
+            payment_amount: 5_000_000_000,
+            gas_price_tolerance: 1,
+            standard_payment: true,
+        })
+        .with_ttl(TimeDiff::from_seconds(3600))
+        .with_secret_key(secret_key)
+        .build()
+        .expect("should build transaction");
+    Transaction::from(txn_v1)
 }
 
 /// Returns a signed legacy `Deploy`-based `Transaction` whose payment amount (a `U512` runtime
