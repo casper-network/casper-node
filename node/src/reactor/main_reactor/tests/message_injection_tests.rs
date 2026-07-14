@@ -7,10 +7,10 @@ use casper_types::{
 };
 
 use crate::{
-    components::gossiper::message_injector::MessageInjector,
     reactor::main_reactor::tests::{
         configs_override::ConfigsOverride, fixture::TestFixture, initial_stakes::InitialStakes,
     },
+    testing::message_injector::MessageInjector,
     types::transaction::transaction_v1_builder::TransactionV1Builder,
 };
 

@@ -6,8 +6,6 @@ mod gossip_item;
 mod gossip_table;
 mod item_provider;
 mod message;
-#[cfg(test)]
-mod message_injection_tests;
 mod metrics;
 mod provider_impls;
 mod tests;
