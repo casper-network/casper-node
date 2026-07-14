@@ -92,8 +92,8 @@ where
         // Overflowing gas calculation means gas limit was exceeded
         return Err(VMError::OutOfGas);
     };
-
-    caller.consume_gas(cost.value().as_u64())?;
+    let value: u64 = cost.value().try_into().map_err(|_| VMError::OutOfGas)?;
+    caller.consume_gas(value)?;
     Ok(())
 }
 

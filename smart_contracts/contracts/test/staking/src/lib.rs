@@ -85,9 +85,17 @@ pub fn run() {
         restake();
     } else if action == *"STAKED_AMOUNT".to_string() {
         read_staked_amount_gs();
+    } else if action == *"STRIP_PURSE_KEY".to_string() {
+        strip_purse_key();
     } else {
         revert(ApiError::User(StakingError::UnexpectedAction as u16));
     }
+}
+
+/// Removes the `STAKING_PURSE` named key from this contract's own context, so that the
+/// contract itself can no longer look up or reference the purse it delegated/unbonded with.
+fn strip_purse_key() {
+    runtime::remove_key(STAKING_PURSE);
 }
 
 fn unstake() {
