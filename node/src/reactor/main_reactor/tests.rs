@@ -5,6 +5,7 @@ mod consensus_rules;
 pub(crate) mod fixture;
 mod gas_price;
 pub(crate) mod initial_stakes;
+mod message_injection_tests;
 mod network_general;
 mod rewards;
 mod switch_blocks;
