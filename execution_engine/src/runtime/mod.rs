@@ -3724,10 +3724,10 @@ where
 
     fn purse_by_key(&mut self, key: Key, mut depth: u8) -> Option<URef> {
         let _scoped_host_function_flag = self.host_function_flag.enter_host_function_scope();
-        depth += 1;
         if depth > 1 {
             return None;
         }
+        depth += 1;
         match self.context.read_gs(&key) {
             Ok(Some(StoredValue::Account(account))) => Some(account.main_purse()),
             Ok(Some(StoredValue::AddressableEntity(entity))) => Some(entity.main_purse()),
