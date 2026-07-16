@@ -6,6 +6,7 @@
 mod condition_check_reactor;
 mod fake_transaction_acceptor;
 pub(crate) mod filter_reactor;
+pub(crate) mod message_injector;
 pub(crate) mod network;
 pub(crate) mod test_clock;
 

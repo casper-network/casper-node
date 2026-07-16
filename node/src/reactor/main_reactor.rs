@@ -13,7 +13,7 @@ mod genesis_instruction;
 mod keep_up;
 mod reactor_state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod upgrade_shutdown;
 mod upgrading_instruction;
 mod validate;

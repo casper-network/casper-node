@@ -1103,11 +1103,15 @@ impl Storage {
                         ExecutionResult::V2(v2_result) => v2_result.limit.value(),
                     })
                     .sum();
-
-                let consumed: u64 = total_gas_limit.as_u64();
                 let block_gas_limit = transaction_config.block_gas_limit;
-
-                Ratio::new(consumed * 100u64, block_gas_limit).to_integer()
+                u64::try_from(
+                    Ratio::new(
+                        total_gas_limit * U512::from(100),
+                        U512::from(block_gas_limit),
+                    )
+                    .to_integer(),
+                )
+                .unwrap_or(100)
             };
             debug!("Gas utilization at {total_gas_utilization}");
 

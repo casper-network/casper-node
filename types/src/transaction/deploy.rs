@@ -1758,7 +1758,8 @@ pub fn calculate_lane_id_for_deploy(
                 .clone()
                 .into_t::<U512>()
                 .map_err(|_| InvalidDeploy::FailedToParsePaymentAmount)?
-                .as_u64();
+                .try_into()
+                .map_err(|_| InvalidDeploy::InvalidPaymentAmount)?;
             PricingMode::PaymentLimited {
                 payment_amount,
                 gas_price_tolerance,
@@ -2270,6 +2271,55 @@ mod tests {
         assert_eq!(
             deploy.is_config_compliant(&chainspec, TimeDiff::default(), current_timestamp),
             Err(InvalidDeploy::FailedToParsePaymentAmount)
+        );
+        assert!(
+            deploy.is_valid.get().is_none(),
+            "deploy should not have run expensive `is_valid` call"
+        );
+    }
+
+    #[test]
+    fn not_acceptable_due_to_payment_amount_overflowing_u64() {
+        const GAS_PRICE_TOLERANCE: u8 = u8::MAX;
+
+        let mut rng = TestRng::new();
+        let chain_name = "net-1";
+
+        let mut chainspec = Chainspec::default();
+        chainspec.with_chain_name(chain_name.to_string());
+        chainspec.with_pricing_handling(PricingHandling::PaymentLimited);
+        let config = chainspec.transaction_config.clone();
+
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: runtime_args! {
+                "amount" => U512::MAX
+            },
+        };
+
+        // Create an empty session object that is not transfer to ensure
+        // that the payment amount is checked.
+        let session = ExecutableDeployItem::StoredContractByName {
+            name: "".to_string(),
+            entry_point: "".to_string(),
+            args: Default::default(),
+        };
+
+        let mut deploy = create_deploy(
+            &mut rng,
+            config.max_ttl,
+            0,
+            chain_name,
+            GAS_PRICE_TOLERANCE as u64,
+        );
+
+        deploy.payment = payment;
+        deploy.session = session;
+
+        let current_timestamp = deploy.header().timestamp();
+        assert_eq!(
+            deploy.is_config_compliant(&chainspec, TimeDiff::default(), current_timestamp),
+            Err(InvalidDeploy::InvalidPaymentAmount)
         );
         assert!(
             deploy.is_valid.get().is_none(),

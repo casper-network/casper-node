@@ -25,7 +25,7 @@ use casper_types::{
     AccountConfig, AccountsConfig, ActivationPoint, AddressableEntityHash, Block, BlockBody,
     BlockHash, BlockV2, CLValue, Chainspec, ChainspecRawBytes, EraId, Key, Motes, NextUpgrade,
     ProtocolVersion, PublicKey, SecretKey, StoredValue, SystemHashRegistry, TimeDiff, Timestamp,
-    Transaction, TransactionHash, ValidatorConfig, U512,
+    Transaction, TransactionHash, ValidatorConfig, WasmV2Config, U512,
 };
 
 use crate::{
@@ -177,6 +177,7 @@ impl TestFixture {
             transaction_v1_override,
             node_config_override,
             minimum_delegation_rate,
+            host_function_costs_v2_override,
         } = spec_override.unwrap_or_default();
         if era_duration != TimeDiff::from_millis(0) {
             chainspec.core_config.era_duration = era_duration;
@@ -231,6 +232,14 @@ impl TestFixture {
         }
         if let Some(transaction_v1_config) = transaction_v1_override {
             chainspec.transaction_config.transaction_v1_config = transaction_v1_config
+        }
+        if let Some(host_function_costs_v2) = host_function_costs_v2_override {
+            chainspec.with_vm_casper_v2(true);
+            *chainspec.wasm_config.v2_mut() = WasmV2Config::new(
+                chainspec.wasm_config.v2().max_memory(),
+                chainspec.wasm_config.v2().opcode_costs(),
+                host_function_costs_v2,
+            );
         }
 
         let applied_block_gas_limit = chainspec.transaction_config.block_gas_limit;
@@ -925,6 +934,26 @@ impl TestFixture {
             .storage()
             .read_execution_result(txn_hash)
             .expect("node 0 should have given execution result")
+    }
+
+    /// Returns the execution results from storage.
+    #[track_caller]
+    pub(crate) fn maybe_transaction_execution_result(
+        &self,
+        txn_hash: &TransactionHash,
+    ) -> Option<ExecutionResult> {
+        let node_0 = self
+            .node_contexts
+            .first()
+            .expect("should have at least one node")
+            .id;
+        self.network
+            .nodes()
+            .get(&node_0)
+            .expect("should have node 0")
+            .main_reactor()
+            .storage()
+            .read_execution_result(txn_hash)
     }
 
     #[inline(always)]

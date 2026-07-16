@@ -767,6 +767,12 @@ impl Key {
                 .map_err(|err| FromStrError::BidAddr(err.to_string()))?;
             let tag = BidAddrTag::try_from_u8(tag_bytes[0])
                 .ok_or_else(|| FromStrError::BidAddr("failed to parse bid addr tag".to_string()))?;
+            if bytes.len() < BidAddr::VALIDATOR_BID_ADDR_LENGTH {
+                return Err(FromStrError::BidAddr(format!(
+                    "bytes should be at least {} long",
+                    BidAddr::VALIDATOR_BID_ADDR_LENGTH
+                )));
+            }
             let validator_bytes = <[u8; ACCOUNT_HASH_LENGTH]>::try_from(
                 bytes[1..BidAddr::VALIDATOR_BID_ADDR_LENGTH].as_ref(),
             )
@@ -2669,6 +2675,21 @@ mod tests {
             "{}",
             bid_addr_err
         );
+    }
+
+    #[test]
+    fn should_not_panic_on_short_bid_addr_string() {
+        // Regression test: a bid-addr- formatted string with a non-empty but too-short payload
+        // used to panic on a slice index out of range instead of returning a parse error.
+        for hex in ["00", "0000", "01ab"] {
+            let string = format!("{}{}", BID_ADDR_PREFIX, hex);
+            let error = Key::from_formatted_str(&string).unwrap_err().to_string();
+            assert!(
+                error.starts_with("bid-addr-key from string error: "),
+                "{}",
+                error
+            );
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use num_rational::Ratio;
 
 use casper_types::{
-    ConsensusProtocolName, FeeHandling, HoldBalanceHandling, PricingHandling, PublicKey,
-    RefundHandling, TimeDiff, TransactionV1Config,
+    ConsensusProtocolName, FeeHandling, HoldBalanceHandling, HostFunctionCostsV2, PricingHandling,
+    PublicKey, RefundHandling, TimeDiff, TransactionV1Config,
 };
 
 use crate::types::SyncHandling;
@@ -39,6 +39,8 @@ pub(crate) struct ConfigsOverride {
     pub transaction_v1_override: Option<TransactionV1Config>,
     pub node_config_override: NodeConfigOverride,
     pub minimum_delegation_rate: u8,
+    /// Overrides the `wasm.v2.host_function_costs` table and enables `vm_casper_v2`.
+    pub host_function_costs_v2_override: Option<HostFunctionCostsV2>,
 }
 
 impl ConfigsOverride {
@@ -171,6 +173,7 @@ impl Default for ConfigsOverride {
             transaction_v1_override: None,
             node_config_override: NodeConfigOverride::default(),
             minimum_delegation_rate: 0,
+            host_function_costs_v2_override: None,
         }
     }
 }
