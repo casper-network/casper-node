@@ -169,7 +169,7 @@ enum HashOrName {
     Name,
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum ContractVersionExistance {
+enum ContractVersionExistence {
     PackageDoesNotExist,
     PackageExists(
         bool,
@@ -247,7 +247,7 @@ enum TestScenario {
         HashOrName,
         Option<EntityVersion>,
         Option<ProtocolVersionMajor>,
-        ContractVersionExistance,
+        ContractVersionExistence,
     ),
     VmCasperV2ByPackageHash,
     // For both these scenarios,
@@ -965,8 +965,8 @@ impl TestScenario {
             TestScenario::V1ByPackage(hash_or_name, _, _, scenario, ..) => {
                 match hash_or_name {
                     HashOrName::Hash => match scenario {
-                            ContractVersionExistance::PackageDoesNotExist | ContractVersionExistance::PackageExists(false, ..) => false,
-                            ContractVersionExistance::PackageExists(true, ..) => true,
+                            ContractVersionExistence::PackageDoesNotExist | ContractVersionExistence::PackageExists(false, ..) => false,
+                            ContractVersionExistence::PackageExists(true, ..) => true,
                         },
                     HashOrName::Name => true,
                 }
@@ -1117,8 +1117,8 @@ impl reactor::Reactor for Reactor {
                             ) => {
                                 match hash_or_name {
                                     HashOrName::Hash => match scenario {
-                                        ContractVersionExistance::PackageDoesNotExist => QueryResult::ValueNotFound("xyz".to_owned()),
-                                        ContractVersionExistance::PackageExists(_, versions, disabled_versions) => {
+                                        ContractVersionExistence::PackageDoesNotExist => QueryResult::ValueNotFound("xyz".to_owned()),
+                                        ContractVersionExistence::PackageExists(_, versions, disabled_versions) => {
                                             let contract_package = ContractPackage::new(
                                                 URef::default(),
                                                 versions.clone(),
@@ -1152,6 +1152,9 @@ impl reactor::Reactor for Reactor {
                     responder,
                 } => {
                     let key = match balance_request.identifier() {
+                        BalanceIdentifier::SystemAccount => {
+                            Key::Account(PublicKey::System.to_account_hash())
+                        }
                         BalanceIdentifier::Purse(uref) => Key::URef(*uref),
                         BalanceIdentifier::Public(public_key) => {
                             Key::Account(public_key.to_account_hash())
@@ -1739,7 +1742,7 @@ async fn run_transaction_acceptor_without_timeout(
                 scenario,
             ) => match hash_or_name {
                 HashOrName::Hash => match scenario {
-                    ContractVersionExistance::PackageDoesNotExist => {
+                    ContractVersionExistence::PackageDoesNotExist => {
                         matches!(
                             event,
                             Event::TransactionAcceptorAnnouncement(
@@ -1750,7 +1753,7 @@ async fn run_transaction_acceptor_without_timeout(
                             )
                         )
                     }
-                    ContractVersionExistance::PackageExists(false, ..) => {
+                    ContractVersionExistence::PackageExists(false, ..) => {
                         if entity_version.is_none() && protocol_version_major.is_none() {
                             return matches!(
                                 event,
@@ -1772,7 +1775,7 @@ async fn run_transaction_acceptor_without_timeout(
                             )
                         )
                     }
-                    ContractVersionExistance::PackageExists(true, ..) => {
+                    ContractVersionExistence::PackageExists(true, ..) => {
                         matches!(
                             event,
                             Event::TransactionAcceptorAnnouncement(
@@ -3073,7 +3076,7 @@ async fn should_fail_if_package_doesnt_exist_by_hash() {
         HashOrName::Hash,
         None,
         None,
-        ContractVersionExistance::PackageDoesNotExist,
+        ContractVersionExistence::PackageDoesNotExist,
     ))
     .await;
     assert!(matches!(
@@ -3091,7 +3094,7 @@ async fn should_not_fail_if_package_doesnt_exist_by_name() {
         HashOrName::Name,
         None,
         None,
-        ContractVersionExistance::PackageDoesNotExist,
+        ContractVersionExistence::PackageDoesNotExist,
     ))
     .await;
     assert!(result.is_ok());
@@ -3103,7 +3106,7 @@ async fn should_approve_if_transaction_references_no_version_or_major() {
         HashOrName::Hash,
         None,
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3115,7 +3118,7 @@ async fn should_approve_if_transaction_references_package_by_name() {
         HashOrName::Name,
         None,
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3127,7 +3130,7 @@ async fn should_approve_if_transaction_references_version_and_no_major() {
         HashOrName::Hash,
         Some(1),
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3144,7 +3147,7 @@ async fn should_fail_when_asking_for_non_active_exact_version() {
         HashOrName::Hash,
         Some(2),
         Some(2), //Assuming current protocol version >= 2
-        ContractVersionExistance::PackageExists(false, versions, disabled),
+        ContractVersionExistence::PackageExists(false, versions, disabled),
     ))
     .await;
     assert!(matches!(
@@ -3168,7 +3171,7 @@ async fn should_succeed_when_asking_for_active_exact_version() {
         HashOrName::Hash,
         Some(2),
         Some(2), //Assuming current protocol version >= 2
-        ContractVersionExistance::PackageExists(true, versions, disabled),
+        ContractVersionExistence::PackageExists(true, versions, disabled),
     ))
     .await;
     assert!(result.is_ok())
