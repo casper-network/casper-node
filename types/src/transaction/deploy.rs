@@ -29,7 +29,7 @@ use rand::Rng;
 use schemars::JsonSchema;
 #[cfg(any(feature = "std", test))]
 use serde::{Deserialize, Serialize};
-#[cfg(any(all(feature = "std", feature = "testing"), test))]
+#[cfg(any(feature = "std", feature = "testing", test))]
 use tracing::{debug, warn};
 
 #[cfg(any(feature = "std", test))]
@@ -345,7 +345,7 @@ impl Deploy {
 
     /// Returns `true` if the serialized size of the deploy is not greater than
     /// `max_transaction_size`.
-    #[cfg(any(feature = "std", test))]
+    #[cfg(any(feature = "std", feature = "testing", test))]
     pub fn is_valid_size(&self, max_transaction_size: u32) -> Result<(), DeployExcessiveSizeError> {
         let deploy_size = self.serialized_length();
         if deploy_size > max_transaction_size as usize {
@@ -405,7 +405,7 @@ impl Deploy {
     /// Returns `Ok` if and only if:
     ///   * the chain_name is correct,
     ///   * the configured parameters are complied with at the given timestamp
-    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    #[cfg(any(feature = "std", test))]
     pub fn is_config_compliant(
         &self,
         chainspec: &Chainspec,
