@@ -1,17 +1,23 @@
-use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
-
-use casper_types::{
-    bytesrepr::Bytes, BlockHash, Deploy, ExecutableDeployItem, InitiatorAddr, PricingMode,
-    PublicKey, RuntimeArgs, SecretKey, TimeDiff, Timestamp, Transaction, TransactionArgs,
-    TransactionHash, U512,
-};
-
 use crate::{
     reactor::main_reactor::tests::{
         configs_override::ConfigsOverride, fixture::TestFixture, initial_stakes::InitialStakes,
     },
     testing::message_injector::MessageInjector,
     types::transaction::transaction_v1_builder::TransactionV1Builder,
+};
+use casper_types::{
+    bytesrepr::{Bytes, ToBytes},
+    BlockHash, Deploy, Digest, ExecutableDeployItem, InitiatorAddr, PricingMode, PublicKey,
+    RuntimeArgs, SecretKey, TimeDiff, Timestamp, Transaction, TransactionArgs,
+    TransactionEntryPoint, TransactionHash, TransactionScheduling, TransactionTarget, URef,
+    DEFAULT_MAX_PAYMENT_MOTES, U512,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 
 /// A valid transaction injected via gossip is accepted, stored, and executed.
@@ -418,6 +424,70 @@ async fn injected_proposed_transaction_with_bytesrepr_args_does_not_halt_node() 
         .is_none());
 }
 
+#[tokio::test]
+async fn injected_proposed_transaction_with_oversize_args_does_not_get_executed() {
+    let mut fixture = TestFixture::new(
+        InitialStakes::AllEqual {
+            count: 2,
+            stake: 100,
+        },
+        Some(
+            ConfigsOverride::default()
+                .with_minimum_era_height(5)
+                .with_chain_name("oversize-native-txn-v1".to_string()),
+        ),
+    )
+    .await;
+
+    let chainspec = Arc::clone(&fixture.chainspec);
+    let chain_name = chainspec.network_config.name.clone();
+
+    let alice_secret = Arc::clone(&fixture.node_contexts[0].secret_key);
+    let alice_public = PublicKey::from(fixture.node_contexts[0].secret_key.as_ref());
+    let bob_public = PublicKey::from(fixture.node_contexts[1].secret_key.as_ref());
+    let p2p_addr = p2p_addr_of_node_zero(&fixture);
+
+    let malformed_burn = build_transfer_with_oversized(
+        &chain_name,
+        InitiatorAddr::PublicKey(alice_public),
+        None,
+        &alice_secret,
+    );
+    let malformed_hash = malformed_burn.hash();
+
+    let follow_up_transfer = make_transfer(&chain_name, &alice_secret, bob_public, 2_500_000_000);
+    let follow_up_hash = follow_up_transfer.hash();
+
+    fixture
+        .run_until_block_height(1, Duration::from_secs(30))
+        .await;
+    let block_hash = tip_block_hash(&fixture);
+
+    tokio::spawn(async move {
+        let mut injector = MessageInjector::connect(p2p_addr, &chainspec).await;
+        injector
+            .send_proposed_transaction_get_response(malformed_burn)
+            .await;
+        // Give the node time to process (and, pre-fix, fatal on) the malformed transaction
+        // before proving liveness with a legitimate follow-up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        injector
+            .gossip_transaction(follow_up_transfer, block_hash)
+            .await;
+    });
+
+    // If the malformed transaction had reached block execution, the node would `fatal!` and
+    // this would never resolve.
+    fixture
+        .run_until_executed_transaction(&follow_up_hash, Duration::from_secs(60))
+        .await;
+
+    // The malformed transaction itself must never be executed.
+    assert!(fixture
+        .maybe_transaction_execution_result(&malformed_hash)
+        .is_none());
+}
+
 /// Returns a signed native transfer `Transaction`.
 fn make_transfer(
     chain_name: &str,
@@ -495,6 +565,82 @@ fn make_burn_with_bytesrepr_args(chain_name: &str, secret_key: &SecretKey) -> Tr
         .build()
         .expect("should build transaction");
     Transaction::from(txn_v1)
+}
+
+fn build_transfer_with_oversized(
+    chain_name: &str,
+    initiator_addr: InitiatorAddr,
+    source: Option<URef>,
+    signer: &SecretKey,
+) -> Transaction {
+    // Normal funding and forged drain use the same TransactionV1 native transfer shape.
+    let mut runtime_args = RuntimeArgs::new();
+    if let Some(source) = source {
+        runtime_args
+            .insert("source", source)
+            .expect("failed to insert source arg: {err:?}");
+    }
+
+    let target_args = Bytes::from(vec![0u8; (1024 * 3) as usize]);
+
+    runtime_args
+        .insert("target", target_args)
+        .expect("failed to insert target arg: {err:?}");
+    runtime_args
+        .insert("amount", U512::from(5_000_000_000u64))
+        .expect("couldnt insert amount");
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        0,
+        Bytes::from(
+            TransactionArgs::Named(runtime_args)
+                .to_bytes()
+                .expect("must get bytes"),
+        ),
+    );
+    fields.insert(
+        1,
+        Bytes::from(
+            TransactionTarget::Native
+                .to_bytes()
+                .expect("must get bytes"),
+        ),
+    );
+    fields.insert(
+        2,
+        Bytes::from(
+            TransactionEntryPoint::Transfer
+                .to_bytes()
+                .expect("must get bytes"),
+        ),
+    );
+    fields.insert(
+        3,
+        Bytes::from(
+            TransactionScheduling::Standard
+                .to_bytes()
+                .expect("must get bytes"),
+        ),
+    );
+
+    // Standard payment charges the claimed initiator's main purse.
+    let payload = casper_types::TransactionV1Payload::new(
+        chain_name.to_string(),
+        Timestamp::now(),
+        TimeDiff::from_seconds(3600),
+        PricingMode::PaymentLimited {
+            payment_amount: DEFAULT_MAX_PAYMENT_MOTES,
+            gas_price_tolerance: 1,
+            standard_payment: true,
+        },
+        initiator_addr,
+        fields,
+    );
+    let hash = Digest::hash(payload.to_bytes().expect("must get bytes"));
+    let mut txn = casper_types::TransactionV1::new(hash.into(), payload, BTreeSet::new());
+    txn.sign(signer);
+    Transaction::from_v1(txn)
 }
 
 /// Returns a signed legacy `Deploy`-based `Transaction` whose payment amount (a `U512` runtime

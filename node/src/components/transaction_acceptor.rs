@@ -12,7 +12,7 @@ use casper_types::{
 };
 use datasize::DataSize;
 use prometheus::Registry;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, info, trace};
 
 use casper_storage::data_access_layer::{balance::BalanceHandling, BalanceRequest, ProofHandling};
 use casper_types::{
@@ -115,7 +115,7 @@ impl TransactionAcceptor {
         provenance: TransactionProvenance,
         maybe_block_hash: Option<BlockHash>,
     ) -> Effects<Event> {
-        trace!(%source, %input_transaction, "checking transaction before accepting");
+        info!(%source, %input_transaction, "checking transaction before accepting");
         let verification_start_timestamp = Timestamp::now();
         let maybe_meta_transaction = MetaTransaction::from_transaction(
             &input_transaction,
