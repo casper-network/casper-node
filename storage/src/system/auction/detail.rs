@@ -1525,7 +1525,9 @@ pub fn process_undelegation<P: Auction>(
             // Its an invalid context if:
             // 1. The current context does not have WRITE access to this URef
             // 2. And the current initiator is not the system account. i.e a userland account.
-            if !provider.is_valid_uref(uref) && !provider.is_allowed_session_caller(&PublicKey::System.to_account_hash()) {
+            if !provider.is_valid_uref(uref)
+                && !provider.is_allowed_session_caller(&PublicKey::System.to_account_hash())
+            {
                 return Err(Error::InvalidContext);
             }
         }
