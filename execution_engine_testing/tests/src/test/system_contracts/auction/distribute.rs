@@ -22,13 +22,13 @@ use casper_types::{
     system::auction::{
         self, BidsExt, DelegationRate, DelegatorBid, DelegatorKind, SeigniorageAllocation,
         SeigniorageRecipientsSnapshotV2, UnbondKind, ARG_AMOUNT, ARG_DELEGATION_RATE,
-        ARG_DELEGATOR, ARG_NEW_PUBLIC_KEY, ARG_PUBLIC_KEY, ARG_REWARDS_MAP, ARG_VALIDATOR,
-        DELEGATION_RATE_DENOMINATOR, METHOD_DISTRIBUTE, SEIGNIORAGE_RECIPIENTS_SNAPSHOT_KEY,
+        ARG_DELEGATOR, ARG_DELEGATOR_PURSE, ARG_MAXIMUM_DELEGATION_AMOUNT, ARG_NEW_PUBLIC_KEY,
+        ARG_PUBLIC_KEY, ARG_REWARDS_MAP, ARG_VALIDATOR, DELEGATION_RATE_DENOMINATOR,
+        METHOD_DELEGATE, METHOD_DISTRIBUTE, SEIGNIORAGE_RECIPIENTS_SNAPSHOT_KEY,
     },
     EntityAddr, EraId, GenesisAccount, ProtocolVersion, PublicKey, RewardsHandling, SecretKey,
     Timestamp, DEFAULT_MINIMUM_BID_AMOUNT, U512,
 };
-use casper_types::system::auction::{ARG_DELEGATOR_PURSE, ARG_MAXIMUM_DELEGATION_AMOUNT, METHOD_DELEGATE};
 
 const ARG_ENTRY_POINT: &str = "entry_point";
 const ARG_TARGET: &str = "target";
@@ -4247,7 +4247,6 @@ fn system_key_rewards_must_not_mint_sustain_share() {
     );
 }
 
-
 /// Whether the delegator is registered by public key or by purse. This is the ONLY
 /// difference between the two tests below.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4310,7 +4309,7 @@ fn run_reward_overage_scenario(flavour: DelegatorFlavour) -> Outcome {
                 ARG_AMOUNT => U512::from(TRANSFER_AMOUNT),
             },
         )
-            .build();
+        .build();
         builder.exec(request).commit().expect_success();
     }
 
@@ -4325,7 +4324,7 @@ fn run_reward_overage_scenario(flavour: DelegatorFlavour) -> Outcome {
             ARG_MAXIMUM_DELEGATION_AMOUNT => DELEGATE_AMOUNT,
         },
     )
-        .build();
+    .build();
     builder.exec(add_bid_request).commit().expect_success();
 
     // --- 3. delegate exactly at max, by the requested flavour --------------------------
@@ -4363,7 +4362,7 @@ fn run_reward_overage_scenario(flavour: DelegatorFlavour) -> Outcome {
         METHOD_DELEGATE,
         delegate_args,
     )
-        .build();
+    .build();
 
     builder.exec(delegate_request).commit();
     if let Some(error) = builder.get_error() {
@@ -4390,7 +4389,7 @@ fn run_reward_overage_scenario(flavour: DelegatorFlavour) -> Outcome {
             ARG_REWARDS_MAP => rewards,
         },
     )
-        .build();
+    .build();
 
     builder.exec(distribute_request).commit();
 
