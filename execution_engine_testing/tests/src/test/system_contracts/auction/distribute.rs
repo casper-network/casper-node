@@ -22,8 +22,9 @@ use casper_types::{
     system::auction::{
         self, BidsExt, DelegationRate, DelegatorBid, DelegatorKind, SeigniorageAllocation,
         SeigniorageRecipientsSnapshotV2, UnbondKind, ARG_AMOUNT, ARG_DELEGATION_RATE,
-        ARG_DELEGATOR, ARG_NEW_PUBLIC_KEY, ARG_PUBLIC_KEY, ARG_REWARDS_MAP, ARG_VALIDATOR,
-        DELEGATION_RATE_DENOMINATOR, METHOD_DISTRIBUTE, SEIGNIORAGE_RECIPIENTS_SNAPSHOT_KEY,
+        ARG_DELEGATOR, ARG_DELEGATOR_PURSE, ARG_MAXIMUM_DELEGATION_AMOUNT, ARG_NEW_PUBLIC_KEY,
+        ARG_PUBLIC_KEY, ARG_REWARDS_MAP, ARG_VALIDATOR, DELEGATION_RATE_DENOMINATOR,
+        METHOD_DELEGATE, METHOD_DISTRIBUTE, SEIGNIORAGE_RECIPIENTS_SNAPSHOT_KEY,
     },
     EntityAddr, EraId, GenesisAccount, ProtocolVersion, PublicKey, RewardsHandling, SecretKey,
     Timestamp, DEFAULT_MINIMUM_BID_AMOUNT, U512,
@@ -4243,5 +4244,333 @@ fn system_key_rewards_must_not_mint_sustain_share() {
     assert_eq!(
         supply_after, supply_before,
         "system-key reward must not increase total supply"
+    );
+}
+
+/// Whether the delegator is registered by public key or by purse. This is the ONLY
+/// difference between the two tests below.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DelegatorFlavour {
+    PublicKey,
+    Purse,
+}
+
+/// Diagnostics captured after the scenario runs, used to prove the control case is NOT
+/// vacuous -- i.e. that the forced-undelegation path was actually exercised rather than
+/// simply never reached.
+#[derive(Debug)]
+struct Outcome {
+    /// Error message from `distribute`, if it failed.
+    error: Option<String>,
+    /// The reward paid to the validator (must be non-zero or the overage never triggers).
+    reward: U512,
+    /// Delegator's staked amount after distribution, if the bid still exists.
+    staked_after: Option<U512>,
+    /// Whether an unbond record exists for this delegator -- the fingerprint of a forced
+    /// undelegation having actually executed.
+    unbond_created: bool,
+}
+
+/// Runs the shared scenario and returns the error (if any) produced by `distribute`.
+///
+/// Scenario:
+///   1. fund system, validator and delegator accounts
+///   2. validator bids with `maximum_delegation_amount == DELEGATE_AMOUNT`
+///   3. delegator delegates exactly `DELEGATE_AMOUNT` (so it sits AT max)
+///   4. advance past the auction delay so the bid is active
+///   5. the system distributes a reward to the validator
+///
+/// Step 5 is where the delegator's share pushes them over max, triggering the forced
+/// undelegation whose caller check differs by delegator kind.
+fn run_reward_overage_scenario(flavour: DelegatorFlavour) -> Outcome {
+    const TRANSFER_AMOUNT: u64 = MINIMUM_ACCOUNT_CREATION_BALANCE + 1000;
+
+    const VALIDATOR_BID_AMOUNT: u64 = 95_000;
+    const VALIDATOR_DELEGATION_RATE: DelegationRate = 10;
+
+    /// The delegation amount, and simultaneously the validator's `maximum_delegation_amount`.
+    /// Delegating exactly this puts the delegator AT max, so any non-zero reward tips them over
+    /// and triggers the forced undelegation that carries the bug.
+    const DELEGATE_AMOUNT: u64 = 125_000 + 500_000_000_000;
+    let mut builder = LmdbWasmTestBuilder::default();
+    builder.run_genesis(LOCAL_GENESIS_REQUEST.clone());
+
+    // --- 1. funding -------------------------------------------------------------------
+    for (target, _amount) in [
+        (*SYSTEM_ADDR, TRANSFER_AMOUNT),
+        (*VALIDATOR_1_ADDR, TRANSFER_AMOUNT),
+        (*DELEGATOR_1_ADDR, TRANSFER_AMOUNT),
+    ] {
+        let request = ExecuteRequestBuilder::standard(
+            *DEFAULT_ACCOUNT_ADDR,
+            CONTRACT_TRANSFER_TO_ACCOUNT,
+            runtime_args! {
+                ARG_TARGET => target,
+                ARG_AMOUNT => U512::from(TRANSFER_AMOUNT),
+            },
+        )
+        .build();
+        builder.exec(request).commit().expect_success();
+    }
+
+    // --- 2. validator bid, capping delegations at exactly DELEGATE_AMOUNT --------------
+    let add_bid_request = ExecuteRequestBuilder::standard(
+        *VALIDATOR_1_ADDR,
+        CONTRACT_ADD_BID,
+        runtime_args! {
+            ARG_PUBLIC_KEY => VALIDATOR_1.clone(),
+            ARG_AMOUNT => U512::from(VALIDATOR_BID_AMOUNT),
+            ARG_DELEGATION_RATE => VALIDATOR_DELEGATION_RATE,
+            ARG_MAXIMUM_DELEGATION_AMOUNT => DELEGATE_AMOUNT,
+        },
+    )
+    .build();
+    builder.exec(add_bid_request).commit().expect_success();
+
+    // --- 3. delegate exactly at max, by the requested flavour --------------------------
+    let auction_hash = builder.get_auction_contract_hash();
+
+    let delegate_args = match flavour {
+        DelegatorFlavour::PublicKey => runtime_args! {
+            ARG_ENTRY_POINT => METHOD_DELEGATE,
+            ARG_DELEGATOR => DELEGATOR_1.clone(),
+            ARG_VALIDATOR => VALIDATOR_1.clone(),
+            ARG_AMOUNT => U512::from(DELEGATE_AMOUNT),
+        },
+        DelegatorFlavour::Purse => {
+            // The delegator's own main purse. `delegate` validates this against the
+            // CALLER's access rights (`auction.rs:328-334`), which the delegator has --
+            // so registering the purse delegation succeeds. The asymmetry only bites
+            // later, when the SYSTEM tries to undelegate it.
+            let delegator_purse = builder
+                .get_entity_by_account_hash(*DELEGATOR_1_ADDR)
+                .expect("delegator account should exist")
+                .main_purse();
+
+            runtime_args! {
+                ARG_ENTRY_POINT => METHOD_DELEGATE,
+                ARG_DELEGATOR_PURSE => delegator_purse,
+                ARG_VALIDATOR => VALIDATOR_1.clone(),
+                ARG_AMOUNT => U512::from(DELEGATE_AMOUNT),
+            }
+        }
+    };
+
+    let delegate_request = ExecuteRequestBuilder::contract_call_by_hash(
+        *DELEGATOR_1_ADDR,
+        auction_hash,
+        METHOD_DELEGATE,
+        delegate_args,
+    )
+    .build();
+
+    builder.exec(delegate_request).commit();
+    if let Some(error) = builder.get_error() {
+        panic!(
+            "delegation itself should succeed for {:?}; got: {}",
+            flavour, error
+        );
+    }
+
+    // --- 4. make the bid active -------------------------------------------------------
+    builder.advance_eras_by_default_auction_delay();
+
+    // --- 5. distribute a reward -> delegator share exceeds max -> forced undelegation ---
+    let total_payout = builder.base_round_reward(None, DEFAULT_PROTOCOL_VERSION);
+    let mut rewards = BTreeMap::new();
+    rewards.insert(VALIDATOR_1.clone(), vec![total_payout]);
+
+    let distribute_request = ExecuteRequestBuilder::contract_call_by_hash(
+        *SYSTEM_ADDR,
+        auction_hash,
+        METHOD_DISTRIBUTE,
+        runtime_args! {
+            ARG_ENTRY_POINT => METHOD_DISTRIBUTE,
+            ARG_REWARDS_MAP => rewards,
+        },
+    )
+    .build();
+
+    builder.exec(distribute_request).commit();
+
+    let error = builder.get_error().map(|error| format!("{error}"));
+
+    // Collect evidence that the forced-undelegation path was genuinely reached.
+    let delegator_kind = match flavour {
+        DelegatorFlavour::PublicKey => DelegatorKind::PublicKey(DELEGATOR_1.clone()),
+        DelegatorFlavour::Purse => {
+            let purse = builder
+                .get_entity_by_account_hash(*DELEGATOR_1_ADDR)
+                .expect("delegator account should exist")
+                .main_purse();
+            DelegatorKind::Purse(purse.addr())
+        }
+    };
+
+    let staked_after = builder
+        .get_bids()
+        .delegator_by_kind(&VALIDATOR_1, &delegator_kind)
+        .map(|d| d.staked_amount());
+
+    let unbond_kind = match flavour {
+        DelegatorFlavour::PublicKey => UnbondKind::DelegatedPublicKey(DELEGATOR_1.clone()),
+        DelegatorFlavour::Purse => {
+            let purse = builder
+                .get_entity_by_account_hash(*DELEGATOR_1_ADDR)
+                .expect("delegator account should exist")
+                .main_purse();
+            UnbondKind::DelegatedPurse(purse.addr())
+        }
+    };
+    let unbond_created = builder.get_unbonds().contains_key(&unbond_kind);
+
+    Outcome {
+        error,
+        reward: total_payout,
+        staked_after,
+        unbond_created,
+    }
+}
+
+/// THE BUG. A purse delegator sitting at their validator's maximum causes reward
+/// distribution to fail. In the node this failure is fatal and halts every node at the
+/// same block height, permanently.
+#[ignore]
+#[test]
+#[should_panic]
+fn halt1_purse_delegator_reward_overage_fails_distribution() {
+    let outcome = run_reward_overage_scenario(DelegatorFlavour::Purse);
+    println!("PURSE outcome: {outcome:?}");
+
+    // Anti-vacuity: a zero reward would mean the overage path was never reached and any
+    // result here would be meaningless.
+    assert!(
+        outcome.reward > U512::zero(),
+        "reward must be non-zero for the overage path to trigger; got {}",
+        outcome.reward
+    );
+
+    match outcome.error {
+        Some(error) => {
+            println!("HALT-1 REPRODUCED -- distribute failed with: {error}");
+            assert!(
+                error.contains("InvalidContext") || error.contains("invalid context"),
+                "expected InvalidContext from the purse-delegator caller check \
+                 (detail.rs:1524-1527), got: {error}"
+            );
+        }
+        None => panic!(
+            "HALT-1 NOT REPRODUCED: distribute succeeded for a purse delegator at max. \
+             Either the asymmetry at detail.rs:1516-1529 has been fixed, or the overage \
+             path was not triggered by this scenario."
+        ),
+    }
+}
+
+/// THE CONTROL. Identical scenario, public-key delegator. This must succeed -- the
+/// difference between this test and the one above is the entire vulnerability.
+#[ignore]
+#[test]
+fn halt1_control_public_key_delegator_reward_overage_succeeds() {
+    let outcome = run_reward_overage_scenario(DelegatorFlavour::PublicKey);
+    /// The delegation amount, and simultaneously the validator's `maximum_delegation_amount`.
+    /// Delegating exactly this puts the delegator AT max, so any non-zero reward tips them over
+    /// and triggers the forced undelegation that carries the bug.
+    const DELEGATE_AMOUNT: u64 = 125_000 + 500_000_000_000;
+    println!("PUBLIC KEY outcome: {outcome:?}");
+
+    assert!(
+        outcome.error.is_none(),
+        "control case should succeed: the system CAN force-undelegate a public-key \
+         delegator because is_allowed_session_caller bypasses for the system account \
+         (auction_native.rs:33-39). Got: {:?}",
+        outcome.error
+    );
+
+    // --- ANTI-VACUITY ASSERTIONS ------------------------------------------------------
+    // Without these, "the control succeeded" could simply mean the forced-undelegation
+    // path was never reached, which would make the whole comparison meaningless.
+
+    assert!(
+        outcome.reward > U512::zero(),
+        "reward must be non-zero for the overage path to trigger; got {}",
+        outcome.reward
+    );
+
+    assert!(
+        outcome.unbond_created,
+        "CONTROL IS VACUOUS: no unbond record was created for the public-key delegator, \
+         which means the forced-undelegation path never actually executed. The comparison \
+         against the purse case would then prove nothing. staked_after={:?}",
+        outcome.staked_after
+    );
+
+    // The forced undelegation should have capped the delegator at max, not left it above.
+    if let Some(staked) = outcome.staked_after {
+        assert!(
+            staked <= U512::from(DELEGATE_AMOUNT),
+            "delegator stake {} exceeds max {} after distribution -- the overage was not \
+             unbonded, so the path under test did not run",
+            staked,
+            DELEGATE_AMOUNT
+        );
+    }
+
+    println!(
+        "CONTROL PASSED -- public-key delegator at max distributes successfully, \
+         AND the forced-undelegation path provably executed (unbond record created)"
+    );
+}
+
+#[ignore]
+#[test]
+fn halt1_control_purse_delegator_reward_overage_succeeds() {
+    let outcome = run_reward_overage_scenario(DelegatorFlavour::Purse);
+    /// The delegation amount, and simultaneously the validator's `maximum_delegation_amount`.
+    /// Delegating exactly this puts the delegator AT max, so any non-zero reward tips them over
+    /// and triggers the forced undelegation that carries the bug.
+    const DELEGATE_AMOUNT: u64 = 125_000 + 500_000_000_000;
+    println!("PUBLIC KEY outcome: {outcome:?}");
+
+    assert!(
+        outcome.error.is_none(),
+        "control case should succeed: the system CAN force-undelegate a public-key \
+         delegator because is_allowed_session_caller bypasses for the system account \
+         (auction_native.rs:33-39). Got: {:?}",
+        outcome.error
+    );
+
+    // --- ANTI-VACUITY ASSERTIONS ------------------------------------------------------
+    // Without these, "the control succeeded" could simply mean the forced-undelegation
+    // path was never reached, which would make the whole comparison meaningless.
+
+    assert!(
+        outcome.reward > U512::zero(),
+        "reward must be non-zero for the overage path to trigger; got {}",
+        outcome.reward
+    );
+
+    assert!(
+        outcome.unbond_created,
+        "CONTROL IS VACUOUS: no unbond record was created for the public-key delegator, \
+         which means the forced-undelegation path never actually executed. The comparison \
+         against the purse case would then prove nothing. staked_after={:?}",
+        outcome.staked_after
+    );
+
+    // The forced undelegation should have capped the delegator at max, not left it above.
+    if let Some(staked) = outcome.staked_after {
+        assert!(
+            staked <= U512::from(DELEGATE_AMOUNT),
+            "delegator stake {} exceeds max {} after distribution -- the overage was not \
+             unbonded, so the path under test did not run",
+            staked,
+            DELEGATE_AMOUNT
+        );
+    }
+
+    println!(
+        "CONTROL PASSED -- public-key delegator at max distributes successfully, \
+         AND the forced-undelegation path provably executed (unbond record created)"
     );
 }
