@@ -316,7 +316,7 @@ impl ToBytes for PricingMode {
 
 impl FromBytes for PricingMode {
     fn from_bytes(bytes: &[u8]) -> Result<(PricingMode, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(4, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(4, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
