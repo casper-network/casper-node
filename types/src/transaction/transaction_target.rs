@@ -121,7 +121,7 @@ impl ToBytes for TransactionRuntimeParams {
 
 impl FromBytes for TransactionRuntimeParams {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionRuntimeParams, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(3, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(3, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
@@ -329,7 +329,7 @@ impl ToBytes for TransactionTarget {
 
 impl FromBytes for TransactionTarget {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionTarget, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(6, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(6, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
