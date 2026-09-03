@@ -793,8 +793,7 @@ impl Distribution<ExecutableDeployItem> for Standard {
                 transfer_args
                     .insert_cl_value(
                         ARG_AMOUNT,
-                        CLValue::from_t(U512::from(amount))
-                            .expect("should get CLValue from U512"),
+                        CLValue::from_t(U512::from(amount)).expect("should get CLValue from U512"),
                     )
                     .expect("should insert amount");
                 ExecutableDeployItem::Transfer {

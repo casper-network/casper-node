@@ -374,7 +374,9 @@ pub enum ErrorCode {
     InvalidInitiator = 118,
     #[error("the Transaction::V1 contains a runtime argument name that is used more than once")]
     InvalidTransactionDuplicateArg = 119,
-    #[error("the Transaction::Deploy contains a runtime argument name that is used more than once")]
+    #[error(
+        "the Transaction::Deploy contains a runtime argument name that is used more than once"
+    )]
     InvalidDeployDuplicateArg = 120,
 }
 
@@ -580,9 +582,7 @@ impl From<InvalidTransactionV1> for ErrorCode {
                 ErrorCode::UnsupportedInvocationTarget
             }
             InvalidTransactionV1::InvalidInitiator => ErrorCode::InvalidInitiator,
-            InvalidTransactionV1::DuplicateArg { .. } => {
-                ErrorCode::InvalidTransactionDuplicateArg
-            }
+            InvalidTransactionV1::DuplicateArg { .. } => ErrorCode::InvalidTransactionDuplicateArg,
             _other => ErrorCode::InvalidTransactionUnspecified,
         }
     }

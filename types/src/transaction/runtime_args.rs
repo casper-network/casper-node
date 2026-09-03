@@ -120,11 +120,6 @@ impl RuntimeArgs {
     ///
     /// Names are compared by the first element of the [`NamedArg`] tuple. When several names are
     /// duplicated, the one returned is unspecified.
-    ///
-    /// Implemented by collecting the names, sorting them and scanning for equal neighbours. This
-    /// was measured to be faster than both accumulating seen names in a `BTreeSet` and collecting
-    /// into a `BTreeMap` to compare lengths, across the full range of argument counts a transaction
-    /// can carry, while needing only a single allocation and no hashing.
     pub fn find_duplicate_name(&self) -> Option<&str> {
         let mut names: Vec<&str> = self.0.iter().map(NamedArg::name).collect();
         names.sort_unstable();
@@ -135,8 +130,6 @@ impl RuntimeArgs {
     }
 
     /// Returns `true` if any runtime argument name appears more than once.
-    ///
-    /// See [`RuntimeArgs::find_duplicate_name`].
     pub fn has_duplicate_names(&self) -> bool {
         self.find_duplicate_name().is_some()
     }
@@ -148,9 +141,7 @@ impl RuntimeArgs {
 
     /// Inserts a new named argument into the collection.
     ///
-    /// Returns an error if the collection already contains an argument with the same name. Building
-    /// a collection that intentionally holds duplicate names (e.g. to exercise validation of
-    /// deserialized args) must go through the `From<Vec<NamedArg>>` conversion instead.
+    /// Returns an error if the collection already contains an argument with the same name.
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), CLValueError>
     where
         K: Into<String>,

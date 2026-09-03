@@ -752,12 +752,11 @@ pub fn execute_finalized_block(
                                 if new_args.insert(ARG_AMOUNT, remaining).is_ok() {
                                     for named in wasm_v1_request.args.named_args() {
                                         if named.name() != ARG_AMOUNT {
-                                            // This insert fails only if `named.name()` is
-                                            // already present in `new_args`, i.e. the
-                                            // transaction carried two runtime args with the
-                                            // same name. Such duplicates should have been
-                                            // rejected when the transaction was accepted. If
-                                            // one slips through we must not abort block
+                                            // This insert fails only if transaction carried
+                                            // two runtime args with the same name. Such
+                                            // duplicates should have been rejected long before
+                                            // execution.
+                                            // If one slips through we must not abort block
                                             // execution over it, because that would crash the
                                             // network. The outcome is deterministic either
                                             // way: the first value for a given name is kept
