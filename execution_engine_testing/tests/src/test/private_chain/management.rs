@@ -908,7 +908,9 @@ fn make_call_contract_session_request(
         "entrypoint" => entrypoint,
         "contract_hash" => contract_hash,
     };
-    session_args.insert_cl_value("arguments", arguments_any);
+    session_args
+        .insert_cl_value("arguments", arguments_any)
+        .expect("should insert arguments");
 
     ExecuteRequestBuilder::standard(account_hash, CALL_CONTRACT_PROXY, session_args).build()
 }

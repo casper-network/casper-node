@@ -115,28 +115,64 @@ impl RuntimeArgs {
         self.0.len()
     }
 
+    /// Returns the name of a runtime argument that appears more than once, or `None` if every
+    /// argument name is unique.
+    ///
+    /// Names are compared by the first element of the [`NamedArg`] tuple. When several names are
+    /// duplicated, the one returned is unspecified.
+    ///
+    /// Implemented by collecting the names, sorting them and scanning for equal neighbours. This
+    /// was measured to be faster than both accumulating seen names in a `BTreeSet` and collecting
+    /// into a `BTreeMap` to compare lengths, across the full range of argument counts a transaction
+    /// can carry, while needing only a single allocation and no hashing.
+    pub fn find_duplicate_name(&self) -> Option<&str> {
+        let mut names: Vec<&str> = self.0.iter().map(NamedArg::name).collect();
+        names.sort_unstable();
+        names
+            .windows(2)
+            .find(|pair| pair[0] == pair[1])
+            .map(|pair| pair[0])
+    }
+
+    /// Returns `true` if any runtime argument name appears more than once.
+    ///
+    /// See [`RuntimeArgs::find_duplicate_name`].
+    pub fn has_duplicate_names(&self) -> bool {
+        self.find_duplicate_name().is_some()
+    }
+
     /// Returns `true` if the collection of arguments is empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Inserts a new named argument into the collection.
+    ///
+    /// Returns an error if the collection already contains an argument with the same name. Building
+    /// a collection that intentionally holds duplicate names (e.g. to exercise validation of
+    /// deserialized args) must go through the `From<Vec<NamedArg>>` conversion instead.
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), CLValueError>
     where
         K: Into<String>,
         V: CLTyped + ToBytes,
     {
         let cl_value = CLValue::from_t(value)?;
-        self.0.push(NamedArg(key.into(), cl_value));
-        Ok(())
+        self.insert_cl_value(key, cl_value)
     }
 
     /// Inserts a new named argument into the collection.
-    pub fn insert_cl_value<K>(&mut self, key: K, cl_value: CLValue)
+    ///
+    /// Returns an error if the collection already contains an argument with the same name.
+    pub fn insert_cl_value<K>(&mut self, key: K, cl_value: CLValue) -> Result<(), CLValueError>
     where
         K: Into<String>,
     {
-        self.0.push(NamedArg(key.into(), cl_value));
+        let name = key.into();
+        if self.0.iter().any(|arg| arg.name() == name) {
+            return Err(CLValueError::Serialization(Error::Formatting));
+        }
+        self.0.push(NamedArg(name, cl_value));
+        Ok(())
     }
 
     /// Returns all the values of the named args.
@@ -233,8 +269,9 @@ impl FromBytes for RuntimeArgs {
 
 /// Macro that makes it easier to construct named arguments.
 ///
-/// NOTE: This macro does not propagate possible errors that could occur while creating a
-/// [`CLValue`]. For such cases creating [`RuntimeArgs`] manually is recommended.
+/// NOTE: This macro unwraps the result of each [`RuntimeArgs::insert`], so it panics if creating a
+/// [`CLValue`] fails or if the same key is given twice. For such cases creating [`RuntimeArgs`]
+/// manually is recommended.
 ///
 /// # Example usage
 /// ```
@@ -375,6 +412,85 @@ mod tests {
             args.try_get_number(ARG_AMOUNT).expect("should get amount"),
             U512::zero()
         );
+    }
+
+    #[test]
+    fn should_detect_duplicate_arg_names() {
+        let no_dupes = runtime_args! {
+            "foo" => 1i32,
+            "bar" => 2i32,
+            "qux" => 3i32,
+        };
+        assert_eq!(no_dupes.find_duplicate_name(), None);
+        assert!(!no_dupes.has_duplicate_names());
+
+        let empty = RuntimeArgs::new();
+        assert_eq!(empty.find_duplicate_name(), None);
+
+        // `insert` rejects duplicate names, so a collection holding them can only be built via the
+        // `From<Vec<NamedArg>>` conversion (as happens when args are deserialized).
+        let cl_value = CLValue::from_t(1i32).unwrap();
+        let with_dupes = RuntimeArgs::from(vec![
+            NamedArg::new(String::from("foo"), cl_value.clone()),
+            NamedArg::new(String::from("bar"), cl_value.clone()),
+            NamedArg::new(String::from("foo"), cl_value),
+        ]);
+        assert_eq!(with_dupes.find_duplicate_name(), Some("foo"));
+        assert!(with_dupes.has_duplicate_names());
+    }
+
+    #[test]
+    fn duplicate_check_must_not_reorder_args() {
+        // The order args are received in is load-bearing: the transaction body hash and signatures
+        // are computed over the serialized args, so the duplicate-name check must never reorder
+        // them. Names here are deliberately not in sorted order.
+        let value = CLValue::from_t(1i32).unwrap();
+        let args = RuntimeArgs::from(vec![
+            NamedArg::new(String::from("zebra"), value.clone()),
+            NamedArg::new(String::from("apple"), value.clone()),
+            NamedArg::new(String::from("apple"), value.clone()),
+            NamedArg::new(String::from("mango"), value),
+        ]);
+        let names_before: Vec<&str> = args.named_args().map(NamedArg::name).collect();
+        let bytes_before = args.to_bytes().unwrap();
+
+        // Running the checks must not mutate `args` in any way.
+        assert_eq!(args.find_duplicate_name(), Some("apple"));
+        assert!(args.has_duplicate_names());
+
+        let names_after: Vec<&str> = args.named_args().map(NamedArg::name).collect();
+        assert_eq!(names_before, vec!["zebra", "apple", "apple", "mango"]);
+        assert_eq!(names_before, names_after);
+        assert_eq!(bytes_before, args.to_bytes().unwrap());
+    }
+
+    #[test]
+    fn insert_should_reject_duplicate_names() {
+        let mut args = RuntimeArgs::new();
+        assert!(args.insert("a", 1i32).is_ok());
+        assert!(args.insert("b", 2i32).is_ok());
+        assert!(args.insert("a", 3i32).is_err());
+        assert_eq!(args.len(), 2);
+        // The original value is retained; the rejected insert has no effect.
+        assert_eq!(args.get("a").cloned().unwrap().into_t::<i32>().unwrap(), 1);
+
+        let mut args = RuntimeArgs::new();
+        args.insert_cl_value("x", CLValue::from_t(1i32).unwrap())
+            .unwrap();
+        assert!(args
+            .insert_cl_value("x", CLValue::from_t(2i32).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    #[should_panic]
+    fn runtime_args_macro_should_panic_on_duplicate_key() {
+        // The macro unwraps each `insert`, so a repeated key panics.
+        let _ = runtime_args! {
+            "foo" => 1i32,
+            "bar" => 2i32,
+            "foo" => 3i32,
+        };
     }
 
     #[test]

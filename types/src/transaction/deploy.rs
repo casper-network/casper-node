@@ -49,8 +49,8 @@ use crate::{
         METHOD_REDELEGATE, METHOD_UNDELEGATE, METHOD_WITHDRAW_BID,
     },
     testing::TestRng,
-    transaction::RuntimeArgs,
-    AddressableEntityHash, URef, DEFAULT_MAX_PAYMENT_MOTES, DEFAULT_MIN_TRANSFER_MOTES,
+    transaction::{NamedArg, RuntimeArgs},
+    AddressableEntityHash, CLValue, URef, DEFAULT_MAX_PAYMENT_MOTES, DEFAULT_MIN_TRANSFER_MOTES,
 };
 use crate::{
     bytesrepr::{self, FromBytes, ToBytes},
@@ -1119,6 +1119,27 @@ impl Deploy {
         Self::random_transfer_with_session(rng, session)
     }
 
+    /// Returns a random invalid `Deploy` whose session args contain a duplicated arg name.
+    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    pub fn random_with_duplicate_session_args(rng: &mut TestRng) -> Self {
+        let session = ExecutableDeployItem::StoredContractByName {
+            name: "Test".to_string(),
+            entry_point: "call".to_string(),
+            args: duplicate_named_args("dup"),
+        };
+        Self::random_transfer_with_session(rng, session)
+    }
+
+    /// Returns a random invalid `Deploy` whose payment args contain a duplicated arg name.
+    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    pub fn random_with_duplicate_payment_args(rng: &mut TestRng) -> Self {
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: duplicate_named_args("amount"),
+        };
+        Self::random_transfer_with_payment(rng, payment)
+    }
+
     /// Returns a random invalid `Deploy` with empty session bytes.
     #[cfg(any(all(feature = "std", feature = "testing"), test))]
     pub fn random_with_empty_session_module_bytes(rng: &mut TestRng) -> Self {
@@ -1777,6 +1798,19 @@ pub fn calculate_lane_id_for_deploy(
         .map_err(Into::into)
 }
 
+/// Builds a `RuntimeArgs` containing two args that share `name`.
+///
+/// `RuntimeArgs::insert` rejects duplicates, so this goes through the `From<Vec<NamedArg>>`
+/// conversion to mimic a maliciously-crafted / deserialized set of args.
+#[cfg(any(all(feature = "std", feature = "testing"), test))]
+fn duplicate_named_args(name: &str) -> RuntimeArgs {
+    let value = CLValue::from_t(1u8).expect("should create CLValue");
+    RuntimeArgs::from(vec![
+        NamedArg::new(name.to_string(), value.clone()),
+        NamedArg::new(name.to_string(), value),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use std::{iter, time::Duration};
@@ -1825,7 +1859,9 @@ mod tests {
             let mut transfer_args = RuntimeArgs::new();
             let value = CLValue::from_t(U512::from(DEFAULT_MIN_TRANSFER_MOTES))
                 .expect("should create CLValue");
-            transfer_args.insert_cl_value("amount", value);
+            transfer_args
+                .insert_cl_value("amount", value)
+                .expect("should insert amount");
             transfer_args
         };
         Deploy::new_signed(
@@ -2472,7 +2508,9 @@ mod tests {
             let mut transfer_args = RuntimeArgs::new();
             let value = CLValue::from_t(U512::from(DEFAULT_MIN_TRANSFER_MOTES))
                 .expect("should create CLValue");
-            transfer_args.insert_cl_value("amount", value);
+            transfer_args
+                .insert_cl_value("amount", value)
+                .expect("should insert amount");
             transfer_args
         };
 

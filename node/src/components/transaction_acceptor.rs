@@ -172,6 +172,15 @@ impl TransactionAcceptor {
             return self.reject_transaction(effect_builder, *event_metadata, error);
         }
 
+        // Reject transactions carrying runtime args with duplicate names.
+        if let Err(error) = event_metadata
+            .meta_transaction
+            .ensure_no_duplicate_args()
+            .map_err(Error::InvalidTransaction)
+        {
+            return self.reject_transaction(effect_builder, *event_metadata, error);
+        }
+
         // We only perform expiry checks on transactions received from the client.
         let current_node_timestamp = event_metadata.verification_start_timestamp;
         if event_metadata.source.is_client()

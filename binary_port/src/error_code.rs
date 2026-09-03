@@ -371,7 +371,11 @@ pub enum ErrorCode {
     #[error("the transaction invocation target is unsupported under V2 runtime")]
     UnsupportedInvocationTarget = 117,
     #[error("the transaction contained an invalid initiator")]
-    InvalidInitiator,
+    InvalidInitiator = 118,
+    #[error("the Transaction::V1 contains a runtime argument name that is used more than once")]
+    InvalidTransactionDuplicateArg = 119,
+    #[error("the Transaction::Deploy contains a runtime argument name that is used more than once")]
+    InvalidDeployDuplicateArg = 120,
 }
 
 impl TryFrom<u16> for ErrorCode {
@@ -457,6 +461,7 @@ impl From<InvalidDeploy> for ErrorCode {
             InvalidDeploy::InvalidPaymentAmount => ErrorCode::InvalidDeployInvalidPaymentAmount,
             InvalidDeploy::PricingModeNotSupported => ErrorCode::PricingModeNotSupported,
             InvalidDeploy::InvalidInitiator => ErrorCode::InvalidInitiator,
+            InvalidDeploy::DuplicateArg { .. } => ErrorCode::InvalidDeployDuplicateArg,
             _ => ErrorCode::InvalidDeployUnspecified,
         }
     }
@@ -575,6 +580,9 @@ impl From<InvalidTransactionV1> for ErrorCode {
                 ErrorCode::UnsupportedInvocationTarget
             }
             InvalidTransactionV1::InvalidInitiator => ErrorCode::InvalidInitiator,
+            InvalidTransactionV1::DuplicateArg { .. } => {
+                ErrorCode::InvalidTransactionDuplicateArg
+            }
             _other => ErrorCode::InvalidTransactionUnspecified,
         }
     }
