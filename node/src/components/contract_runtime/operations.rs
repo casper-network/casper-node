@@ -463,10 +463,34 @@ pub fn execute_finalized_block(
                     &transaction.to_payment_input_data(),
                 ) {
                     Ok(mut pay_request) => {
-                        pay_request
-                            .args
+                        let mut new_args = casper_types::RuntimeArgs::new();
+                        new_args
                             .insert(ARG_AMOUNT, artifact_builder.cost_to_use())
                             .map_err(|e| BlockExecutionError::PaymentError(e.to_string()))?;
+                        for named in pay_request.args.named_args() {
+                            if named.name() != ARG_AMOUNT {
+                                // This insert fails only if the transaction carried two
+                                // runtime args with the same name. Such duplicates should
+                                // have been rejected long before execution. If one slips
+                                // through we must not abort block execution over it, because
+                                // that would crash the network. The outcome is deterministic
+                                // either way: the first value for a given name is kept and
+                                // any later duplicate is ignored. So we log the error and
+                                // carry on.
+                                if let Err(error) =
+                                    new_args.insert_cl_value(named.name(), named.cl_value().clone())
+                                {
+                                    error!(
+                                        %transaction_hash,
+                                        %error,
+                                        arg_name = %named.name(),
+                                        "transaction has duplicate runtime arg names; keeping \
+                                         the first value and ignoring the duplicate"
+                                    );
+                                }
+                            }
+                        }
+                        pay_request.args = new_args;
                         execution_engine_v1.execute(&scratch_state, pay_request)
                     }
                     Err(error) => {
