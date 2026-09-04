@@ -121,12 +121,11 @@ impl RuntimeArgs {
     /// Names are compared by the first element of the [`NamedArg`] tuple. When several names are
     /// duplicated, the one returned is unspecified.
     pub fn find_duplicate_name(&self) -> Option<&str> {
-        let mut names: Vec<&str> = self.0.iter().map(NamedArg::name).collect();
-        names.sort_unstable();
-        names
-            .windows(2)
-            .find(|pair| pair[0] == pair[1])
-            .map(|pair| pair[0])
+        let mut args: Vec<&NamedArg> = self.0.iter().collect();
+        args.sort_unstable_by(|lhs, rhs| lhs.name().cmp(rhs.name()));
+        args.windows(2)
+            .find(|pair| pair[0].name() == pair[1].name())
+            .map(|pair| pair[0].name())
     }
 
     /// Returns `true` if any runtime argument name appears more than once.
