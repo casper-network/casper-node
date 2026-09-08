@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
     sync::{
-        mpsc::{self, UnboundedSender},
+        mpsc::{self, Sender},
         watch,
     },
     task::JoinHandle,
@@ -75,11 +75,6 @@ use tokio::{
 use tokio_openssl::SslStream;
 use tokio_util::codec::LengthDelimitedCodec;
 use tracing::{debug, error, info, trace, warn, Instrument, Span};
-
-#[cfg(test)]
-use futures::{future::BoxFuture, FutureExt};
-
-use casper_types::{EraId, PublicKey, SecretKey};
 
 pub(crate) use self::{
     bincode_format::BincodeFormat,
@@ -121,6 +116,10 @@ use crate::{
     utils::{self, display_error, Source},
     NodeRng,
 };
+use casper_types::{EraId, PublicKey, SecretKey};
+#[cfg(test)]
+use futures::{future::BoxFuture, FutureExt};
+use tokio::sync::{mpsc::error::TrySendError, OwnedSemaphorePermit};
 
 const COMPONENT_NAME: &str = "network";
 
@@ -153,7 +152,7 @@ const PING_RETRIES: u16 = 5;
 #[derive(Clone, DataSize, Debug)]
 pub(crate) struct OutgoingHandle<P> {
     #[data_size(skip)] // Unfortunately, there is no way to inspect an `UnboundedSender`.
-    sender: UnboundedSender<MessageQueueItem<P>>,
+    sender: Sender<MessageQueueItem<P>>,
     peer_addr: SocketAddr,
 }
 
@@ -501,9 +500,17 @@ where
                 error!(kind=%msg.classify(), node_id=%dest, "sending unsafe message to syncing node");
             }
 
-            if let Err(msg) = connection.sender.send((msg, opt_responder)) {
-                // We lost the connection, but that fact has not reached us yet.
-                warn!(our_id=%self.context.our_id(), %dest, ?msg, "dropped outgoing message, lost connection");
+            if let Err(msg) = connection.sender.try_send((msg, opt_responder)) {
+                match msg {
+                    TrySendError::Full(_) => {
+                        // The bounded channel is full.
+                        warn!(our_id=%self.context.our_id(), %dest, ?msg, "bounded message queue has been filled");
+                    }
+                    TrySendError::Closed(_) => {
+                        // We lost the connection, but that fact has not reached us yet.
+                        warn!(our_id=%self.context.our_id(), %dest, ?msg, "dropped outgoing message, lost connection");
+                    }
+                }
             } else {
                 self.net_metrics.queued_messages.inc();
             }
@@ -517,6 +524,7 @@ where
         &mut self,
         incoming: Box<IncomingConnection<P>>,
         span: Span,
+        permit: Box<OwnedSemaphorePermit>,
     ) -> Effects<Event<P>> {
         span.clone().in_scope(|| match *incoming {
             IncomingConnection::FailedEarly {
@@ -587,7 +595,6 @@ where
                     .add_incoming(peer_addr, Instant::now())
                 {
                     self.connection_completed(peer_id);
-
                     // We should NOT update the syncing set when we receive an incoming connection,
                     // because the `message_sender` which is handling the corresponding outgoing
                     // connection will not receive the update of the syncing state of the remote
@@ -610,6 +617,8 @@ where
                         self.channel_management().close_incoming_receiver.clone(),
                         peer_id,
                         span.clone(),
+                        self.outgoing_manager.config.clone(),
+                        permit,
                     )
                     .instrument(span)
                     .event(move |result| Event::IncomingClosed {
@@ -638,7 +647,6 @@ where
                 Ok(()) => info!("regular connection closing"),
                 Err(ref err) => warn!(err = display_error(err), "connection dropped"),
             }
-
             // Update the connection symmetries.
             if let Entry::Occupied(mut entry) = self.connection_symmetries.entry(peer_id) {
                 if entry.get_mut().remove_incoming(peer_addr, Instant::now()) {
@@ -757,7 +765,7 @@ where
             } => {
                 info!("new outgoing connection established");
 
-                let (sender, receiver) = mpsc::unbounded_channel();
+                let (sender, receiver) = mpsc::channel(1024);
                 let handle = OutgoingHandle { sender, peer_addr };
 
                 let request = self
@@ -937,7 +945,6 @@ where
             }
             Message::Ping { nonce } => {
                 // Send a pong. Incoming pings and pongs are rate limited.
-
                 self.send_message(peer_id, Arc::new(Message::Pong { nonce }), None);
                 Effects::new()
             }
@@ -1021,6 +1028,10 @@ where
             .filter(|(_node_id, sym)| matches!(sym, ConnectionSymmetry::Symmetric { .. }))
             .count()
             >= self.cfg.min_peers_for_initialization as usize
+    }
+
+    pub(crate) fn max_concurrent_incoming_connections(&self) -> u32 {
+        self.cfg.max_concurrent_incoming_connections
     }
 
     #[cfg(test)]
@@ -1194,9 +1205,11 @@ where
                     );
                     Effects::new()
                 }
-                Event::IncomingConnection { incoming, span } => {
-                    self.handle_incoming_connection(incoming, span)
-                }
+                Event::IncomingConnection {
+                    incoming,
+                    span,
+                    permit,
+                } => self.handle_incoming_connection(incoming, span, permit),
                 Event::IncomingMessage { peer_id, msg, span } => {
                     self.handle_incoming_message(effect_builder, *peer_id, *msg, span)
                 }

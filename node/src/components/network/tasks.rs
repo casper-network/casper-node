@@ -1,18 +1,5 @@
 //! Tasks run by the component.
 
-use std::{
-    error::Error as StdError,
-    fmt::Display,
-    io,
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Weak,
-    },
-    time::Duration,
-};
-
 use bincode::Options;
 use futures::{
     future::{self, Either},
@@ -27,9 +14,23 @@ use openssl::{
 use prometheus::IntGauge;
 use rand::Rng;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    error::Error as StdError,
+    fmt::Display,
+    io,
+    io::ErrorKind,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
-    sync::{mpsc::UnboundedReceiver, watch, Semaphore},
+    sync::{mpsc::Receiver, watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
 };
 use tokio_openssl::SslStream;
 use tokio_serde::{Deserializer, Serializer};
@@ -54,7 +55,9 @@ use super::{
     Transport,
 };
 use crate::{
-    components::network::{framed_transport, BincodeFormat, Config, FromIncoming},
+    components::network::{
+        framed_transport, outgoing::OutgoingConfig, BincodeFormat, Config, FromIncoming,
+    },
     effect::{
         announcements::PeerBehaviorAnnouncement, requests::NetworkRequest, AutoClosingResponder,
         EffectBuilder,
@@ -238,6 +241,9 @@ where
     is_syncing: AtomicBool,
     /// If false, will not allow handshake.
     allow_handshake: bool,
+    /// Represents the maximum number of concurrent unique incoming connections the
+    /// node will service at a given time.
+    max_concurrent_incoming_connections: usize,
 }
 
 impl<REv> NetworkContext<REv> {
@@ -254,6 +260,12 @@ impl<REv> NetworkContext<REv> {
             usize::MAX
         } else {
             cfg.max_in_flight_demands as usize
+        };
+
+        let max_concurrent_incoming_connections = if cfg.max_concurrent_incoming_connections == 0 {
+            usize::MAX
+        } else {
+            cfg.max_concurrent_incoming_connections as usize
         };
 
         let Identity {
@@ -281,6 +293,7 @@ impl<REv> NetworkContext<REv> {
             max_in_flight_demands,
             is_syncing: AtomicBool::new(false),
             allow_handshake,
+            max_concurrent_incoming_connections,
         }
     }
 
@@ -606,34 +619,43 @@ pub(super) async fn server<P, REv>(
     // We first create a future that never terminates, handling incoming connections:
     let accept_connections = async {
         let event_queue = context.event_queue.expect("component not initialized");
+        let in_flight = Arc::new(Semaphore::new(context.max_concurrent_incoming_connections));
         loop {
             // We handle accept errors here, since they can be caused by a temporary resource
             // shortage or the remote side closing the connection while it is waiting in
             // the queue.
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
-                    // The span setup here is used throughout the entire lifetime of the connection.
+                    // The span is lexically scoped to the stream.
                     let span =
                         error_span!("incoming", %peer_addr, peer_id=Empty, consensus_key=Empty);
-
                     let context = context.clone();
                     let handler_span = span.clone();
-                    tokio::spawn(
-                        async move {
-                            let incoming =
-                                handle_incoming(context.clone(), stream, peer_addr).await;
-                            event_queue
-                                .schedule(
-                                    Event::IncomingConnection {
-                                        incoming: Box::new(incoming),
-                                        span,
-                                    },
-                                    QueueKind::NetworkIncoming,
-                                )
-                                .await;
+                    match in_flight.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            tokio::spawn(
+                                async move {
+                                    let incoming =
+                                        handle_incoming(context.clone(), stream, peer_addr).await;
+                                    event_queue
+                                        .schedule(
+                                            Event::IncomingConnection {
+                                                incoming: Box::new(incoming),
+                                                span,
+                                                permit: Box::new(permit),
+                                            },
+                                            QueueKind::NetworkIncoming,
+                                        )
+                                        .await;
+                                }
+                                .instrument(handler_span),
+                            );
                         }
-                        .instrument(handler_span),
-                    );
+                        Err(ref err) => {
+                            warn!(%context.our_id, err=display_error(err), "dropping incoming connection during accept due to acqusition error");
+                            drop(stream);
+                        }
+                    };
                 }
 
                 // TODO: Handle resource errors gracefully.
@@ -644,7 +666,19 @@ pub(super) async fn server<P, REv>(
                 //       The code in its current state will consume 100% CPU if local resource
                 //       exhaustion happens, as no distinction is made and no delay introduced.
                 Err(ref err) => {
-                    warn!(%context.our_id, err=display_error(err), "dropping incoming connection during accept")
+                    warn!(%context.our_id, err=display_error(err), "dropping incoming connection during accept");
+                    let kind = err.kind();
+                    match kind {
+                        ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::NotConnected => {
+                            info!("remote connection error dropping stream");
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -666,6 +700,7 @@ pub(super) async fn server<P, REv>(
 /// Network message reader.
 ///
 /// Schedules all received messages until the stream is closed or an error occurs.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn message_reader<REv, P>(
     context: Arc<NetworkContext<REv>>,
     mut stream: SplitStream<FullTransport<P>>,
@@ -673,6 +708,8 @@ pub(super) async fn message_reader<REv, P>(
     mut close_incoming_receiver: watch::Receiver<()>,
     peer_id: NodeId,
     span: Span,
+    config: OutgoingConfig,
+    incoming_connection_permit: Box<OwnedSemaphorePermit>,
 ) -> io::Result<()>
 where
     P: DeserializeOwned + Send + Display + Payload,
@@ -686,18 +723,43 @@ where
     let event_queue = context.event_queue.expect("component not initialized");
 
     let read_messages = async move {
+        let mut last_received_timestamp = Instant::now();
+        let mut invalid_message_count = 0;
         while let Some(msg_result) = stream.next().await {
             match msg_result {
                 Ok(msg) => {
+                    let effect_builder = EffectBuilder::new(event_queue);
+                    match msg {
+                        Message::Handshake { .. } | Message::Pong { .. } | Message::Payload(_) => {}
+                        Message::Ping { .. } => {
+                            if last_received_timestamp.elapsed() < config.health.ping_interval {
+                                invalid_message_count += 1;
+                            }
+
+                            if invalid_message_count >= config.health.pong_limit {
+                                let err = io::Error::new(
+                                    ErrorKind::Other,
+                                    "too many invalid messages received closing connection",
+                                );
+
+                                error!("spam detected closing message reader");
+                                return Err(err);
+                            }
+                            last_received_timestamp = Instant::now();
+                        }
+                    }
                     trace!(%msg, "message received");
 
-                    let effect_builder = EffectBuilder::new(event_queue);
+                    //Ensure we have the proper amount
+                    // of resources, then push it to the reactor.
+                    limiter
+                        .request_allowance(
+                            msg.payload_incoming_resource_estimate(&context.payload_weights),
+                        )
+                        .await;
 
                     match msg.try_into_demand(effect_builder, peer_id) {
                         Ok((event, wait_for_response)) => {
-                            // Note: For now, demands bypass the limiter, as we expect the
-                            //       backpressure to handle this instead.
-
                             // Acquire a permit. If we are handling too many demands at this
                             // time, this will block, halting the processing of new message,
                             // thus letting the peer they have reached their maximum allowance.
@@ -711,7 +773,7 @@ where
                                 //       we exit with an error and close the connection.
                                 .map_err(|_| {
                                     io::Error::new(
-                                        io::ErrorKind::Other,
+                                        ErrorKind::Other,
                                         "demand limiter semaphore closed unexpectedly",
                                     )
                                 })?;
@@ -750,16 +812,7 @@ where
                                 .await;
                         }
                         Err(msg) => {
-                            // We've received a non-demand message. Ensure we have the proper amount
-                            // of resources, then push it to the reactor.
-                            limiter
-                                .request_allowance(
-                                    msg.payload_incoming_resource_estimate(
-                                        &context.payload_weights,
-                                    ),
-                                )
-                                .await;
-
+                            // We've received a non-demand message.
                             let queue_kind = if msg.is_low_priority() {
                                 QueueKind::NetworkLowPriority
                             } else {
@@ -799,6 +852,8 @@ where
         Either::Left(_) => info!("shutting down incoming connection message reader"),
         Either::Right(_) => (),
     }
+    info!("dropping permit in incoming message reader");
+    drop(incoming_connection_permit);
     Ok(())
 }
 
@@ -806,7 +861,7 @@ where
 ///
 /// Reads from a channel and sends all messages, until the stream is closed or an error occurs.
 pub(super) async fn message_sender<P>(
-    mut queue: UnboundedReceiver<MessageQueueItem<P>>,
+    mut queue: Receiver<MessageQueueItem<P>>,
     mut sink: SplitSink<FullTransport<P>, Arc<Message<P>>>,
     limiter: LimiterHandle,
     counter: IntGauge,

@@ -282,7 +282,7 @@ where
     }
 }
 
-#[derive(DataSize, Debug)]
+#[derive(DataSize, Debug, Clone)]
 /// Connection settings for the outgoing connection manager.
 pub struct OutgoingConfig {
     /// The maximum number of attempts before giving up and forgetting an address, if permitted.
@@ -318,7 +318,7 @@ where
     E: DataSize,
 {
     /// Outgoing connections subsystem configuration.
-    config: OutgoingConfig,
+    pub(super) config: OutgoingConfig,
     /// Mapping of address to their current connection state.
     pub(super) outgoing: HashMap<SocketAddr, Outgoing<H, E>>,
     /// Routing table.

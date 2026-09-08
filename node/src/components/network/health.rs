@@ -33,7 +33,7 @@ pub(crate) struct ConnectionHealth {
 }
 
 /// Health check configuration.
-#[derive(DataSize, Debug)]
+#[derive(DataSize, Debug, Clone)]
 pub(crate) struct HealthConfig {
     /// How often to send a ping to ensure a connection is established.
     ///

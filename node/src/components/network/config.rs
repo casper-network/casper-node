@@ -54,6 +54,7 @@ impl Default for Config {
             blocklist_retain_min_duration: TimeDiff::from_seconds(600),
             blocklist_retain_max_duration: TimeDiff::from_seconds(1600),
             identity: None,
+            max_concurrent_incoming_connections: 300,
         }
     }
 }
@@ -123,6 +124,8 @@ pub struct Config {
     /// An identity will be automatically generated when starting up a node if this option is
     /// unspecified.
     pub identity: Option<IdentityConfig>,
+    /// The maximum number of concurrent incoming connections to be handled by the node.
+    pub max_concurrent_incoming_connections: u32,
 }
 
 #[cfg(test)]

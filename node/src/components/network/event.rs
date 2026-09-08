@@ -10,6 +10,7 @@ use derive_more::From;
 use futures::stream::{SplitSink, SplitStream};
 use serde::Serialize;
 use static_assertions::const_assert;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::Span;
 
 use casper_types::PublicKey;
@@ -35,6 +36,8 @@ pub(crate) enum Event<P> {
         incoming: Box<IncomingConnection<P>>,
         #[serde(skip)]
         span: Span,
+        #[serde(skip)]
+        permit: Box<OwnedSemaphorePermit>,
     },
 
     /// Received network message.
@@ -112,7 +115,11 @@ impl<P: Display> Display for Event<P> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Event::Initialize => write!(f, "initialize"),
-            Event::IncomingConnection { incoming, span: _ } => {
+            Event::IncomingConnection {
+                incoming,
+                span: _,
+                permit: _,
+            } => {
                 write!(f, "incoming connection: {}", incoming)
             }
             Event::IncomingMessage {
