@@ -133,13 +133,14 @@ impl MainReactor {
             // node is not permitted to be a validator with no_sync behavior.
             return None;
         }
-        
-        if (self.chainspec.core_config.validator_slots * 3) < self.net.max_concurrent_incoming_connections() {
+
+        if (self.chainspec.core_config.validator_slots * 3)
+            > self.net.max_concurrent_incoming_connections()
+        {
             // node is not permitted to be a validator if its max concurrent is fewer than thrice
             // the number of the validator slots
             return None;
         }
-        
 
         if self.block_synchronizer.forward_progress().is_active() {
             debug!("KeepUp: still syncing a block");
