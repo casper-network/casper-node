@@ -6695,7 +6695,6 @@ fn protocol_upgrade_corrects_out_of_bound_delegations_for_validators() {
     assert!(pre_upgrade_delegator_bid <= U512::from(validator_maximum_delegation_amount));
 }
 
-
 #[ignore]
 #[test]
 fn should_evict_validators_regardless_of_bridge_length() {
@@ -6748,7 +6747,7 @@ fn should_evict_validators_regardless_of_bridge_length() {
             ARG_AMOUNT => U512::from(SYSTEM_TRANSFER_AMOUNT)
         },
     )
-        .build();
+    .build();
 
     let run_genesis_request = utils::create_run_genesis_request(accounts);
 
@@ -6760,21 +6759,20 @@ fn should_evict_validators_regardless_of_bridge_length() {
 
     let mut current_public_key = BID_ACCOUNT_1_PK.clone();
     for _ in 0..22 {
-        let new_public_key = PublicKey::from(&SecretKey::generate_ed25519().expect("must make secret key"));
+        let new_public_key =
+            PublicKey::from(&SecretKey::generate_ed25519().expect("must make secret key"));
         let new_account_hash = new_public_key.to_account_hash();
         let system_fund_request = ExecuteRequestBuilder::standard(
             *DEFAULT_ACCOUNT_ADDR,
             CONTRACT_TRANSFER_TO_ACCOUNT,
             runtime_args! {
-            "target" => new_account_hash,
-            ARG_AMOUNT => U512::from(SYSTEM_TRANSFER_AMOUNT)
-        },
+                "target" => new_account_hash,
+                ARG_AMOUNT => U512::from(SYSTEM_TRANSFER_AMOUNT)
+            },
         )
-            .build();
+        .build();
 
-        builder.exec(system_fund_request)
-            .expect_success()
-            .commit();
+        builder.exec(system_fund_request).expect_success().commit();
 
         let change_bid_public_key_request = ExecuteRequestBuilder::standard(
             current_public_key.to_account_hash(),
@@ -6784,8 +6782,7 @@ fn should_evict_validators_regardless_of_bridge_length() {
                 ARG_NEW_PUBLIC_KEY => new_public_key.clone()
             },
         )
-            .build();
-
+        .build();
 
         builder
             .exec(change_bid_public_key_request)
@@ -6793,20 +6790,21 @@ fn should_evict_validators_regardless_of_bridge_length() {
             .commit();
 
         current_public_key = new_public_key;
-
     }
 
-    let current_bid = builder.get_validator_bid(current_public_key.clone())
+    let current_bid = builder
+        .get_validator_bid(current_public_key.clone())
         .expect("must get current validator bid");
 
     assert!(!current_bid.inactive());
 
     builder.run_auction(
-     DEFAULT_GENESIS_TIMESTAMP_MILLIS,
+        DEFAULT_GENESIS_TIMESTAMP_MILLIS,
         vec![BID_ACCOUNT_1_PK.clone()],
     );
 
-    let current_bid = builder.get_validator_bid(current_public_key)
+    let current_bid = builder
+        .get_validator_bid(current_public_key)
         .expect("must get current validator bid");
 
     assert!(current_bid.inactive());
