@@ -463,10 +463,34 @@ pub fn execute_finalized_block(
                     &transaction.to_payment_input_data(),
                 ) {
                     Ok(mut pay_request) => {
-                        pay_request
-                            .args
+                        let mut new_args = casper_types::RuntimeArgs::new();
+                        new_args
                             .insert(ARG_AMOUNT, artifact_builder.cost_to_use())
                             .map_err(|e| BlockExecutionError::PaymentError(e.to_string()))?;
+                        for named in pay_request.args.named_args() {
+                            if named.name() != ARG_AMOUNT {
+                                // This insert fails only if the transaction carried two
+                                // runtime args with the same name. Such duplicates should
+                                // have been rejected long before execution. If one slips
+                                // through we must not abort block execution over it, because
+                                // that would crash the network. The outcome is deterministic
+                                // either way: the first value for a given name is kept and
+                                // any later duplicate is ignored. So we log the error and
+                                // carry on.
+                                if let Err(error) =
+                                    new_args.insert_cl_value(named.name(), named.cl_value().clone())
+                                {
+                                    error!(
+                                        %transaction_hash,
+                                        %error,
+                                        arg_name = %named.name(),
+                                        "transaction has duplicate runtime arg names; keeping \
+                                         the first value and ignoring the duplicate"
+                                    );
+                                }
+                            }
+                        }
+                        pay_request.args = new_args;
                         execution_engine_v1.execute(&scratch_state, pay_request)
                     }
                     Err(error) => {
@@ -744,22 +768,41 @@ pub fn execute_finalized_block(
                             // Otherwise the runtime would derive it freshly from the transaction
                             // `amount` arg, letting the session debit the caller main purse for
                             // the same amount that was already approved (and possibly spent) by
-                            // custom payment. `RuntimeArgs::insert` appends rather than replaces,
-                            // so we rebuild the args with `amount` taken from the post-payment
-                            // remaining spending limit.
+                            // custom payment. `RuntimeArgs::insert` rejects a name that is already
+                            // present, so we rebuild the args from scratch with `amount` set to
+                            // the post-payment remaining spending limit.
                             if let Some(remaining) = custom_payment_remaining_spending_limit {
                                 let mut new_args = casper_types::RuntimeArgs::new();
                                 if new_args.insert(ARG_AMOUNT, remaining).is_ok() {
                                     for named in wasm_v1_request.args.named_args() {
                                         if named.name() != ARG_AMOUNT {
-                                            new_args.insert_cl_value(
+                                            // This insert fails only if transaction carried
+                                            // two runtime args with the same name. Such
+                                            // duplicates should have been rejected long before
+                                            // execution.
+                                            // If one slips through we must not abort block
+                                            // execution over it, because that would crash the
+                                            // network. The outcome is deterministic either
+                                            // way: the first value for a given name is kept
+                                            // and any later duplicate is ignored. So we log
+                                            // the error and carry on.
+                                            if let Err(error) = new_args.insert_cl_value(
                                                 named.name(),
                                                 named.cl_value().clone(),
-                                            );
+                                            ) {
+                                                error!(
+                                                    %transaction_hash,
+                                                    %error,
+                                                    arg_name = %named.name(),
+                                                    "transaction has duplicate runtime arg \
+                                                     names; keeping the first value and \
+                                                     ignoring the duplicate"
+                                                );
+                                            }
                                         }
                                     }
-                                    wasm_v1_request.args = new_args;
                                 }
+                                wasm_v1_request.args = new_args;
                             }
                             trace!(%transaction_hash, ?lane_id, ?wasm_v1_request, "able to get wasm v1 request");
                             let wasm_v1_result =

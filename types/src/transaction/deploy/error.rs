@@ -164,6 +164,12 @@ pub enum InvalidDeploy {
 
     /// Invalid initiator for the deploy
     InvalidInitiator,
+
+    /// A runtime argument name is used more than once in the deploy's payment or session args.
+    DuplicateArg {
+        /// The name of the duplicated runtime argument.
+        arg_name: String,
+    },
 }
 
 impl Display for InvalidDeploy {
@@ -305,7 +311,10 @@ impl Display for InvalidDeploy {
                             }
             InvalidDeploy::InvalidPaymentAmount => write!(formatter, "invalid payment amount",),
             InvalidDeploy::PricingModeNotSupported => write!(formatter, "pricing mode not supported",),
-            InvalidDeploy::InvalidInitiator => write!(formatter, "invalid initiator")
+            InvalidDeploy::InvalidInitiator => write!(formatter, "invalid initiator"),
+            InvalidDeploy::DuplicateArg { arg_name } => {
+                write!(formatter, "duplicate runtime argument '{arg_name}'")
+            }
         }
     }
 }
@@ -347,7 +356,8 @@ impl StdError for InvalidDeploy {
             | InvalidDeploy::ExceededLaneGasLimit { .. }
             | InvalidDeploy::InvalidPaymentAmount
             | InvalidDeploy::PricingModeNotSupported
-            | InvalidDeploy::InvalidInitiator => None,
+            | InvalidDeploy::InvalidInitiator
+            | InvalidDeploy::DuplicateArg { .. } => None,
         }
     }
 }
