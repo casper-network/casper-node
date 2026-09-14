@@ -1151,7 +1151,7 @@ mod tests {
     fn transaction_with_cl_type_depth(depth: usize) -> Transaction {
         let cl_value = CLValue::from_components(nested_option_cl_type(depth), Vec::new());
         let mut args = RuntimeArgs::new();
-        args.insert_cl_value("x", cl_value);
+        args.insert_cl_value("x", cl_value).unwrap();
 
         let session = ExecutableDeployItem::ModuleBytes {
             module_bytes: Bytes::new(),
