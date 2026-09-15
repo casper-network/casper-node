@@ -607,6 +607,7 @@ where
 pub(super) async fn server<P, REv>(
     context: Arc<NetworkContext<REv>>,
     listener: tokio::net::TcpListener,
+    in_flight: Arc<Semaphore>,
     mut shutdown_receiver: watch::Receiver<()>,
 ) where
     REv: From<Event<P>> + Send,
@@ -619,7 +620,6 @@ pub(super) async fn server<P, REv>(
     // We first create a future that never terminates, handling incoming connections:
     let accept_connections = async {
         let event_queue = context.event_queue.expect("component not initialized");
-        let in_flight = Arc::new(Semaphore::new(context.max_concurrent_incoming_connections));
         loop {
             // We handle accept errors here, since they can be caused by a temporary resource
             // shortage or the remote side closing the connection while it is waiting in

@@ -9,11 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    components::network::config::DisconnectionPolicy,
+    utils::specimen::{Cache, LargestSpecimen, SizeEstimator},
+};
 use datasize::DataSize;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-
-use crate::utils::specimen::{Cache, LargestSpecimen, SizeEstimator};
 
 /// Connection health information.
 ///
@@ -45,6 +47,8 @@ pub(crate) struct HealthConfig {
     pub(crate) ping_retries: u16,
     /// How many spurious pongs to tolerate before banning a peer.
     pub(crate) pong_limit: u32,
+    /// The disconnection policy during housekeeping
+    pub(crate) policy: DisconnectionPolicy,
 }
 
 /// A timestamp with an associated nonce.
@@ -270,7 +274,7 @@ mod tests {
     use assert_matches::assert_matches;
     use rand::Rng;
 
-    use super::{ConnectionHealth, HealthCheckOutcome, HealthConfig};
+    use super::{ConnectionHealth, DisconnectionPolicy, HealthCheckOutcome, HealthConfig};
     use crate::{
         components::network::health::TaggedTimestamp, testing::test_clock::TestClock,
         types::NodeRng,
@@ -284,6 +288,7 @@ mod tests {
                 ping_timeout: Duration::from_secs(2),
                 ping_retries: 3,
                 pong_limit: 6,
+                policy: DisconnectionPolicy::Neutral,
             }
         }
     }

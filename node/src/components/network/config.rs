@@ -2,11 +2,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use super::EstimatorWeights;
 use casper_types::{ProtocolVersion, TimeDiff};
 use datasize::DataSize;
 use serde::{Deserialize, Serialize};
-
-use super::EstimatorWeights;
 
 /// Default binding address.
 ///
@@ -55,6 +54,7 @@ impl Default for Config {
             blocklist_retain_max_duration: TimeDiff::from_seconds(1600),
             identity: None,
             max_concurrent_incoming_connections: 300,
+            disconnection_policy: DisconnectionPolicy::Neutral
         }
     }
 }
@@ -70,6 +70,13 @@ pub struct IdentityConfig {
     pub secret_key: PathBuf,
     /// Path to a certificate authority certificate
     pub ca_certificate: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, DataSize)]
+pub enum DisconnectionPolicy {
+    Neutral,
+    Disconnect,
+    Ban,
 }
 
 /// Network configuration.
@@ -126,6 +133,9 @@ pub struct Config {
     pub identity: Option<IdentityConfig>,
     /// The maximum number of concurrent incoming connections to be handled by the node.
     pub max_concurrent_incoming_connections: u32,
+    /// The disconnection policy when the node has reached the max concurrent n
+    /// connections.
+    pub disconnection_policy: DisconnectionPolicy,
 }
 
 #[cfg(test)]

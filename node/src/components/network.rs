@@ -275,8 +275,10 @@ where
                     ping_timeout: PING_TIMEOUT,
                     ping_retries: PING_RETRIES,
                     pong_limit: (1 + PING_RETRIES as u32) * 2,
+                    policy: cfg.disconnection_policy,
                 },
             },
+            cfg.max_concurrent_incoming_connections as usize,
             net_metrics.create_outgoing_metrics(),
         );
 
@@ -366,6 +368,7 @@ where
             tasks::server(
                 context,
                 tokio::net::TcpListener::from_std(listener).map_err(Error::ListenerConversion)?,
+                Arc::clone(&self.outgoing_manager.max_incoming),
                 server_shutdown_receiver,
             )
             .in_current_span(),

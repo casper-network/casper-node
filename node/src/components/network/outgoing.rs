@@ -89,26 +89,30 @@
 //! precedence over the previous one. This prevents problems when a notification of a terminated
 //! connection is overtaken by the new connection announcement.
 
+use super::{
+    blocklist::BlocklistJustification,
+    display_error,
+    config::DisconnectionPolicy,
+    health::{
+        ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce,
+        TaggedTimestamp,
+    },
+    NodeId,
+};
+use datasize::DataSize;
+use prometheus::IntGauge;
+use rand::Rng;
 use std::{
     collections::{hash_map::Entry, HashMap},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem,
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
-
-use datasize::DataSize;
-use prometheus::IntGauge;
-use rand::Rng;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
-
-use super::{
-    blocklist::BlocklistJustification,
-    display_error,
-    health::{ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce, TaggedTimestamp},
-    NodeId,
-};
 
 /// An outgoing connection/address in various states.
 #[derive(DataSize, Debug)]
@@ -321,6 +325,9 @@ where
     pub(super) config: OutgoingConfig,
     /// Mapping of address to their current connection state.
     pub(super) outgoing: HashMap<SocketAddr, Outgoing<H, E>>,
+    /// Semaphore for the max incoming concurrent connections.
+    #[data_size(skip)]
+    pub(super) max_incoming: Arc<Semaphore>,
     /// Routing table.
     ///
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
@@ -378,17 +385,28 @@ where
     /// Creates a new outgoing manager with a set of metrics that is not connected to any registry.
     #[cfg(test)]
     #[inline]
-    pub(super) fn new(config: OutgoingConfig) -> Self {
-        Self::with_metrics(config, Default::default())
+    pub(super) fn new(config: OutgoingConfig, max_incoming: usize) -> Self {
+        Self::with_metrics(config, max_incoming, Default::default())
     }
 
     /// Creates a new outgoing manager with an already existing set of metrics.
-    pub(super) fn with_metrics(config: OutgoingConfig, metrics: OutgoingMetrics) -> Self {
+    pub(super) fn with_metrics(
+        config: OutgoingConfig,
+        max_incoming: usize,
+        metrics: OutgoingMetrics,
+    ) -> Self {
+        let max_incoming = if max_incoming == 0 {
+            Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))
+        } else {
+            Arc::new(Semaphore::new(max_incoming))
+        };
+
         Self {
             config,
             outgoing: Default::default(),
             routes: Default::default(),
             metrics,
+            max_incoming,
         }
     }
 
@@ -717,8 +735,11 @@ where
         let mut to_ping_timeout = Vec::new();
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
+        let mut to_disconnect = Vec::new();
+        let has_maxed_incoming_connections = self.max_incoming.available_permits() == 0;
 
         for (&addr, outgoing) in &mut self.outgoing {
+            let mut should_include = has_maxed_incoming_connections && to_disconnect.len() >= 100;
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
             let _span_guard = make_span(addr, Some(outgoing)).entered();
 
@@ -735,11 +756,12 @@ where
                             info!("unforgettable address reset");
 
                             to_reconnect.push((addr, 0));
+                            should_include = false;
                         } else {
                             // Address had too many attempts at reconnection, we will forget
                             // it after exiting this closure.
                             to_forget.push(addr);
-
+                            should_include = false;
                             info!("address forgotten");
                         }
                     } else {
@@ -749,6 +771,7 @@ where
                             debug!(attempts = failures_so_far, "address reconnecting");
 
                             to_reconnect.push((addr, failures_so_far));
+                            should_include = false;
                         }
                     }
                 }
@@ -757,6 +780,7 @@ where
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
+                        should_include = false;
                     }
                 }
 
@@ -773,6 +797,7 @@ where
 
                         // Count the timeout as a failure against the connection.
                         to_fail.push((addr, failures_so_far + 1));
+                        should_include = false;
                     }
                 }
                 OutgoingState::Connected {
@@ -790,10 +815,12 @@ where
                         HealthCheckOutcome::SendPing(nonce) => {
                             trace!(%nonce, "sending ping");
                             to_ping.push((peer_id, addr, nonce));
+                            should_include = false;
                         }
                         HealthCheckOutcome::GiveUp => {
                             info!("disconnecting after ping retries were exhausted");
                             to_ping_timeout.push(addr);
+                            should_include = false;
                         }
                     }
                 }
@@ -801,6 +828,13 @@ where
                     // Entry is ignored. Not outputting any `trace` because this is log spam even at
                     // the `trace` level.
                 }
+            }
+
+            // If this socket addr hasn't been included elsewhere
+            // and, we have yet to fill the disconnect list
+            // randomly decide to include this address for disconnection
+            if should_include && rng.gen() {
+                to_disconnect.push(addr);
             }
         }
 
@@ -850,6 +884,45 @@ where
                 error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
             }
             dial_requests.push(DialRequest::Dial { addr, span });
+        }
+
+        for addr in to_disconnect {
+            match self.config.health.policy {
+                DisconnectionPolicy::Neutral => {}
+                DisconnectionPolicy::Disconnect => {
+                    let span = make_span(addr, self.outgoing.get(&addr));
+
+                    let (_, opt_handle) = span.clone().in_scope(|| {
+                        self.change_outgoing_state(
+                            addr,
+                            OutgoingState::Connecting {
+                                failures_so_far: 0,
+                                since: now,
+                            },
+                        )
+                    });
+
+                    if let Some(handle) = opt_handle {
+                        dial_requests.push(DialRequest::Disconnect {
+                            handle,
+                            span: span.clone(),
+                        });
+                    } else {
+                        error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
+                    }
+                    dial_requests.push(DialRequest::Dial { addr, span });
+                }
+                DisconnectionPolicy::Ban => {
+                    if let Some(dial_request) = self.block_addr(
+                        addr,
+                        Instant::now(),
+                        BlocklistJustification::DishonestPeer,
+                        rng,
+                    ) {
+                        dial_requests.push(dial_request)
+                    }
+                }
+            }
         }
 
         // Reconnect others.
@@ -1123,7 +1196,7 @@ mod tests {
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
         let id_a = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // We begin by learning a single, regular address, triggering a dial request.
         assert!(dials(
@@ -1216,7 +1289,7 @@ mod tests {
         // Address `addr_b` will be a known address.
         let addr_b: SocketAddr = "5.6.7.8:5678".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // First, attempt to connect. Tests are set to 3 retries after 2, 4 and 8 seconds.
         assert!(dials(
@@ -1375,7 +1448,7 @@ mod tests {
         let id_b = NodeId::random(&mut rng);
         let id_c = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // Block `addr_a` from the start.
         assert!(manager
@@ -1509,7 +1582,7 @@ mod tests {
 
         let loopback_addr: SocketAddr = "1.2.3.4:1234".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // Loopback addresses are connected to only once, and then marked as loopback forever.
         assert!(dials(
@@ -1563,7 +1636,7 @@ mod tests {
         let id_a = NodeId::random(&mut rng);
         let id_b = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         manager.learn_addr(addr_a, false, clock.now());
         manager.learn_addr(addr_b, true, clock.now());
@@ -1601,7 +1674,7 @@ mod tests {
 
         let id_a = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // Trigger a new connection via learning an address.
         assert!(dials(
@@ -1662,7 +1735,7 @@ mod tests {
 
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         assert!(!manager.is_blocked(addr_a));
 
@@ -1712,7 +1785,7 @@ mod tests {
         let id = NodeId::random(&mut rng);
 
         // Setup a connection and put it into the connected state.
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         // Trigger a new connection via learning an address.
         assert!(dials(addr, &manager.learn_addr(addr, false, clock.now())));
@@ -1829,7 +1902,7 @@ mod tests {
         let id = NodeId::random(&mut rng);
 
         // Ensure we have one connected node.
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
 
         assert!(dials(addr, &manager.learn_addr(addr, false, clock.now())));
         assert!(manager
@@ -1860,7 +1933,7 @@ mod tests {
         let mut rng = crate::new_rng();
         let mut clock = TestClock::new();
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(config_variant_unblock());
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(config_variant_unblock(), 300);
 
         assert!(!manager.is_blocked(addr_a));
 
