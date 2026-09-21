@@ -239,6 +239,9 @@ enum TestScenario {
     InvalidFields,
     InvalidFieldsFromPeer,
     InvalidArgumentsKind,
+    TransactionV1WithDuplicatedArg,
+    DeployWithDuplicatedSessionArg,
+    DeployWithDuplicatedPaymentArg,
     WasmTransactionWithTooBigPayment,
     WasmDeployWithTooBigPayment,
     RedelegateExceedingMaximumDelegation,
@@ -308,6 +311,9 @@ impl TestScenario {
             | TestScenario::TransactionWithPaymentOne
             | TestScenario::InvalidFields
             | TestScenario::InvalidArgumentsKind
+            | TestScenario::TransactionV1WithDuplicatedArg
+            | TestScenario::DeployWithDuplicatedSessionArg
+            | TestScenario::DeployWithDuplicatedPaymentArg
             | TestScenario::WasmTransactionWithTooBigPayment
             | TestScenario::WasmDeployWithTooBigPayment
             | TestScenario::RedelegateExceedingMaximumDelegation
@@ -789,6 +795,34 @@ impl TestScenario {
                 .unwrap();
                 Transaction::from(txn)
             }
+            TestScenario::TransactionV1WithDuplicatedArg => {
+                // `RuntimeArgs::insert` rejects duplicates, so build the collection directly to
+                // mimic a maliciously-crafted / deserialized transaction.
+                let dup = CLValue::from_t(1i32).unwrap();
+                let args = casper_types::RuntimeArgs::from(vec![
+                    casper_types::NamedArg::new("dup".to_string(), dup.clone()),
+                    casper_types::NamedArg::new("dup".to_string(), dup),
+                ]);
+                let txn = TransactionV1Builder::new_session(
+                    false,
+                    Bytes::from(vec![1]),
+                    TransactionRuntimeParams::VmCasperV1,
+                )
+                .with_transaction_args(TransactionArgs::Named(args))
+                .with_chain_name("casper-example")
+                .with_timestamp(Timestamp::now())
+                .with_ttl(TimeDiff::from_seconds(300))
+                .with_secret_key(&secret_key)
+                .build()
+                .unwrap();
+                Transaction::from(txn)
+            }
+            TestScenario::DeployWithDuplicatedSessionArg => {
+                Transaction::from(Deploy::random_with_duplicate_session_args(rng))
+            }
+            TestScenario::DeployWithDuplicatedPaymentArg => {
+                Transaction::from(Deploy::random_with_duplicate_payment_args(rng))
+            }
             TestScenario::WasmTransactionWithTooBigPayment => {
                 let ttl = TimeDiff::from_seconds(300);
                 let txn = TransactionV1Builder::new_session(
@@ -957,6 +991,9 @@ impl TestScenario {
                     | TestScenario::InvalidFields
                     | TestScenario::InvalidFieldsFromPeer
                     | TestScenario::InvalidArgumentsKind
+                    | TestScenario::TransactionV1WithDuplicatedArg
+                    | TestScenario::DeployWithDuplicatedSessionArg
+                    | TestScenario::DeployWithDuplicatedPaymentArg
                     | TestScenario::WasmTransactionWithTooBigPayment
                     | TestScenario::WasmDeployWithTooBigPayment
                     | TestScenario::RedelegateExceedingMaximumDelegation { .. }
@@ -1600,6 +1637,9 @@ async fn run_transaction_acceptor_without_timeout(
             | TestScenario::TooLowGasPriceToleranceForDeploy
             | TestScenario::InvalidFields
             | TestScenario::InvalidArgumentsKind
+            | TestScenario::TransactionV1WithDuplicatedArg
+            | TestScenario::DeployWithDuplicatedSessionArg
+            | TestScenario::DeployWithDuplicatedPaymentArg
             | TestScenario::WasmTransactionWithTooBigPayment
             | TestScenario::WasmDeployWithTooBigPayment
             | TestScenario::RedelegateExceedingMaximumDelegation { .. }
@@ -3010,6 +3050,48 @@ async fn should_reject_transaction_with_invalid_transaction_args() {
             InvalidTransactionV1::ExpectedNamedArguments
         )))
     ));
+}
+
+#[tokio::test]
+async fn should_reject_transaction_v1_with_duplicated_arg() {
+    let result = run_transaction_acceptor(TestScenario::TransactionV1WithDuplicatedArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::V1(
+                InvalidTransactionV1::DuplicateArg { arg_name }
+            ))) if arg_name == "dup"
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_reject_deploy_with_duplicated_session_arg() {
+    let result = run_transaction_acceptor(TestScenario::DeployWithDuplicatedSessionArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::Deploy(
+                InvalidDeploy::DuplicateArg { arg_name }
+            ))) if arg_name == "dup"
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_reject_deploy_with_duplicated_payment_arg() {
+    let result = run_transaction_acceptor(TestScenario::DeployWithDuplicatedPaymentArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::Deploy(
+                InvalidDeploy::DuplicateArg { arg_name }
+            ))) if arg_name == "amount"
+        ),
+        "unexpected result: {result:?}"
+    );
 }
 
 #[tokio::test]

@@ -2231,7 +2231,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -2264,7 +2264,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -2303,7 +2303,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -4742,6 +4742,17 @@ where
     }
 }
 
+/// Deserializes the `RuntimeArgs` a contract supplied for a cross-contract call and rejects them
+/// if they are invalid.
+fn deserialize_cross_contract_args(args_bytes: &[u8]) -> Result<RuntimeArgs, ExecError> {
+    let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+    if let Some(name) = args.find_duplicate_name() {
+        warn!(%name, "cross-contract call args contain a duplicate name");
+        return Err(ExecError::BytesRepr(bytesrepr::Error::Formatting));
+    }
+    Ok(args)
+}
+
 #[cfg(feature = "test-support")]
 fn dump_runtime_stack_info(instance: casper_wasmi::ModuleRef, max_stack_height: u32) {
     let globals = instance.globals();
@@ -4756,4 +4767,33 @@ fn dump_runtime_stack_info(instance: casper_wasmi::ModuleRef, max_stack_height: 
             eprintln!("runtime stack overflow, current={current_runtime_call_stack_height}, max={max_stack_height}");
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use casper_types::{runtime_args, CLValue, NamedArg, RuntimeArgs};
+
+    use super::*;
+
+    #[test]
+    fn deserialize_cross_contract_args_accepts_unique_names() {
+        let args = runtime_args! { "a" => 1u64, "b" => 2u64 };
+        let bytes = args.to_bytes().unwrap();
+        assert_eq!(deserialize_cross_contract_args(&bytes).unwrap(), args);
+    }
+
+    #[test]
+    fn deserialize_cross_contract_args_rejects_duplicate_names() {
+        let value = CLValue::from_t(1u64).unwrap();
+        // `insert` rejects duplicates, so craft the args blob via `From<Vec<NamedArg>>`.
+        let args = RuntimeArgs::from(vec![
+            NamedArg::new("dup".to_string(), value.clone()),
+            NamedArg::new("dup".to_string(), value),
+        ]);
+        let bytes = args.to_bytes().unwrap();
+        assert!(matches!(
+            deserialize_cross_contract_args(&bytes),
+            Err(ExecError::BytesRepr(bytesrepr::Error::Formatting))
+        ));
+    }
 }

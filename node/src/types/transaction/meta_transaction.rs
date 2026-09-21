@@ -2,13 +2,12 @@ mod meta_deploy;
 mod meta_transaction_v1;
 mod transaction_header;
 use casper_execution_engine::engine_state::{SessionDataDeploy, SessionDataV1, SessionInputData};
-#[cfg(test)]
-use casper_types::InvalidTransactionV1;
 use casper_types::{
     account::AccountHash, bytesrepr::ToBytes, Approval, Chainspec, Digest, ExecutableDeployItem,
-    Gas, GasLimited, HashAddr, InitiatorAddr, InvalidTransaction, Phase, PricingHandling,
-    PricingMode, TimeDiff, Timestamp, Transaction, TransactionArgs, TransactionEntryPoint,
-    TransactionHash, TransactionTarget, INSTALL_UPGRADE_LANE_ID,
+    Gas, GasLimited, HashAddr, InitiatorAddr, InvalidDeploy, InvalidTransaction,
+    InvalidTransactionV1, Phase, PricingHandling, PricingMode, TimeDiff, Timestamp, Transaction,
+    TransactionArgs, TransactionEntryPoint, TransactionHash, TransactionTarget,
+    INSTALL_UPGRADE_LANE_ID,
 };
 use core::fmt::{self, Debug, Display, Formatter};
 use meta_deploy::MetaDeploy;
@@ -265,6 +264,38 @@ impl MetaTransaction {
                 .is_config_compliant(chainspec, timestamp_leeway, at)
                 .map_err(InvalidTransaction::from),
         }
+    }
+
+    /// Checks that no runtime argument name is used more than once.
+    ///
+    /// For a `Transaction::V1` this inspects the (named) transaction args; for a
+    /// `Transaction::Deploy` it inspects both the payment and the session args of the contained
+    /// `ExecutableDeployItem`.
+    pub(crate) fn ensure_no_duplicate_args(&self) -> Result<(), InvalidTransaction> {
+        match self {
+            MetaTransaction::Deploy(meta_deploy) => {
+                let deploy = meta_deploy.deploy();
+                for args in [deploy.payment().args(), deploy.session().args()] {
+                    if let Some(arg_name) = args.find_duplicate_name() {
+                        return Err(InvalidTransaction::Deploy(InvalidDeploy::DuplicateArg {
+                            arg_name: arg_name.to_string(),
+                        }));
+                    }
+                }
+            }
+            MetaTransaction::V1(v1) => {
+                if let Some(arg_name) = v1
+                    .args()
+                    .as_named()
+                    .and_then(|args| args.find_duplicate_name())
+                {
+                    return Err(InvalidTransaction::V1(InvalidTransactionV1::DuplicateArg {
+                        arg_name: arg_name.to_string(),
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn payload_hash(&self) -> Digest {
