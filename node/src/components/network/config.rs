@@ -54,7 +54,7 @@ impl Default for Config {
             blocklist_retain_max_duration: TimeDiff::from_seconds(1600),
             identity: None,
             max_concurrent_incoming_connections: 300,
-            disconnection_policy: DisconnectionPolicy::Neutral
+            disconnection_policy: DisconnectionPolicy::Disconnect
         }
     }
 }

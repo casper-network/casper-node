@@ -890,6 +890,7 @@ where
             match self.config.health.policy {
                 DisconnectionPolicy::Neutral => {}
                 DisconnectionPolicy::Disconnect => {
+                    warn!("disconnectingfoo");
                     let span = make_span(addr, self.outgoing.get(&addr));
 
                     let (_, opt_handle) = span.clone().in_scope(|| {
