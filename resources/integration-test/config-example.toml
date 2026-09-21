@@ -281,6 +281,7 @@ blocklist_retain_max_duration = '10 minutes'
 # lower than at least thrice the number of validator slots will prevent a node operating with such
 # a configuration to transition into `Validate`
 max_concurrent_incoming_connections = 300
+disconnection_policy = 'Neutral'
 
 # Identity of a node
 #

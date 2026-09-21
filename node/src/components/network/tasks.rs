@@ -241,9 +241,6 @@ where
     is_syncing: AtomicBool,
     /// If false, will not allow handshake.
     allow_handshake: bool,
-    /// Represents the maximum number of concurrent unique incoming connections the
-    /// node will service at a given time.
-    max_concurrent_incoming_connections: usize,
 }
 
 impl<REv> NetworkContext<REv> {
@@ -260,12 +257,6 @@ impl<REv> NetworkContext<REv> {
             usize::MAX
         } else {
             cfg.max_in_flight_demands as usize
-        };
-
-        let max_concurrent_incoming_connections = if cfg.max_concurrent_incoming_connections == 0 {
-            usize::MAX
-        } else {
-            cfg.max_concurrent_incoming_connections as usize
         };
 
         let Identity {
@@ -293,7 +284,6 @@ impl<REv> NetworkContext<REv> {
             max_in_flight_demands,
             is_syncing: AtomicBool::new(false),
             allow_handshake,
-            max_concurrent_incoming_connections,
         }
     }
 

@@ -91,15 +91,13 @@
 
 use super::{
     blocklist::BlocklistJustification,
-    display_error,
     config::DisconnectionPolicy,
-    health::{
-        ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce,
-        TaggedTimestamp,
-    },
+    display_error,
+    health::{ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce, TaggedTimestamp},
     NodeId,
 };
 use datasize::DataSize;
+use num_rational::Ratio;
 use prometheus::IntGauge;
 use rand::Rng;
 use std::{
@@ -108,6 +106,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     mem,
     net::SocketAddr,
+    ops::Mul,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -300,6 +299,9 @@ pub struct OutgoingConfig {
     pub(crate) sweep_timeout: Duration,
     /// Health check configuration.
     pub(crate) health: HealthConfig,
+    /// Represents the maximum number of concurrent unique incoming connections the
+    /// node will service at a given time.
+    pub(crate) max_concurrent_incoming_connections: u32,
 }
 
 impl OutgoingConfig {
@@ -327,7 +329,7 @@ where
     pub(super) outgoing: HashMap<SocketAddr, Outgoing<H, E>>,
     /// Semaphore for the max incoming concurrent connections.
     #[data_size(skip)]
-    pub(super) max_incoming: Arc<Semaphore>,
+    pub(super) max_concurrent_connections_semaphore: Arc<Semaphore>,
     /// Routing table.
     ///
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
@@ -385,20 +387,18 @@ where
     /// Creates a new outgoing manager with a set of metrics that is not connected to any registry.
     #[cfg(test)]
     #[inline]
-    pub(super) fn new(config: OutgoingConfig, max_incoming: usize) -> Self {
-        Self::with_metrics(config, max_incoming, Default::default())
+    pub(super) fn new(config: OutgoingConfig) -> Self {
+        Self::with_metrics(config, Default::default())
     }
 
     /// Creates a new outgoing manager with an already existing set of metrics.
-    pub(super) fn with_metrics(
-        config: OutgoingConfig,
-        max_incoming: usize,
-        metrics: OutgoingMetrics,
-    ) -> Self {
-        let max_incoming = if max_incoming == 0 {
+    pub(super) fn with_metrics(config: OutgoingConfig, metrics: OutgoingMetrics) -> Self {
+        let max_incoming = if config.max_concurrent_incoming_connections == 0 {
             Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))
         } else {
-            Arc::new(Semaphore::new(max_incoming))
+            Arc::new(Semaphore::new(
+                config.max_concurrent_incoming_connections as usize,
+            ))
         };
 
         Self {
@@ -406,7 +406,7 @@ where
             outgoing: Default::default(),
             routes: Default::default(),
             metrics,
-            max_incoming,
+            max_concurrent_connections_semaphore: max_incoming,
         }
     }
 
@@ -736,10 +736,23 @@ where
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
         let mut to_disconnect = Vec::new();
-        let has_maxed_incoming_connections = self.max_incoming.available_permits() == 0;
+        let has_maxed_incoming_connections = self
+            .max_concurrent_connections_semaphore
+            .available_permits()
+            == 0;
+        let disconnection_number = {
+            let ratio = Ratio::new(20u32, 100);
+            let number = Ratio::new(self.config.max_concurrent_incoming_connections, 1).mul(ratio);
+            info!(
+                "target number for disconnections is {}",
+                number.to_integer()
+            );
+            number.to_integer() as usize
+        };
 
         for (&addr, outgoing) in &mut self.outgoing {
-            let mut should_include = has_maxed_incoming_connections && to_disconnect.len() >= 100;
+            let mut should_include =
+                has_maxed_incoming_connections && to_disconnect.len() >= disconnection_number;
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
             let _span_guard = make_span(addr, Some(outgoing)).entered();
 
@@ -890,7 +903,6 @@ where
             match self.config.health.policy {
                 DisconnectionPolicy::Neutral => {}
                 DisconnectionPolicy::Disconnect => {
-                    warn!("disconnectingfoo");
                     let span = make_span(addr, self.outgoing.get(&addr));
 
                     let (_, opt_handle) = span.clone().in_scope(|| {
@@ -1137,6 +1149,7 @@ mod tests {
             unblock_after_max: Duration::from_secs(60),
             sweep_timeout: Duration::from_secs(45),
             health: HealthConfig::test_config(),
+            max_concurrent_incoming_connections: 300,
         }
     }
 
@@ -1149,6 +1162,7 @@ mod tests {
             unblock_after_max: Duration::from_secs(80),
             sweep_timeout: Duration::from_secs(45),
             health: HealthConfig::test_config(),
+            max_concurrent_incoming_connections: 300,
         }
     }
 
@@ -1197,7 +1211,7 @@ mod tests {
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
         let id_a = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // We begin by learning a single, regular address, triggering a dial request.
         assert!(dials(
@@ -1290,7 +1304,7 @@ mod tests {
         // Address `addr_b` will be a known address.
         let addr_b: SocketAddr = "5.6.7.8:5678".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // First, attempt to connect. Tests are set to 3 retries after 2, 4 and 8 seconds.
         assert!(dials(
@@ -1449,7 +1463,7 @@ mod tests {
         let id_b = NodeId::random(&mut rng);
         let id_c = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // Block `addr_a` from the start.
         assert!(manager
@@ -1583,7 +1597,7 @@ mod tests {
 
         let loopback_addr: SocketAddr = "1.2.3.4:1234".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // Loopback addresses are connected to only once, and then marked as loopback forever.
         assert!(dials(
@@ -1637,7 +1651,7 @@ mod tests {
         let id_a = NodeId::random(&mut rng);
         let id_b = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         manager.learn_addr(addr_a, false, clock.now());
         manager.learn_addr(addr_b, true, clock.now());
@@ -1675,7 +1689,7 @@ mod tests {
 
         let id_a = NodeId::random(&mut rng);
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // Trigger a new connection via learning an address.
         assert!(dials(
@@ -1736,7 +1750,7 @@ mod tests {
 
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
 
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         assert!(!manager.is_blocked(addr_a));
 
@@ -1786,7 +1800,7 @@ mod tests {
         let id = NodeId::random(&mut rng);
 
         // Setup a connection and put it into the connected state.
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         // Trigger a new connection via learning an address.
         assert!(dials(addr, &manager.learn_addr(addr, false, clock.now())));
@@ -1903,7 +1917,7 @@ mod tests {
         let id = NodeId::random(&mut rng);
 
         // Ensure we have one connected node.
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(test_config());
 
         assert!(dials(addr, &manager.learn_addr(addr, false, clock.now())));
         assert!(manager
@@ -1934,7 +1948,7 @@ mod tests {
         let mut rng = crate::new_rng();
         let mut clock = TestClock::new();
         let addr_a: SocketAddr = "1.2.3.4:1234".parse().unwrap();
-        let mut manager = OutgoingManager::<u32, TestDialerError>::new(config_variant_unblock(), 300);
+        let mut manager = OutgoingManager::<u32, TestDialerError>::new(config_variant_unblock());
 
         assert!(!manager.is_blocked(addr_a));
 
