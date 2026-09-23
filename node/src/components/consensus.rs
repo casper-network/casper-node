@@ -58,6 +58,8 @@ use protocols::{highway::HighwayProtocol, zug::Zug};
 use traits::Context;
 
 pub use cl_context::ClContext;
+#[cfg(test)]
+pub(crate) use cl_context::Keypair;
 pub(crate) use config::{ChainspecConsensusExt, Config};
 pub(crate) use consensus_protocol::{BlockContext, ProposedBlock};
 pub(crate) use era_supervisor::{debug::EraDump, EraSupervisor, SerializedMessage};

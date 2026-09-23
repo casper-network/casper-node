@@ -2221,6 +2221,99 @@ impl<C: Context + 'static> Zug<C> {
     }
 }
 
+#[cfg(test)]
+impl<C: Context + 'static> Zug<C> {
+    /// Returns the index of the given validator in this instance, if it is one.
+    pub(crate) fn validator_index(&self, validator_id: &C::ValidatorId) -> Option<ValidatorIndex> {
+        self.validators.get_index(validator_id)
+    }
+
+    /// Returns the id of the validator leading the round the instance is currently in, if known.
+    pub(crate) fn current_round_leader(&self) -> Option<&C::ValidatorId> {
+        self.validators.id(self.leader(self.current_round))
+    }
+
+    /// Returns whether the instance is currently in a round led by `validator_id` for which it has
+    /// not yet seen a proposal - i.e. it is waiting for that validator to propose. This is the
+    /// window in which an impersonating proposer can step in.
+    pub(crate) fn is_awaiting_proposal_from(&self, validator_id: &C::ValidatorId) -> bool {
+        self.current_round_leader() == Some(validator_id)
+            && self
+                .round(self.current_round)
+                .is_none_or(|round| !round.has_proposal())
+    }
+
+    /// Returns the first round, at or after the current round and within `lookahead` rounds, whose
+    /// leader is the given validator, if any.
+    pub(crate) fn next_round_led_by(
+        &self,
+        validator_idx: ValidatorIndex,
+        lookahead: RoundId,
+    ) -> Option<RoundId> {
+        (self.current_round..=self.current_round.saturating_add(lookahead))
+            .find(|round_id| self.leader(*round_id) == validator_idx)
+    }
+
+    /// Builds the wire message an impersonated round leader would send to propose `block`: a
+    /// proposal for the next round led by `leader_idx` (within `lookahead` rounds), chained to a
+    /// suitable parent so it can actually extend and finalize the chain, together with the
+    /// leader's echo of it signed with `leader_secret`.
+    ///
+    /// Returns the chosen round id and the serialized message, or `None` if `leader_idx` does not
+    /// lead a round within the lookahead. This lets tests impersonate a (possibly Byzantine)
+    /// proposer from outside the node while producing a proposal the honest nodes will treat
+    /// exactly like a real one.
+    pub(crate) fn signed_proposal_message(
+        &self,
+        leader_idx: ValidatorIndex,
+        lookahead: RoundId,
+        now: Timestamp,
+        block: C::ConsensusValue,
+        leader_secret: &C::ValidatorSecret,
+    ) -> Option<(RoundId, SerializedMessage)> {
+        let round_id = self.next_round_led_by(leader_idx, lookahead)?;
+
+        // Chain the proposal to the same parent a real leader would pick, so the honest nodes can
+        // finalize it on top of the existing chain rather than treating it as a stray first block.
+        let (maybe_parent_round_id, timestamp) = self
+            .suitable_parent_round(now)
+            .unwrap_or((None, self.params.start_timestamp()));
+        let maybe_parent_round_id = maybe_parent_round_id.filter(|parent| *parent < round_id);
+
+        // A proposer is by definition active, so the leader must not appear in `inactive`; mirror
+        // the `propose` logic otherwise (validators with no signed message yet, and not faulty).
+        let inactive: std::collections::BTreeSet<ValidatorIndex> = self
+            .validators
+            .enumerate_ids()
+            .map(|(idx, _)| idx)
+            .filter(|idx| {
+                self.active[*idx].is_none() && !self.faults.contains_key(idx) && *idx != leader_idx
+            })
+            .collect();
+
+        let proposal: Proposal<C> = Proposal {
+            timestamp,
+            maybe_block: Some(block),
+            maybe_parent_round_id,
+            inactive: maybe_parent_round_id.map(|_| inactive),
+        };
+        let echo = SignedMessage::sign_new(
+            round_id,
+            *self.instance_id(),
+            Content::Echo(proposal.hash()),
+            leader_idx,
+            leader_secret,
+        );
+        let message = SerializedMessage::from_message(&Message::Proposal {
+            round_id,
+            instance_id: *self.instance_id(),
+            proposal,
+            echo,
+        });
+        Some((round_id, message))
+    }
+}
+
 impl<C> ConsensusProtocol<C> for Zug<C>
 where
     C: Context + 'static,
