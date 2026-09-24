@@ -2205,6 +2205,9 @@ where
                                 *self.context.named_keys_mut() =
                                     runtime.context.named_keys().clone();
                             }
+                            self.context.set_remaining_spending_limit(
+                                runtime.context.remaining_spending_limit(),
+                            );
                             // Stored contracts are expected to always call a `ret` function,
                             // otherwise it's an error.
                             runtime

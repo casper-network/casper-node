@@ -1,0 +1,15 @@
+[package]
+name = "regression-20260923"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "regression_20260923"
+path = "src/main.rs"
+bench = false
+doctest = false
+test = false
+
+[dependencies]
+casper-contract = { path = "../../../contract" }
+casper-types = { path = "../../../../types" }
