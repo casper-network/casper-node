@@ -6694,3 +6694,118 @@ fn protocol_upgrade_corrects_out_of_bound_delegations_for_validators() {
 
     assert!(pre_upgrade_delegator_bid <= U512::from(validator_maximum_delegation_amount));
 }
+
+#[ignore]
+#[test]
+fn should_evict_validators_regardless_of_bridge_length() {
+    let accounts = {
+        let mut tmp: Vec<GenesisAccount> = DEFAULT_ACCOUNTS.clone();
+        let account_1 = GenesisAccount::account(
+            ACCOUNT_1_PK.clone(),
+            Motes::new(ACCOUNT_1_BALANCE),
+            Some(GenesisValidator::new(
+                Motes::new(ACCOUNT_1_BOND),
+                DelegationRate::zero(),
+            )),
+        );
+        let account_2 = GenesisAccount::account(
+            ACCOUNT_2_PK.clone(),
+            Motes::new(ACCOUNT_2_BALANCE),
+            Some(GenesisValidator::new(
+                Motes::new(ACCOUNT_2_BOND),
+                DelegationRate::zero(),
+            )),
+        );
+        let account_3 = GenesisAccount::account(
+            BID_ACCOUNT_1_PK.clone(),
+            Motes::new(BID_ACCOUNT_1_BALANCE),
+            Some(GenesisValidator::new(
+                Motes::new(300_000),
+                DelegationRate::zero(),
+            )),
+        );
+        let account_4 = GenesisAccount::account(
+            BID_ACCOUNT_2_PK.clone(),
+            Motes::new(BID_ACCOUNT_2_BALANCE),
+            Some(GenesisValidator::new(
+                Motes::new(400_000),
+                DelegationRate::zero(),
+            )),
+        );
+        tmp.push(account_1);
+        tmp.push(account_2);
+        tmp.push(account_3);
+        tmp.push(account_4);
+        tmp
+    };
+
+    let system_fund_request = ExecuteRequestBuilder::standard(
+        *DEFAULT_ACCOUNT_ADDR,
+        CONTRACT_TRANSFER_TO_ACCOUNT,
+        runtime_args! {
+            "target" => *SYSTEM_ADDR,
+            ARG_AMOUNT => U512::from(SYSTEM_TRANSFER_AMOUNT)
+        },
+    )
+    .build();
+
+    let run_genesis_request = utils::create_run_genesis_request(accounts);
+
+    let mut builder = LmdbWasmTestBuilder::default();
+
+    builder.run_genesis(run_genesis_request);
+
+    builder.exec(system_fund_request).expect_success().commit();
+
+    let mut current_public_key = BID_ACCOUNT_1_PK.clone();
+    for _ in 0..22 {
+        let new_public_key =
+            PublicKey::from(&SecretKey::generate_ed25519().expect("must make secret key"));
+        let new_account_hash = new_public_key.to_account_hash();
+        let system_fund_request = ExecuteRequestBuilder::standard(
+            *DEFAULT_ACCOUNT_ADDR,
+            CONTRACT_TRANSFER_TO_ACCOUNT,
+            runtime_args! {
+                "target" => new_account_hash,
+                ARG_AMOUNT => U512::from(SYSTEM_TRANSFER_AMOUNT)
+            },
+        )
+        .build();
+
+        builder.exec(system_fund_request).expect_success().commit();
+
+        let change_bid_public_key_request = ExecuteRequestBuilder::standard(
+            current_public_key.to_account_hash(),
+            CONTRACT_CHANGE_BID_PUBLIC_KEY,
+            runtime_args! {
+                ARG_PUBLIC_KEY => current_public_key.clone(),
+                ARG_NEW_PUBLIC_KEY => new_public_key.clone()
+            },
+        )
+        .build();
+
+        builder
+            .exec(change_bid_public_key_request)
+            .expect_success()
+            .commit();
+
+        current_public_key = new_public_key;
+    }
+
+    let current_bid = builder
+        .get_validator_bid(current_public_key.clone())
+        .expect("must get current validator bid");
+
+    assert!(!current_bid.inactive());
+
+    builder.run_auction(
+        DEFAULT_GENESIS_TIMESTAMP_MILLIS,
+        vec![BID_ACCOUNT_1_PK.clone()],
+    );
+
+    let current_bid = builder
+        .get_validator_bid(current_public_key)
+        .expect("must get current validator bid");
+
+    assert!(current_bid.inactive());
+}

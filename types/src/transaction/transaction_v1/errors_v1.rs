@@ -285,6 +285,12 @@ pub enum InvalidTransaction {
 
     /// Invalid initiator for the transaction.
     InvalidInitiator,
+
+    /// A runtime argument name is used more than once in the transaction's arguments.
+    DuplicateArg {
+        /// The name of the duplicated runtime argument.
+        arg_name: String,
+    },
 }
 
 impl Display for InvalidTransaction {
@@ -533,6 +539,9 @@ impl Display for InvalidTransaction {
             InvalidTransaction::InvalidInitiator => {
                 write!(formatter, "the transaction has an invalid initiator")
             }
+            InvalidTransaction::DuplicateArg { arg_name } => {
+                write!(formatter, "duplicate runtime argument '{arg_name}'")
+            }
         }
     }
 }
@@ -596,7 +605,8 @@ impl StdError for InvalidTransaction {
             | InvalidTransaction::InvalidReservedSlots { .. }
             | InvalidTransaction::InvalidDelegationAmount { .. }
             | InvalidTransaction::UnsupportedInvocationTarget { .. }
-            | InvalidTransaction::InvalidInitiator => None,
+            | InvalidTransaction::InvalidInitiator
+            | InvalidTransaction::DuplicateArg { .. } => None,
         }
     }
 }
