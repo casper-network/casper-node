@@ -59,7 +59,11 @@ async fn injected_consensus_proposal_with_foreign_chain_transaction_is_rejected(
     scenario.setup().await.unwrap();
 
     let hash = scenario
-        .inject_transfer_proposal(&CHARLIE_PUBLIC_KEY, TRANSFER_AMOUNT, "some-other-casper-chain")
+        .inject_transfer_proposal(
+            &CHARLIE_PUBLIC_KEY,
+            TRANSFER_AMOUNT,
+            "some-other-casper-chain",
+        )
         .await
         .unwrap();
 

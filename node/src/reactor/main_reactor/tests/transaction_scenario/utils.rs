@@ -203,8 +203,9 @@ impl TestScenario {
     /// transaction when the honest node fetches it. Waits until the transaction has either been
     /// executed or rejected and the chain has advanced [`BLOCKS_TO_ADVANCE`] blocks.
     ///
-    /// Requires the scenario to have been built with [`TestScenarioBuilder::with_message_injection`]
-    /// and set up. An executed transaction's [`ExecutionInfo`] is recorded so the usual assertions
+    /// Requires the scenario to have been built with
+    /// [`TestScenarioBuilder::with_message_injection`] and set up. An executed transaction's
+    /// [`ExecutionInfo`] is recorded so the usual assertions
     /// (e.g. [`super::asertions::TransactionSuccessful`]) apply.
     pub(crate) async fn inject_transfer_proposal(
         &mut self,
@@ -231,8 +232,12 @@ impl TestScenario {
 
         // A valid, correctly-signed transfer from the impersonated leader (a funded genesis
         // validator). Only `txn_chain_name` may differ from the running chain.
-        let transaction =
-            signed_transfer(txn_chain_name, leader_secret.as_ref(), recipient.clone(), amount);
+        let transaction = signed_transfer(
+            txn_chain_name,
+            leader_secret.as_ref(),
+            recipient.clone(),
+            amount,
+        );
         let transaction_hash = transaction.hash();
 
         // Wait until the honest node is sitting in a round led by the impersonated validator with
@@ -754,7 +759,10 @@ impl TestScenarioBuilder {
                 ALICE_PUBLIC_KEY.clone(),
                 (U512::from(u64::MAX), U512::from(100)),
             ),
-            (BOB_PUBLIC_KEY.clone(), (U512::from(u64::MAX), U512::from(20))),
+            (
+                BOB_PUBLIC_KEY.clone(),
+                (U512::from(u64::MAX), U512::from(20)),
+            ),
         ]
         .into_iter()
         .collect();
