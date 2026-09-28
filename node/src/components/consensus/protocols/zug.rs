@@ -399,7 +399,7 @@ impl<C: Context + 'static> Zug<C> {
     /// Returns whether the switch block has already been finalized.
     fn finalized_switch_block(&self) -> bool {
         if let Some(round_id) = self.first_non_finalized_round_id.checked_sub(1) {
-            self.accepted_switch_block(round_id) || self.accepted_dummy_proposal(round_id)
+            self.accepted_switch_block(round_id) || self.accepted_spin_proposal(round_id)
         } else {
             false
         }
@@ -410,7 +410,7 @@ impl<C: Context + 'static> Zug<C> {
         match self.round(round_id).and_then(Round::accepted_proposal) {
             None => false,
             Some((height, proposal)) => {
-                proposal.maybe_block().is_some() // not a dummy proposal
+                proposal.maybe_block().is_some() // not a spin proposal
                     && height.saturating_add(1) >= self.params.end_height() // reached era height
                     && proposal.timestamp() >= self.params.end_timestamp() // minimum era duration
             }
@@ -419,7 +419,7 @@ impl<C: Context + 'static> Zug<C> {
 
     /// Returns whether a proposal without a block was accepted, i.e. whether some ancestor of the
     /// accepted proposal is a switch block.
-    fn accepted_dummy_proposal(&self, round_id: RoundId) -> bool {
+    fn accepted_spin_proposal(&self, round_id: RoundId) -> bool {
         match self.round(round_id).and_then(Round::accepted_proposal) {
             None => false,
             Some((_, proposal)) => proposal.maybe_block().is_none(),
@@ -1268,7 +1268,25 @@ impl<C: Context + 'static> Zug<C> {
                 );
             }
         }
-
+        if proposal.maybe_parent_round_id.is_none() && proposal.maybe_block.is_none() {
+            // A spin proposal must follow the switch block, so it always has a parent.
+            log_proposal!(
+                Level::WARN,
+                proposal,
+                "invalid proposal: spin proposal without a parent",
+            );
+            return Err(FaultySender(sender));
+        }
+        if (proposal.maybe_parent_round_id.is_none() || proposal.maybe_block.is_none())
+            != proposal.inactive.is_none()
+        {
+            log_proposal!(
+                Level::WARN,
+                proposal,
+                "invalid proposal: inactive must be present in all except the first and spin proposals",
+            );
+            return Err(FaultySender(sender));
+        }
         if let Some(parent_round_id) = proposal.maybe_parent_round_id {
             if parent_round_id >= round_id {
                 log_proposal!(
@@ -1294,16 +1312,6 @@ impl<C: Context + 'static> Zug<C> {
                 proposal,
                 "received a proposal with a timestamp slightly in the future",
             );
-        }
-        if (proposal.maybe_parent_round_id.is_none() || proposal.maybe_block.is_none())
-            != proposal.inactive.is_none()
-        {
-            log_proposal!(
-                Level::WARN,
-                proposal,
-                "invalid proposal: inactive must be present in all except the first and dummy proposals",
-            );
-            return Err(FaultySender(sender));
         }
         if let Some(inactive) = &proposal.inactive {
             if inactive
@@ -1877,6 +1885,23 @@ impl<C: Context + 'static> Zug<C> {
                 }
             }
         }
+        if let Some(parent_round_id) = proposal.maybe_parent_round_id() {
+            // A proposal must be a spin proposal if and only if its parent is the switch block or
+            // another spin proposal: no block can follow the switch block, and an accepted spin
+            // proposal is taken as proof that the switch block was finalized (see
+            // `finalized_switch_block`).
+            let parent_is_terminal = self.accepted_switch_block(parent_round_id)
+                || self.accepted_spin_proposal(parent_round_id);
+            if parent_is_terminal != proposal.maybe_block().is_none() {
+                info!(
+                    our_idx,
+                    parent_is_terminal,
+                    is_spin = proposal.maybe_block().is_none(),
+                    "rejecting proposal: must be a spin proposal iff its parent is the switch block or a spin proposal"
+                );
+                return vec![];
+            }
+        }
         let block_context = BlockContext::new(proposal.timestamp(), ancestor_values);
         if let Some(block) = proposal
             .maybe_block()
@@ -2000,10 +2025,10 @@ impl<C: Context + 'static> Zug<C> {
         let ancestor_values = match maybe_parent_round_id {
             Some(parent_round_id)
                 if self.accepted_switch_block(parent_round_id)
-                    || self.accepted_dummy_proposal(parent_round_id) =>
+                    || self.accepted_spin_proposal(parent_round_id) =>
             {
                 // One of the ancestors is the switch block, so this proposal has no block.
-                return self.create_echo_and_proposal(Proposal::dummy(now, parent_round_id));
+                return self.create_echo_and_proposal(Proposal::spin(now, parent_round_id));
             }
             Some(parent_round_id) => self
                 .ancestor_values(parent_round_id)
@@ -2297,6 +2322,56 @@ impl<C: Context + 'static> Zug<C> {
             maybe_parent_round_id,
             inactive: maybe_parent_round_id.map(|_| inactive),
         };
+        let message = self.leader_proposal_message(round_id, proposal, leader_idx, leader_secret);
+        Some((round_id, message))
+    }
+
+    /// Builds the wire message an impersonated round leader would send to propose a _spin_
+    /// (block-less) proposal for the next round led by `leader_idx` (within `lookahead` rounds),
+    /// chained to the same parent a real leader would pick, together with the leader's echo of it
+    /// signed with `leader_secret`.
+    ///
+    /// An honest leader only proposes a spin proposal when the parent is a switch block or another
+    /// spin proposal (see `propose_if_leader`). This helper deliberately does not check that, so
+    /// tests can model a Byzantine leader proposing a spin proposal on top of an ordinary block.
+    ///
+    /// Returns the chosen round id, the parent round id and the serialized message, or `None` if
+    /// `leader_idx` does not lead a round within the lookahead or there is no accepted parent.
+    pub(crate) fn signed_spin_proposal_message(
+        &self,
+        leader_idx: ValidatorIndex,
+        lookahead: RoundId,
+        now: Timestamp,
+        leader_secret: &C::ValidatorSecret,
+    ) -> Option<(RoundId, RoundId, SerializedMessage)> {
+        let round_id = self.next_round_led_by(leader_idx, lookahead)?;
+        let (maybe_parent_round_id, timestamp) = self.suitable_parent_round(now)?;
+        let parent_round_id = maybe_parent_round_id.filter(|parent| *parent < round_id)?;
+        let proposal = Proposal::spin(timestamp, parent_round_id);
+        let message = self.leader_proposal_message(round_id, proposal, leader_idx, leader_secret);
+        Some((round_id, parent_round_id, message))
+    }
+
+    /// Returns whether the proposal accepted in the given round is a switch block.
+    pub(crate) fn is_accepted_switch_block(&self, round_id: RoundId) -> bool {
+        self.accepted_switch_block(round_id)
+    }
+
+    /// Returns whether this instance considers the era's switch block finalized, i.e. whether it
+    /// has stopped making progress in this era.
+    pub(crate) fn has_finalized_switch_block(&self) -> bool {
+        self.finalized_switch_block()
+    }
+
+    /// Wraps `proposal` in a `Message::Proposal` for `round_id`, together with the leader's echo
+    /// of it signed with `leader_secret`.
+    fn leader_proposal_message(
+        &self,
+        round_id: RoundId,
+        proposal: Proposal<C>,
+        leader_idx: ValidatorIndex,
+        leader_secret: &C::ValidatorSecret,
+    ) -> SerializedMessage {
         let echo = SignedMessage::sign_new(
             round_id,
             *self.instance_id(),
@@ -2304,13 +2379,12 @@ impl<C: Context + 'static> Zug<C> {
             leader_idx,
             leader_secret,
         );
-        let message = SerializedMessage::from_message(&Message::Proposal {
+        SerializedMessage::from_message(&Message::Proposal {
             round_id,
             instance_id: *self.instance_id(),
             proposal,
             echo,
-        });
-        Some((round_id, message))
+        })
     }
 }
 

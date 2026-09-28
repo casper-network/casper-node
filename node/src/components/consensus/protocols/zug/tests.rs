@@ -664,6 +664,256 @@ fn zug_no_fault() {
     assert!(zug.finalized_switch_block());
 }
 
+/// Sends `proposal` for `round_id` from `leader_kp` (with the leader's echo attached), followed by
+/// echoes from each of `echo_kps`, to an observing `zug`.
+#[allow(clippy::too_many_arguments)]
+fn propose_and_echo(
+    zug: &mut Zug<ClContext>,
+    rng: &mut NodeRng,
+    validators: &Validators<PublicKey>,
+    round_id: RoundId,
+    proposal: &Proposal<ClContext>,
+    leader_kp: &Keypair,
+    echo_kps: &[&Keypair],
+    now: Timestamp,
+) -> ProtocolOutcomes<ClContext> {
+    let sender = *ALICE_NODE_ID;
+    let msg = create_proposal_message(round_id, proposal, validators, leader_kp);
+    let mut outcomes = zug.handle_message(rng, sender, msg, now);
+    for kp in echo_kps {
+        let msg = create_message(validators, round_id, echo(proposal.hash()), kp);
+        outcomes.extend(zug.handle_message(rng, sender, msg, now));
+    }
+    outcomes
+}
+
+/// Sends a `vote` for `round_id` from each of `kps` to `zug`.
+fn send_votes(
+    zug: &mut Zug<ClContext>,
+    rng: &mut NodeRng,
+    validators: &Validators<PublicKey>,
+    round_id: RoundId,
+    vote_value: bool,
+    kps: &[&Keypair],
+    now: Timestamp,
+) -> ProtocolOutcomes<ClContext> {
+    let mut outcomes = vec![];
+    for kp in kps {
+        let msg = create_message(validators, round_id, vote(vote_value), kp);
+        outcomes.extend(zug.handle_message(rng, *ALICE_NODE_ID, msg, now));
+    }
+    outcomes
+}
+
+/// A spin proposal must follow the switch block, so a spin proposal without a parent is malformed:
+/// the sender is disconnected and the proposal is not stored. Otherwise, once echoed and
+/// committed, it would make `finalized_switch_block` true before the era produced a single block.
+#[test]
+fn rejects_spin_proposal_without_parent() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx]);
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let carol_kp = Keypair::from(CAROL_SECRET_KEY.clone());
+    let timestamp = Timestamp::from(100000);
+
+    let spin = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: None,
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    let outcomes = propose_and_echo(
+        &mut zug,
+        &mut rng,
+        &validators,
+        0,
+        &spin,
+        &alice_kp,
+        &[&bob_kp, &carol_kp],
+        timestamp,
+    );
+    assert!(
+        outcomes.contains(&ProtocolOutcome::Disconnect(*ALICE_NODE_ID)),
+        "expected a parentless spin proposal to disconnect the sender, got {outcomes:?}",
+    );
+    send_votes(
+        &mut zug,
+        &mut rng,
+        &validators,
+        0,
+        true,
+        &[&alice_kp, &bob_kp, &carol_kp],
+        timestamp,
+    );
+
+    assert!(zug.round(0).is_none_or(|round| !round.has_proposal()));
+    assert!(zug.accepted_proposal(0).is_none());
+    assert!(!zug.finalized_switch_block());
+}
+
+/// A Byzantine leader proposes a spin proposal on top of an ordinary (non-switch) block. Honest
+/// nodes must not store or accept it: otherwise committing it would make `finalized_switch_block`
+/// true without any switch block having been finalized, and the era would halt.
+#[test]
+fn rejects_spin_proposal_on_non_switch_parent() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx, alice_idx]);
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let carol_kp = Keypair::from(CAROL_SECRET_KEY.clone());
+    let block_time = zug.params.min_block_time();
+    let mut timestamp = Timestamp::from(100000);
+
+    // Round 0: an ordinary first block, accepted and committed.
+    let proposal0 = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(false)),
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    propose_and_echo(
+        &mut zug,
+        &mut rng,
+        &validators,
+        0,
+        &proposal0,
+        &alice_kp,
+        &[&bob_kp, &carol_kp],
+        timestamp,
+    );
+    let outcomes = send_votes(
+        &mut zug,
+        &mut rng,
+        &validators,
+        0,
+        true,
+        &[&alice_kp, &bob_kp, &carol_kp],
+        timestamp,
+    );
+    expect_finalized(&outcomes, &[(&proposal0, 0)]);
+    assert!(!zug.accepted_switch_block(0));
+
+    timestamp += block_time;
+
+    // Round 1: a spin proposal on top of it, which everyone echoes and votes for.
+    let spin1 = Proposal::<ClContext>::spin(timestamp, 0);
+    propose_and_echo(
+        &mut zug,
+        &mut rng,
+        &validators,
+        1,
+        &spin1,
+        &alice_kp,
+        &[&bob_kp, &carol_kp],
+        timestamp,
+    );
+    send_votes(
+        &mut zug,
+        &mut rng,
+        &validators,
+        1,
+        true,
+        &[&alice_kp, &bob_kp, &carol_kp],
+        timestamp,
+    );
+
+    assert!(zug.round(1).is_none_or(|round| !round.has_proposal()));
+    assert!(zug.accepted_proposal(1).is_none());
+    assert!(
+        !zug.finalized_switch_block(),
+        "a spin proposal on a non-switch block must not end the era"
+    );
+}
+
+/// The mirror case: no block may follow the switch block, so a block proposal whose parent is the
+/// switch block is rejected, while a spin proposal on top of the switch block is still accepted.
+#[test]
+fn rejects_block_proposal_after_switch_block() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx; 5]);
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let carol_kp = Keypair::from(CAROL_SECRET_KEY.clone());
+    let block_time = zug.params.min_block_time();
+    let mut timestamp = Timestamp::from(100000);
+
+    // Rounds 0 to 2: three blocks in a chain. `new_test_zug` sets the era height to 3, so the
+    // block in round 2 is the switch block.
+    for round_id in 0..3u32 {
+        let proposal = Proposal::<ClContext> {
+            timestamp,
+            maybe_block: Some(new_payload(round_id % 2 == 0)),
+            maybe_parent_round_id: round_id.checked_sub(1),
+            inactive: (round_id > 0).then(Default::default),
+        };
+        propose_and_echo(
+            &mut zug,
+            &mut rng,
+            &validators,
+            round_id,
+            &proposal,
+            &alice_kp,
+            &[&bob_kp, &carol_kp],
+            timestamp,
+        );
+        assert!(zug.accepted_proposal(round_id).is_some());
+        timestamp += block_time;
+    }
+    assert!(zug.accepted_switch_block(2));
+
+    // Round 3: a block on top of the switch block is rejected. The round is then skipped.
+    let proposal3 = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(true)),
+        maybe_parent_round_id: Some(2),
+        inactive: Some(Default::default()),
+    };
+    propose_and_echo(
+        &mut zug,
+        &mut rng,
+        &validators,
+        3,
+        &proposal3,
+        &alice_kp,
+        &[&bob_kp, &carol_kp],
+        timestamp,
+    );
+    assert!(zug.round(3).is_none_or(|round| !round.has_proposal()));
+    assert!(zug.accepted_proposal(3).is_none());
+    send_votes(
+        &mut zug,
+        &mut rng,
+        &validators,
+        3,
+        false,
+        &[&alice_kp, &bob_kp, &carol_kp],
+        timestamp,
+    );
+
+    timestamp += block_time;
+
+    // Round 4: a spin proposal on top of the switch block is accepted as usual.
+    let spin4 = Proposal::<ClContext>::spin(timestamp, 2);
+    propose_and_echo(
+        &mut zug,
+        &mut rng,
+        &validators,
+        4,
+        &spin4,
+        &alice_kp,
+        &[&bob_kp, &carol_kp],
+        timestamp,
+    );
+    assert!(zug.accepted_proposal(4).is_some());
+}
+
 /// Tests that a faulty validator counts towards every quorum.
 ///
 /// In this scenario Alice has 60% of the weight, Bob 10% and Carol 30%. Carol is offline and Bob is
