@@ -1015,7 +1015,7 @@ impl<C: Context + 'static> Zug<C> {
                 let hashed_prop = HashedProposal::new(proposal);
                 let hash = hashed_prop.hash();
                 debug!(?hash, ?round_id, ?local_round_id, "Got proposal from peer");
-                (Some(*hash), Some(hashed_prop.into_inner()))
+                (Some(*hash), Some(hashed_prop))
             }
             Some(Either::Right(hash)) => {
                 debug!(
@@ -1246,12 +1246,13 @@ impl<C: Context + 'static> Zug<C> {
     fn handle_proposal(
         &mut self,
         round_id: RoundId,
-        proposal: Proposal<C>,
+        hashed_prop: HashedProposal<C>,
         sender: NodeId,
         now: Timestamp,
     ) -> Result<ProtocolOutcomes<C>, FaultySender> {
         let leader_idx = self.leader(round_id);
         let our_idx = self.our_idx();
+        let proposal = hashed_prop.inner();
 
         macro_rules! log_proposal {
             ($lvl:expr, $prop:expr, $msg:expr $(,)?) => {
@@ -1327,8 +1328,6 @@ impl<C: Context + 'static> Zug<C> {
             }
         }
 
-        let hashed_prop = HashedProposal::new(proposal);
-
         if self
             .round(round_id)
             .is_none_or(|round| !round.has_echoes_for_proposal(hashed_prop.hash()))
@@ -1375,6 +1374,38 @@ impl<C: Context + 'static> Zug<C> {
         debug!(round_id = ?self.current_round, "Calling update after handle_proposal");
         outcomes.extend(self.update(now));
         Ok(outcomes)
+    }
+
+    /// Checks that the echo attached to a proposal message is the round leader's echo of exactly
+    /// this proposal, signed for this instance and round, and returns the hashed proposal.
+    ///
+    /// This runs before the echo's signature is verified or anything is added to the protocol
+    /// state, and does the cheap checks first: the proposal is only hashed once the echo's fields
+    /// are known to be right. An honest leader always sends its own echo of the proposal, so any
+    /// mismatch means the message is malformed.
+    fn check_proposal_echo(
+        &self,
+        round_id: RoundId,
+        proposal: Proposal<C>,
+        echo: &SignedMessage<C>,
+    ) -> Result<HashedProposal<C>, &'static str> {
+        if echo.instance_id != *self.instance_id() {
+            return Err("echo was signed for a different consensus instance");
+        }
+        if echo.round_id != round_id {
+            return Err("echo was signed for a different round");
+        }
+        if echo.validator_idx != self.leader(round_id) {
+            return Err("echo was not signed by the round leader");
+        }
+        let Content::Echo(echo_hash) = echo.content else {
+            return Err("echo is a vote");
+        };
+        let hashed_prop = HashedProposal::new(proposal);
+        if *hashed_prop.hash() != echo_hash {
+            return Err("echo is for a different proposal");
+        }
+        Ok(hashed_prop)
     }
 
     /// Updates the round's outcome and returns `true` if there is a new quorum of echoes for the
@@ -2419,12 +2450,26 @@ where
                 proposal,
                 echo,
             }) => {
-                // TODO: make sure that `echo` is indeed an echo
                 debug!(our_idx, %sender, %proposal, %round_id, "handling proposal with echo");
+
+                let hashed_prop = match self.check_proposal_echo(round_id, proposal, &echo) {
+                    Ok(hashed_prop) => hashed_prop,
+                    Err(reason) => {
+                        warn!(
+                            our_idx,
+                            %sender,
+                            round_id,
+                            ?echo,
+                            reason,
+                            "invalid proposal message; disconnecting"
+                        );
+                        return vec![ProtocolOutcome::Disconnect(sender)];
+                    }
+                };
 
                 let outcomes = || {
                     let mut outcomes = self.handle_signed_message(echo, sender, now)?;
-                    outcomes.extend(self.handle_proposal(round_id, proposal, sender, now)?);
+                    outcomes.extend(self.handle_proposal(round_id, hashed_prop, sender, now)?);
                     Ok(outcomes)
                 };
 

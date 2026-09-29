@@ -464,6 +464,165 @@ fn rejects_nested_sync_response_evidence_from_wrong_instance() {
     assert!(!zug.faults.contains_key(&alice_idx));
 }
 
+/// Sends a `Message::Proposal` for the current instance, carrying `proposal` and `echo`.
+fn send_proposal_with_echo(
+    zug: &mut Zug<ClContext>,
+    rng: &mut NodeRng,
+    round_id: RoundId,
+    proposal: &Proposal<ClContext>,
+    echo: SignedMessage<ClContext>,
+    now: Timestamp,
+) -> ProtocolOutcomes<ClContext> {
+    let msg = Message::Proposal {
+        round_id,
+        instance_id: *zug.instance_id(),
+        proposal: proposal.clone(),
+        echo,
+    };
+    zug.handle_message(
+        rng,
+        *ALICE_NODE_ID,
+        SerializedMessage::from_message(&msg),
+        now,
+    )
+}
+
+/// Returns whether any round has an echo, a vote or a proposal.
+fn has_any_round_content(zug: &Zug<ClContext>) -> bool {
+    zug.rounds.values().any(|round| {
+        !round.echoes().is_empty()
+            || round.has_proposal()
+            || round.votes(true).keys_some().next().is_some()
+            || round.votes(false).keys_some().next().is_some()
+    })
+}
+
+/// A replayed echo from a previous era, wrapped in a current-era `Message::Proposal`, must not
+/// convict its honest signer of equivocation.
+///
+/// The round leader genuinely signed the replayed echo, but for another consensus instance. Round
+/// ids restart at 0 in every era, so without an instance check it would conflict with the
+/// leader's real echo in this era's round 0, and `detect_fault` would report a double-sign.
+#[test]
+fn rejects_proposal_with_echo_from_wrong_instance() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx]);
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let timestamp = Timestamp::from(100000);
+    let old_instance_id = ClContext::hash(&[42]);
+    assert_ne!(old_instance_id, *zug.instance_id());
+
+    // Alice leads round 0 in this era and sends her proposal with her echo.
+    let proposal = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(false)),
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    let msg = create_proposal_message(0, &proposal, &validators, &alice_kp);
+    zug.handle_message(&mut rng, *ALICE_NODE_ID, msg, timestamp);
+    assert!(zug.has_echoed(0, alice_idx));
+
+    // An attacker replays Alice's round-0 echo of a different proposal from a previous era.
+    let old_proposal = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(true)),
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    let old_hash = *HashedProposal::new(old_proposal.clone()).hash();
+    let old_echo = create_signed_message_with_instance(
+        &validators,
+        0,
+        old_instance_id,
+        echo(old_hash),
+        &alice_kp,
+    );
+    let outcomes =
+        send_proposal_with_echo(&mut zug, &mut rng, 0, &old_proposal, old_echo, timestamp);
+
+    assert!(
+        outcomes.contains(&ProtocolOutcome::Disconnect(*ALICE_NODE_ID)),
+        "expected a replayed wrong-instance echo to disconnect the sender, got {outcomes:?}",
+    );
+    assert!(!zug.faults.contains_key(&alice_idx), "Alice was convicted");
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, ProtocolOutcome::NewEvidence(_))),
+        "unexpected evidence in {outcomes:?}",
+    );
+    assert!(zug
+        .round(0)
+        .is_some_and(|round| !round.echoes().contains_key(&old_hash)));
+}
+
+/// The echo in a `Message::Proposal` must be the round leader's echo of exactly that proposal, for
+/// this round. Anything else is rejected before the echo is verified or stored.
+#[test]
+fn rejects_proposal_with_mismatched_echo() {
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let bob_idx = validators.get_index(&*BOB_PUBLIC_KEY).unwrap();
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let timestamp = Timestamp::from(100000);
+    let proposal = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(false)),
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    let hash = *HashedProposal::new(proposal.clone()).hash();
+    let other_hash = *HashedProposal::new(Proposal::<ClContext> {
+        maybe_block: Some(new_payload(true)),
+        ..proposal.clone()
+    })
+    .hash();
+
+    // Alice leads rounds 0 and 1; the proposal is always sent for round 0.
+    let cases = [
+        (
+            "echo for a different round",
+            create_signed_message(&validators, 1, echo(hash), &alice_kp),
+        ),
+        (
+            "echo not signed by the round leader",
+            create_signed_message(&validators, 0, echo(hash), &bob_kp),
+        ),
+        (
+            "vote instead of an echo",
+            create_signed_message(&validators, 0, vote(true), &alice_kp),
+        ),
+        (
+            "echo of a different proposal",
+            create_signed_message(&validators, 0, echo(other_hash), &alice_kp),
+        ),
+    ];
+
+    let mut rng = crate::new_rng();
+    for (case, bad_echo) in cases {
+        let mut zug = new_test_zug(weights.clone(), vec![], &[alice_idx, alice_idx]);
+        let outcomes =
+            send_proposal_with_echo(&mut zug, &mut rng, 0, &proposal, bad_echo, timestamp);
+
+        assert!(
+            outcomes.contains(&ProtocolOutcome::Disconnect(*ALICE_NODE_ID)),
+            "{case}: expected the sender to be disconnected, got {outcomes:?}",
+        );
+        assert!(
+            !has_any_round_content(&zug),
+            "{case}: the echo or proposal was stored"
+        );
+        assert!(
+            !zug.faults.contains_key(&alice_idx) && !zug.faults.contains_key(&bob_idx),
+            "{case}: a validator was marked faulty",
+        );
+    }
+}
+
 /// Tests the core logic of the consensus protocol, i.e. the criteria for sending votes and echoes
 /// and finalizing blocks.
 ///
