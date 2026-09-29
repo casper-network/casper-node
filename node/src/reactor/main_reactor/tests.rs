@@ -5,11 +5,12 @@ mod consensus_rules;
 pub(crate) mod fixture;
 mod gas_price;
 pub(crate) mod initial_stakes;
+mod message_injection_scenario;
 mod message_injection_tests;
 mod network_general;
 mod rewards;
 mod switch_blocks;
-mod transaction_scenario;
+pub(crate) mod transaction_scenario;
 mod transactions;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};

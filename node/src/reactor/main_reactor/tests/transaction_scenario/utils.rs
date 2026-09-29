@@ -9,23 +9,47 @@ use casper_storage::{
 };
 use casper_types::{
     account::AccountHash, bytesrepr::Bytes, testing::TestRng, EraId, ExecutionInfo, FeeHandling,
-    KeyTag, PricingHandling, PricingMode, PublicKey, RefundHandling, SecretKey, TimeDiff,
-    Transaction, TransactionHash, TransactionRuntimeParams, U512,
+    InitiatorAddr, KeyTag, PricingHandling, PricingMode, PublicKey, RefundHandling, SecretKey,
+    TimeDiff, Timestamp, Transaction, TransactionHash, TransactionRuntimeParams, MINT_LANE_ID,
+    U512,
 };
+use either::Either;
 use once_cell::sync::OnceCell;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::{
-    reactor::main_reactor::tests::{
-        configs_override::ConfigsOverride,
-        fixture::TestFixture,
-        transactions::{
-            BalanceAmount, ALICE_PUBLIC_KEY, ALICE_SECRET_KEY, BOB_PUBLIC_KEY, BOB_SECRET_KEY,
+    components::consensus::Keypair,
+    effect::announcements::TransactionAcceptorAnnouncement,
+    reactor::main_reactor::{
+        tests::{
+            configs_override::ConfigsOverride,
+            fixture::TestFixture,
+            transactions::{
+                BalanceAmount, ALICE_PUBLIC_KEY, ALICE_SECRET_KEY, BOB_PUBLIC_KEY, BOB_SECRET_KEY,
+            },
+            Nodes, ERA_ONE, ONE_MIN, TEN_SECS,
         },
-        ERA_ONE, ONE_MIN, TEN_SECS,
+        MainEvent,
     },
-    types::transaction::transaction_v1_builder::TransactionV1Builder,
+    testing::message_injector::MessageInjector,
+    types::{transaction::transaction_v1_builder::TransactionV1Builder, BlockPayload, NodeId},
 };
+
+/// How far the impersonated leader looks ahead for a round it leads.
+const ROUND_LOOKAHEAD: u32 = 500;
+/// How long to wait for the honest node to reach a round we can step into.
+const INJECTION_WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for an injected transaction to settle (execute or be rejected) and for the
+/// chain to advance.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How many blocks the chain must advance after an injection before the scenario settles.
+pub(crate) const BLOCKS_TO_ADVANCE: u64 = 5;
 
 pub(crate) struct TestStateSnapshot {
     pub(crate) exec_infos: BTreeMap<TransactionHash, ExecutionInfo>,
@@ -109,6 +133,27 @@ pub(crate) struct TestScenario {
     initial_run_until: RunUntilCondition,
     exec_infos: BTreeMap<TransactionHash, ExecutionInfo>,
     state_before_test: OnceCell<TestStateSnapshot>,
+    /// Present when the scenario was built with message injection enabled, letting it impersonate
+    /// a validator and inject consensus proposals rather than submitting transactions as a client.
+    injection: Option<InjectionComponent>,
+}
+
+/// The optional message-injection capability of a [`TestScenario`].
+///
+/// When enabled, node 0 (ALICE) holds a solo-quorum majority - so it can finalize or reject an
+/// injected proposal by itself, keeping the scenario deterministic - and node 1 (BOB) is the
+/// validator whose leader rounds we fill from outside via the [`MessageInjector`].
+struct InjectionComponent {
+    /// The honest node we inject into and observe (node 0).
+    honest_id: NodeId,
+    /// The honest node's connectable P2P address.
+    honest_p2p_addr: SocketAddr,
+    /// The secret key of the validator we impersonate (node 1).
+    leader_secret: Arc<SecretKey>,
+    /// The public key of the validator we impersonate.
+    leader_public: PublicKey,
+    /// Hashes of transactions the honest node's acceptor rejected, populated by a reactor filter.
+    rejected_hashes: Arc<Mutex<HashSet<TransactionHash>>>,
 }
 
 impl TestScenario {
@@ -120,8 +165,239 @@ impl TestScenario {
         self.state_before_test
             .set(self.get_current_state().await)
             .map_err(|_| TestScenarioError::CannotSetBeforeState)?;
+
+        if self.injection.is_some() {
+            // Stop the impersonated validator (node 1) so it never proposes for real and can't
+            // equivocate against the proposals/echoes we inject on its behalf, and start tracking
+            // which transactions the honest node's acceptor rejects.
+            let (honest_id, rejected_hashes) = {
+                let injection = self.injection.as_ref().expect("injection is set");
+                (injection.honest_id, Arc::clone(&injection.rejected_hashes))
+            };
+            self.data.fixture.remove_and_stop_node(1);
+            self.data
+                .fixture
+                .network
+                .nodes_mut()
+                .get_mut(&honest_id)
+                .expect("honest node should be present")
+                .reactor_mut()
+                .inner_mut()
+                .set_filter(move |event| {
+                    if let MainEvent::TransactionAcceptorAnnouncement(
+                        TransactionAcceptorAnnouncement::InvalidTransaction { transaction, .. },
+                    ) = &event
+                    {
+                        rejected_hashes.lock().unwrap().insert(transaction.hash());
+                    }
+                    Either::Right(event)
+                });
+        }
+
         self.state = TestScenarioState::PreRun;
         Ok(())
+    }
+
+    /// Injects, on behalf of the impersonated leader, a consensus proposal carrying a native
+    /// transfer of `amount` to `recipient` signed for `txn_chain_name`, and serves that
+    /// transaction when the honest node fetches it. Waits until the transaction has either been
+    /// executed or rejected and the chain has advanced [`BLOCKS_TO_ADVANCE`] blocks.
+    ///
+    /// Requires the scenario to have been built with
+    /// [`TestScenarioBuilder::with_message_injection`] and set up. An executed transaction's
+    /// [`ExecutionInfo`] is recorded so the usual assertions
+    /// (e.g. [`super::asertions::TransactionSuccessful`]) apply.
+    pub(crate) async fn inject_transfer_proposal(
+        &mut self,
+        recipient: &PublicKey,
+        amount: u64,
+        txn_chain_name: &str,
+    ) -> Result<TransactionHash, TestScenarioError> {
+        if self.state == TestScenarioState::PreSetup {
+            return Err(TestScenarioError::UnexpectedState);
+        }
+        let (honest_id, honest_p2p_addr, leader_secret, leader_public, rejected_hashes) = {
+            let injection = self
+                .injection
+                .as_ref()
+                .expect("scenario must be built with message injection enabled");
+            (
+                injection.honest_id,
+                injection.honest_p2p_addr,
+                Arc::clone(&injection.leader_secret),
+                injection.leader_public.clone(),
+                Arc::clone(&injection.rejected_hashes),
+            )
+        };
+
+        // A valid, correctly-signed transfer from the impersonated leader (a funded genesis
+        // validator). Only `txn_chain_name` may differ from the running chain.
+        let transaction = signed_transfer(
+            txn_chain_name,
+            leader_secret.as_ref(),
+            recipient.clone(),
+            amount,
+        );
+        let transaction_hash = transaction.hash();
+
+        // Wait until the honest node is sitting in a round led by the impersonated validator with
+        // no proposal yet - the window in which we can step in with the tip still stable.
+        let leader_public_wait = leader_public.clone();
+        self.data
+            .fixture
+            .try_run_until(
+                move |nodes: &Nodes| {
+                    nodes
+                        .get(&honest_id)
+                        .and_then(|runner| {
+                            let consensus = runner.main_reactor().consensus();
+                            let era_id = consensus.current_era()?;
+                            consensus
+                                .zug_for_era(era_id)
+                                .map(|zug| zug.is_awaiting_proposal_from(&leader_public_wait))
+                        })
+                        .unwrap_or(false)
+                },
+                INJECTION_WINDOW_TIMEOUT,
+            )
+            .await
+            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)?;
+
+        let height_before_injection = self.data.fixture.highest_complete_block().height();
+
+        // Build the signed proposal from the honest node's live Zug state: a block carrying the
+        // transaction, proposed for the round node 0 is awaiting node 1 in, chained to the current
+        // tip, with the leader's echo signed by node 1's key.
+        let current_gas_price = self.data.fixture.get_current_era_price();
+        let mut transactions_by_lane = BTreeMap::new();
+        transactions_by_lane.insert(
+            MINT_LANE_ID,
+            vec![(transaction_hash, transaction.approvals())],
+        );
+        let block_payload = Arc::new(BlockPayload::new(
+            transactions_by_lane,
+            vec![],
+            Default::default(),
+            false,
+            current_gas_price,
+        ));
+        let (era_id, proposal_message) = {
+            let era_supervisor = self
+                .data
+                .fixture
+                .network
+                .nodes()
+                .get(&honest_id)
+                .expect("honest node should be present")
+                .main_reactor()
+                .consensus();
+            let era_id = era_supervisor
+                .current_era()
+                .expect("there should be an open era");
+            let zug = era_supervisor
+                .zug_for_era(era_id)
+                .expect("the open era should be running Zug");
+            let leader_idx = zug
+                .validator_index(&leader_public)
+                .expect("impersonated validator should be in the validator set");
+            let leader_keypair = Keypair::from(Arc::clone(&leader_secret));
+            let (_round_id, proposal_message) = zug
+                .signed_proposal_message(
+                    leader_idx,
+                    ROUND_LOOKAHEAD,
+                    Timestamp::now(),
+                    block_payload,
+                    &leader_keypair,
+                )
+                .expect("impersonated validator should lead a round within lookahead");
+            (era_id, proposal_message)
+        };
+
+        let chainspec = Arc::clone(&self.data.fixture.chainspec);
+        tokio::spawn(async move {
+            let mut injector =
+                MessageInjector::connect_accepting_dial_back(honest_p2p_addr, &chainspec).await;
+            injector
+                .send_consensus_message(era_id, proposal_message)
+                .await;
+            injector
+                .serve_proposed_transactions(vec![transaction])
+                .await;
+        });
+
+        // Wait until the transaction has settled (executed or rejected) and the chain has advanced
+        // at least `BLOCKS_TO_ADVANCE` blocks past injection. We match `>=` on height because node
+        // 0, a solo-quorum producer, races past any exact target.
+        let target_height = height_before_injection + BLOCKS_TO_ADVANCE;
+        let rejected_check = Arc::clone(&rejected_hashes);
+        self.data
+            .fixture
+            .try_run_until(
+                move |nodes: &Nodes| {
+                    let Some(runner) = nodes.get(&honest_id) else {
+                        return false;
+                    };
+                    let storage = runner.main_reactor().storage();
+                    let height = storage
+                        .get_highest_complete_block()
+                        .expect("should not error reading db")
+                        .map(|block| block.height())
+                        .unwrap_or(0);
+                    let executed = storage.read_execution_result(&transaction_hash).is_some();
+                    let was_rejected = rejected_check.lock().unwrap().contains(&transaction_hash);
+                    height >= target_height && (executed || was_rejected)
+                },
+                SETTLE_TIMEOUT,
+            )
+            .await
+            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)?;
+
+        // Record the execution info (if any) so the usual snapshot assertions can see it.
+        let exec_info = self
+            .data
+            .fixture
+            .network
+            .nodes()
+            .get(&honest_id)
+            .expect("honest node should be present")
+            .main_reactor()
+            .storage()
+            .read_execution_info(transaction_hash);
+        match exec_info {
+            Some(info) => {
+                if info.block_height > self.data.block_height {
+                    self.data.block_height = info.block_height;
+                }
+                self.exec_infos.insert(transaction_hash, info);
+            }
+            None => {
+                let tip = self.data.fixture.highest_complete_block().height();
+                if tip > self.data.block_height {
+                    self.data.block_height = tip;
+                }
+            }
+        }
+
+        self.state = TestScenarioState::Running;
+        Ok(transaction_hash)
+    }
+
+    /// Whether the honest node's transaction acceptor rejected the given transaction.
+    pub(crate) fn transaction_was_rejected(&self, hash: &TransactionHash) -> bool {
+        self.injection
+            .as_ref()
+            .map(|injection| injection.rejected_hashes.lock().unwrap().contains(hash))
+            .unwrap_or(false)
+    }
+
+    /// Whether the given transaction was executed and recorded on-chain.
+    pub(crate) fn transaction_was_executed(&self, hash: &TransactionHash) -> bool {
+        let (_node_id, runner) = self.data.fixture.network.nodes().iter().next().unwrap();
+        runner
+            .main_reactor()
+            .storage()
+            .read_execution_result(hash)
+            .is_some()
     }
 
     pub(crate) async fn run(
@@ -369,6 +645,7 @@ pub(crate) struct TestScenarioBuilder {
     maybe_balance_hold_interval_override: Option<TimeDiff>,
     maybe_minimum_era_height: Option<u64>,
     minimum_delegation_rate: u8,
+    enable_message_injection: bool,
 }
 
 impl TestScenarioBuilder {
@@ -386,6 +663,7 @@ impl TestScenarioBuilder {
             maybe_balance_hold_interval_override,
             maybe_minimum_era_height,
             minimum_delegation_rate,
+            enable_message_injection,
         } = self;
         let (secret_keys, stakes) = maybe_stakes_setup.unwrap_or({
             /* Node 0 is effectively guaranteed to be the proposer. */
@@ -437,6 +715,25 @@ impl TestScenarioBuilder {
         let child_rng = rng.create_child();
         let fixture =
             TestFixture::new_with_keys(child_rng, secret_keys, stakes, Some(config)).await;
+        let injection = enable_message_injection.then(|| {
+            // Node 0 is the honest node we inject into and observe; node 1 is the validator we
+            // impersonate. Only the first node binds its P2P port to a known, connectable address,
+            // so the honest target must be node 0.
+            let honest_id = fixture.node_contexts[0].id;
+            let honest_p2p_addr =
+                SocketAddr::from_str(&fixture.node_contexts[0].config.network.bind_address)
+                    .expect("should parse node 0 P2P bind address");
+            let leader_secret = Arc::clone(&fixture.node_contexts[1].secret_key);
+            let leader_public = PublicKey::from(leader_secret.as_ref());
+            InjectionComponent {
+                honest_id,
+                honest_p2p_addr,
+                leader_secret,
+                leader_public,
+                rejected_hashes: Arc::new(Mutex::new(HashSet::new())),
+            }
+        });
+
         let data = ScenarioDataInstance {
             fixture,
             block_height: 0_u64,
@@ -448,7 +745,33 @@ impl TestScenarioBuilder {
             initial_run_until,
             exec_infos: BTreeMap::new(),
             state_before_test: OnceCell::new(),
+            injection,
         }
+    }
+
+    /// Enables message injection: the scenario runs a two-validator network in which node 0 holds
+    /// a solo-quorum majority (so it can finalize or reject an injected proposal by itself) and
+    /// node 1 - the validator impersonated by the injector - has enough stake to lead rounds
+    /// regularly. Node 1 is stopped during [`TestScenario::setup`].
+    pub(crate) fn with_message_injection(mut self) -> Self {
+        let stakes: BTreeMap<PublicKey, (U512, U512)> = vec![
+            (
+                ALICE_PUBLIC_KEY.clone(),
+                (U512::from(u64::MAX), U512::from(100)),
+            ),
+            (
+                BOB_PUBLIC_KEY.clone(),
+                (U512::from(u64::MAX), U512::from(20)),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let secret_keys = vec![ALICE_SECRET_KEY.clone(), BOB_SECRET_KEY.clone()];
+        self.maybe_stakes_setup = Some((secret_keys, stakes));
+        // A longer era keeps the impersonated leader's rounds available for longer.
+        self.maybe_minimum_era_height.get_or_insert(30);
+        self.enable_message_injection = true;
+        self
     }
 
     /// Sets refund handling config option.
@@ -476,6 +799,32 @@ impl TestScenarioBuilder {
         self.minimum_delegation_rate = minimum_delegation_rate;
         self
     }
+}
+
+/// Returns a native transfer of `amount` to `to_public`, signed by `from_secret` for `chain_name`.
+fn signed_transfer(
+    chain_name: &str,
+    from_secret: &SecretKey,
+    to_public: PublicKey,
+    amount: u64,
+) -> Transaction {
+    let from_public = PublicKey::from(from_secret);
+    let mut txn = Transaction::from(
+        TransactionV1Builder::new_transfer(U512::from(amount), None, to_public, None)
+            .expect("should build transfer args")
+            .with_chain_name(chain_name)
+            .with_initiator_addr(InitiatorAddr::PublicKey(from_public))
+            // Match the scenario's `PricingHandling::Fixed`; a mismatch would itself be rejected.
+            .with_pricing_mode(PricingMode::Fixed {
+                gas_price_tolerance: 1,
+                additional_computation_factor: 0,
+            })
+            .with_ttl(TimeDiff::from_seconds(3600))
+            .build()
+            .expect("should build transaction"),
+    );
+    txn.sign(from_secret);
+    txn
 }
 
 pub(super) fn build_wasm_transction(

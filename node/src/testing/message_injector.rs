@@ -3,19 +3,24 @@ use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use bincode::Options;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
-use tokio::net::TcpStream;
+use openssl::{
+    pkey::{PKey, Private},
+    ssl::{Ssl, SslConnector, SslMethod, SslVerifyMode},
+    x509::X509,
+};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_openssl::SslStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use casper_types::{
-    BlockHash, CLType, CLValue, Chainspec, Deploy, DeployHash, DeployHeader, Digest,
+    BlockHash, CLType, CLValue, Chainspec, Deploy, DeployHash, DeployHeader, Digest, EraId,
     ExecutableDeployItem, NamedArg, PublicKey, RuntimeArgs, TimeDiff, Timestamp, Transaction,
     TransactionId, U512,
 };
 
 use crate::{
     components::{
+        consensus::{ConsensusMessage, SerializedMessage},
         fetcher::{FetchResponse, Tag},
         gossiper::Message as GossipMessage,
         network::Message as NetworkMessage,
@@ -25,16 +30,76 @@ use crate::{
     types::{transaction::ProposedTransaction, GossipedTransaction, LegacyDeploy},
 };
 
+type FramedTls = Framed<SslStream<TcpStream>, LengthDelimitedCodec>;
+
 /// Connects to a running node's P2P port and injects messages,
 /// mimicking what a normal peer node would do.
 pub(crate) struct MessageInjector {
-    framed: Framed<SslStream<TcpStream>, LengthDelimitedCodec>,
+    framed: FramedTls,
+    /// The connection the node dialed back to us on, if we accepted one.
+    ///
+    /// A node only ever sends messages over connections it initiated itself, so requests the
+    /// node makes of us (e.g. to fetch the transactions of a block we proposed) arrive here.
+    maybe_dial_back: Option<FramedTls>,
 }
 
 impl MessageInjector {
+    /// Connects to the node without accepting a connection back, i.e. the node can receive
+    /// messages from us but cannot send any.
     pub async fn connect(peer_addr: SocketAddr, chainspec: &Chainspec) -> Self {
         let (cert, key) = tls::generate_node_cert().expect("should generate TLS cert");
+        let public_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let framed = Self::connect_outgoing(peer_addr, chainspec, public_addr, &cert, &key).await;
+        MessageInjector {
+            framed,
+            maybe_dial_back: None,
+        }
+    }
 
+    /// Connects to the node advertising a listening address, then accepts the connection the
+    /// node dials back to us on, so that the node can also send us requests - which can be
+    /// answered using [`Self::serve_proposed_transactions`].
+    pub async fn connect_accepting_dial_back(peer_addr: SocketAddr, chainspec: &Chainspec) -> Self {
+        let (cert, key) = tls::generate_node_cert().expect("should generate TLS cert");
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("should bind dial-back listener");
+        let public_addr = listener
+            .local_addr()
+            .expect("should get dial-back listener address");
+
+        let framed = Self::connect_outgoing(peer_addr, chainspec, public_addr, &cert, &key).await;
+
+        let (tcp_stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .expect("node should dial back within 30 seconds")
+            .expect("should accept dial-back connection");
+        // Same identity as the outgoing connection, so that the node sees one peer.
+        let acceptor =
+            tls::create_tls_acceptor(&cert, &key).expect("should build dial-back TLS acceptor");
+        let ssl = Ssl::new(acceptor.context()).expect("should create dial-back SSL");
+        let mut tls_stream =
+            SslStream::new(ssl, tcp_stream).expect("should wrap dial-back in SslStream");
+        Pin::new(&mut tls_stream)
+            .accept()
+            .await
+            .expect("dial-back TLS handshake should succeed");
+        let mut dial_back = Self::framed(tls_stream, chainspec);
+        Self::exchange_handshakes(&mut dial_back, chainspec, public_addr).await;
+
+        MessageInjector {
+            framed,
+            maybe_dial_back: Some(dial_back),
+        }
+    }
+
+    async fn connect_outgoing(
+        peer_addr: SocketAddr,
+        chainspec: &Chainspec,
+        public_addr: SocketAddr,
+        cert: &X509,
+        key: &PKey<Private>,
+    ) -> FramedTls {
         let tcp_stream = TcpStream::connect(peer_addr)
             .await
             .expect("should connect TCP to peer");
@@ -69,17 +134,29 @@ impl MessageInjector {
             .await
             .expect("TLS handshake should succeed");
 
+        let mut framed = Self::framed(tls_stream, chainspec);
+        Self::exchange_handshakes(&mut framed, chainspec, public_addr).await;
+        framed
+    }
+
+    fn framed(tls_stream: SslStream<TcpStream>, chainspec: &Chainspec) -> FramedTls {
         let maximum_net_message_size = chainspec.network_config.maximum_net_message_size;
-        let mut framed = Framed::new(
+        Framed::new(
             tls_stream,
             LengthDelimitedCodec::builder()
                 .max_frame_length(maximum_net_message_size as usize)
                 .new_codec(),
-        );
+        )
+    }
 
+    async fn exchange_handshakes(
+        framed: &mut FramedTls,
+        chainspec: &Chainspec,
+        public_addr: SocketAddr,
+    ) {
         let handshake = NetworkMessage::<ProtocolMessage>::Handshake {
             network_name: chainspec.network_config.name.clone(),
-            public_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            public_addr,
             protocol_version: chainspec.protocol_config.version,
             consensus_certificate: None,
             is_syncing: false,
@@ -97,8 +174,6 @@ impl MessageInjector {
             .expect("should receive remote handshake within 10 seconds")
             .expect("remote handshake stream should not be closed")
             .expect("should read remote handshake frame");
-
-        MessageInjector { framed }
     }
 
     fn bincode_opts() -> impl Options {
@@ -234,5 +309,55 @@ impl MessageInjector {
             serialized_item: Arc::from(serialized_item),
         }))
         .await;
+    }
+
+    /// Sends a consensus protocol message (e.g. a Zug proposal) for the given era.
+    pub async fn send_consensus_message(&mut self, era_id: EraId, payload: SerializedMessage) {
+        self.send_payload(NetworkMessage::Payload(ProtocolMessage::Consensus(
+            ConsensusMessage::Protocol { era_id, payload },
+        )))
+        .await;
+    }
+
+    /// Answers the node's requests arriving over the dial-back connection until it is closed:
+    /// pings are answered with pongs, and `ProposedTransaction` fetches for any of
+    /// `transactions` are answered with that transaction, like a proposer holding it would.
+    /// All other messages are ignored.
+    ///
+    /// Panics if this injector was not created with [`Self::connect_accepting_dial_back`].
+    pub async fn serve_proposed_transactions(&mut self, transactions: Vec<Transaction>) {
+        let mut dial_back = self
+            .maybe_dial_back
+            .take()
+            .expect("should have accepted a dial-back connection");
+        while let Some(Ok(frame)) = dial_back.next().await {
+            let Ok(msg) =
+                Self::bincode_opts().deserialize::<NetworkMessage<ProtocolMessage>>(&frame)
+            else {
+                continue;
+            };
+            match msg {
+                NetworkMessage::Ping { nonce } => {
+                    self.send_payload(NetworkMessage::Pong { nonce }).await;
+                }
+                NetworkMessage::Payload(ProtocolMessage::GetRequest {
+                    tag: Tag::ProposedTransaction,
+                    serialized_id,
+                }) => {
+                    let Ok(requested_id) = bincode::deserialize::<TransactionId>(&serialized_id)
+                    else {
+                        continue;
+                    };
+                    if let Some(transaction) = transactions
+                        .iter()
+                        .find(|transaction| transaction.compute_id() == requested_id)
+                    {
+                        self.send_proposed_transaction_get_response(transaction.clone())
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }

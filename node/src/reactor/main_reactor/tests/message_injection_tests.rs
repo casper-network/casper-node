@@ -534,8 +534,12 @@ fn make_transfer_with_initiator_addr(
 }
 
 fn p2p_addr_of_node_zero(fixture: &TestFixture) -> SocketAddr {
-    SocketAddr::from_str(&fixture.node_contexts[0].config.network.bind_address)
-        .expect("should parse node-0 P2P bind address")
+    p2p_addr_of_node(fixture, 0)
+}
+
+fn p2p_addr_of_node(fixture: &TestFixture, index: usize) -> SocketAddr {
+    SocketAddr::from_str(&fixture.node_contexts[index].config.network.bind_address)
+        .expect("should parse node P2P bind address")
 }
 
 /// Returns the hash of node 0's current highest complete block, for use as the (real,
