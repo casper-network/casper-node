@@ -358,7 +358,7 @@ fn disconnection_checks(
                         (peers.len() as u32)
                             < network_component.cfg.max_concurrent_incoming_connections
                     }
-                    DisconnectionPolicy::Neutral => {
+                    DisconnectionPolicy::NoDisconnect => {
                         peers.len() as u32
                             == network_component.cfg.max_concurrent_incoming_connections
                     }

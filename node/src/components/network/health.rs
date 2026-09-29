@@ -288,7 +288,7 @@ mod tests {
                 ping_timeout: Duration::from_secs(2),
                 ping_retries: 3,
                 pong_limit: 6,
-                policy: DisconnectionPolicy::Neutral,
+                policy: DisconnectionPolicy::NoDisconnect,
             }
         }
     }

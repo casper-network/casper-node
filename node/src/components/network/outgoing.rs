@@ -898,7 +898,7 @@ where
 
         for addr in to_disconnect {
             match self.config.health.policy {
-                DisconnectionPolicy::Neutral => {}
+                DisconnectionPolicy::NoDisconnect => {}
                 DisconnectionPolicy::Disconnect => {
                     let span = make_span(addr, self.outgoing.get(&addr));
 

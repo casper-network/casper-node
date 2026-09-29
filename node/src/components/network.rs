@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
     sync::{
-        mpsc::{self, Sender},
+        mpsc::{self},
         watch,
     },
     task::JoinHandle,
@@ -119,7 +119,7 @@ use crate::{
 use casper_types::{EraId, PublicKey, SecretKey};
 #[cfg(test)]
 use futures::{future::BoxFuture, FutureExt};
-use tokio::sync::{mpsc::error::TrySendError, OwnedSemaphorePermit};
+use tokio::sync::{mpsc::UnboundedSender, OwnedSemaphorePermit};
 
 const COMPONENT_NAME: &str = "network";
 
@@ -152,7 +152,7 @@ const PING_RETRIES: u16 = 5;
 #[derive(Clone, DataSize, Debug)]
 pub(crate) struct OutgoingHandle<P> {
     #[data_size(skip)] // Unfortunately, there is no way to inspect an `UnboundedSender`.
-    sender: Sender<MessageQueueItem<P>>,
+    sender: UnboundedSender<MessageQueueItem<P>>,
     peer_addr: SocketAddr,
 }
 
@@ -503,17 +503,9 @@ where
                 error!(kind=%msg.classify(), node_id=%dest, "sending unsafe message to syncing node");
             }
 
-            if let Err(msg) = connection.sender.try_send((msg, opt_responder)) {
-                match msg {
-                    TrySendError::Full(_) => {
-                        // The bounded channel is full.
-                        warn!(our_id=%self.context.our_id(), %dest, ?msg, "bounded message queue has been filled");
-                    }
-                    TrySendError::Closed(_) => {
-                        // We lost the connection, but that fact has not reached us yet.
-                        warn!(our_id=%self.context.our_id(), %dest, ?msg, "dropped outgoing message, lost connection");
-                    }
-                }
+            if let Err(msg) = connection.sender.send((msg, opt_responder)) {
+                // We lost the connection, but that fact has not reached us yet.
+                warn!(our_id=%self.context.our_id(), %dest, ?msg, "dropped outgoing message, lost connection");
             } else {
                 self.net_metrics.queued_messages.inc();
             }
@@ -768,7 +760,7 @@ where
             } => {
                 info!("new outgoing connection established");
 
-                let (sender, receiver) = mpsc::channel(1024);
+                let (sender, receiver) = mpsc::unbounded_channel();
                 let handle = OutgoingHandle { sender, peer_addr };
 
                 let request = self

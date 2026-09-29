@@ -29,7 +29,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{mpsc::Receiver, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc::UnboundedReceiver, watch, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 use tokio_openssl::SslStream;
@@ -851,7 +851,7 @@ where
 ///
 /// Reads from a channel and sends all messages, until the stream is closed or an error occurs.
 pub(super) async fn message_sender<P>(
-    mut queue: Receiver<MessageQueueItem<P>>,
+    mut queue: UnboundedReceiver<MessageQueueItem<P>>,
     mut sink: SplitSink<FullTransport<P>, Arc<Message<P>>>,
     limiter: LimiterHandle,
     counter: IntGauge,

@@ -73,9 +73,14 @@ pub struct IdentityConfig {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, DataSize)]
+#[serde(rename_all = "lowercase")]
 pub enum DisconnectionPolicy {
-    Neutral,
+    /// Do not disconnect from any peers if we have maxed out the concurrent connections.
+    NoDisconnect,
+    /// Disconnect from upto 20% of the peers picked at random if we have maxed out the concurrent
+    /// connections.
     Disconnect,
+    /// Ban upto 20% of the peers picked at random if we have maxed out the concurrent connections.
     Ban,
 }
 
