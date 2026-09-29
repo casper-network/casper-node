@@ -48,6 +48,7 @@ use crate::{
     types::{NodeId, SyncHandling, ValidatorMatrix},
     NodeRng,
 };
+use crate::components::network::config::DisconnectionPolicy;
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]
@@ -327,6 +328,57 @@ fn network_is_complete(
     true
 }
 
+
+/// Checks whether or not a given network with potentially blocked nodes is completely connected.
+fn disconnection_checks(
+    blocklist: &HashSet<NodeId>,
+    nodes: &HashMap<NodeId, Runner<ConditionCheckReactor<TestReactor>>>,
+) -> bool {
+    // Collect expected nodes.
+    let expected: HashSet<_> = nodes
+        .keys()
+        .filter(|&node_id| !blocklist.contains(node_id))
+        .copied()
+        .collect();
+
+    for (node_id, node) in nodes {
+        let network_component = &node.reactor().inner().net;
+        let peers: HashSet<_> = network_component.peers().into_keys().collect();
+        let mut missing = expected.difference(&peers);
+
+        if (expected.len() - 1) as u32 > network_component.cfg.max_concurrent_incoming_connections {
+            if network_component.outgoing_manager.max_concurrent_connections_semaphore.available_permits() ==  0 {
+                return match network_component.cfg.disconnection_policy {
+                    DisconnectionPolicy::Disconnect | DisconnectionPolicy::Ban => {
+                        println!("foo");
+                        (peers.len() as u32) < network_component.cfg.max_concurrent_incoming_connections
+                    }
+                    DisconnectionPolicy::Neutral => {
+                        peers.len() as u32 == network_component.cfg.max_concurrent_incoming_connections
+                    }
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if let Some(first_missing) = missing.next() {
+                // We only allow loopbacks to be missing.
+                if first_missing != node_id {
+                    return false;
+                }
+            }
+
+            if missing.next().is_some() {
+                // We have at least two missing, which cannot be.
+                return false;
+            }
+        }
+    }
+    true
+}
+
+
+
 /// Checks whether or not a given network has at least one other node in it
 fn network_started(net: &TestingNetwork<TestReactor>) -> bool {
     net.nodes()
@@ -535,6 +587,60 @@ async fn ensure_peers_metric_is_correct() {
         )
         .await;
 
+        net.finalize().await;
+    }
+}
+
+
+#[tokio::test]
+async fn check_disconnect_policy_triggers_on_saturation() {
+    init_logging();
+
+    let mut rng = crate::new_rng();
+
+    // Try with a few predefined sets of network sizes.
+    for &number_of_nodes in &[100u16] {
+        let timeout = Duration::from_secs(3 * number_of_nodes as u64);
+
+        let mut net = TestingNetwork::new();
+
+        // Pick a random port in the higher ranges that is likely to be unused.
+        let first_node_port = testing::unused_port_on_localhost();
+        let cfg = Config::default().with_network_config(
+            network::Config::default_local_net_first_node(first_node_port).with_max_concurrent(5).with_policy(DisconnectionPolicy::Disconnect),
+        );
+
+        let _ = net.add_node_with_config(cfg.clone(), &mut rng).await.unwrap();
+
+
+        let cfg = Config::default()
+            .with_network_config(network::Config::default_local_net(first_node_port).with_max_concurrent(5).with_policy(DisconnectionPolicy::Neutral));
+
+        for _ in 1..number_of_nodes {
+            net.add_node_with_config(cfg.clone(), &mut rng)
+                .await
+                .unwrap();
+        }
+
+        // The network should be fully connected.
+        let blocklist = HashSet::new();
+        net.settle_on(
+            &mut rng,
+            |nodes| disconnection_checks(&blocklist, nodes),
+            timeout,
+        )
+            .await;
+
+        let blocklist = HashSet::new();
+        // This should not make a difference at all, but we're paranoid, so check again.
+        assert!(
+            disconnection_checks(&blocklist, net.nodes()),
+            "network did not stay connected after being settled"
+        );
+
+        // Now the network should have an appropriate number of peers.
+
+        // This test will run multiple times, so ensure we cleanup all ports.
         net.finalize().await;
     }
 }

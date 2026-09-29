@@ -100,6 +100,7 @@ use datasize::DataSize;
 use num_rational::Ratio;
 use prometheus::IntGauge;
 use rand::Rng;
+use rand::seq::{IteratorRandom};
 use std::{
     collections::{hash_map::Entry, HashMap},
     error::Error,
@@ -110,6 +111,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use std::collections::HashSet;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
@@ -735,7 +737,7 @@ where
         let mut to_ping_timeout = Vec::new();
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
-        let mut to_disconnect = Vec::new();
+        let mut to_disconnect_exclusion = HashSet::new();
         let has_maxed_incoming_connections = self
             .max_concurrent_connections_semaphore
             .available_permits()
@@ -743,16 +745,10 @@ where
         let disconnection_number = {
             let ratio = Ratio::new(20u32, 100);
             let number = Ratio::new(self.config.max_concurrent_incoming_connections, 1).mul(ratio);
-            info!(
-                "target number for disconnections is {}",
-                number.to_integer()
-            );
             number.to_integer() as usize
         };
 
         for (&addr, outgoing) in &mut self.outgoing {
-            let mut should_include =
-                has_maxed_incoming_connections && to_disconnect.len() >= disconnection_number;
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
             let _span_guard = make_span(addr, Some(outgoing)).entered();
 
@@ -769,12 +765,12 @@ where
                             info!("unforgettable address reset");
 
                             to_reconnect.push((addr, 0));
-                            should_include = false;
+                            to_disconnect_exclusion.insert(addr);
                         } else {
                             // Address had too many attempts at reconnection, we will forget
                             // it after exiting this closure.
                             to_forget.push(addr);
-                            should_include = false;
+                            to_disconnect_exclusion.insert(addr);
                             info!("address forgotten");
                         }
                     } else {
@@ -784,7 +780,7 @@ where
                             debug!(attempts = failures_so_far, "address reconnecting");
 
                             to_reconnect.push((addr, failures_so_far));
-                            should_include = false;
+                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
@@ -793,7 +789,7 @@ where
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
-                        should_include = false;
+                        to_disconnect_exclusion.insert(addr);
                     }
                 }
 
@@ -810,7 +806,7 @@ where
 
                         // Count the timeout as a failure against the connection.
                         to_fail.push((addr, failures_so_far + 1));
-                        should_include = false;
+                        to_disconnect_exclusion.insert(addr);
                     }
                 }
                 OutgoingState::Connected {
@@ -828,12 +824,12 @@ where
                         HealthCheckOutcome::SendPing(nonce) => {
                             trace!(%nonce, "sending ping");
                             to_ping.push((peer_id, addr, nonce));
-                            should_include = false;
+                            to_disconnect_exclusion.insert(addr);
                         }
                         HealthCheckOutcome::GiveUp => {
                             info!("disconnecting after ping retries were exhausted");
                             to_ping_timeout.push(addr);
-                            should_include = false;
+                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
@@ -842,14 +838,14 @@ where
                     // the `trace` level.
                 }
             }
-
-            // If this socket addr hasn't been included elsewhere
-            // and, we have yet to fill the disconnect list
-            // randomly decide to include this address for disconnection
-            if should_include && rng.gen() {
-                to_disconnect.push(addr);
-            }
         }
+
+        let to_disconnect = self.outgoing
+            .keys()
+            .map(|addr| *addr)
+            .filter(|addr| !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections)
+            .choose_multiple(rng, disconnection_number);
+
 
         // Remove all addresses marked for forgetting.
         for addr in to_forget {
@@ -929,7 +925,7 @@ where
                     if let Some(dial_request) = self.block_addr(
                         addr,
                         Instant::now(),
-                        BlocklistJustification::DishonestPeer,
+                        BlocklistJustification::BanDueToDisconnectionPolicy,
                         rng,
                     ) {
                         dial_requests.push(dial_request)
