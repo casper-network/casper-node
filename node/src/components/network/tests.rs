@@ -621,8 +621,7 @@ async fn check_disconnect_policy_triggers_on_saturation() {
             .unwrap();
 
         let cfg = Config::default().with_network_config(
-            network::Config::default_local_net(first_node_port)
-                .with_max_concurrent(5)
+            network::Config::default_local_net(first_node_port).with_max_concurrent(5),
         );
 
         for _ in 1..number_of_nodes {
