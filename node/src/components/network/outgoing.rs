@@ -99,10 +99,9 @@ use super::{
 use datasize::DataSize;
 use num_rational::Ratio;
 use prometheus::IntGauge;
-use rand::Rng;
-use rand::seq::{IteratorRandom};
+use rand::{seq::IteratorRandom, Rng};
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem,
@@ -111,7 +110,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use std::collections::HashSet;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
@@ -836,16 +834,19 @@ where
                 OutgoingState::Loopback => {
                     // Entry is ignored. Not outputting any `trace` because this is log spam even at
                     // the `trace` level.
+                    to_disconnect_exclusion.insert(addr);
                 }
             }
         }
 
-        let to_disconnect = self.outgoing
+        let to_disconnect = self
+            .outgoing
             .keys()
-            .map(|addr| *addr)
-            .filter(|addr| !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections)
+            .copied()
+            .filter(|addr| {
+                !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections
+            })
             .choose_multiple(rng, disconnection_number);
-
 
         // Remove all addresses marked for forgetting.
         for addr in to_forget {

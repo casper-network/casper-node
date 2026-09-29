@@ -64,7 +64,7 @@ pub(crate) enum BlocklistJustification {
     /// Peer sent too many finality signatures.
     SentTooManyFinalitySignatures { max_allowed: u32 },
     /// Banning based on the disconnection policy.
-    BanDueToDisconnectionPolicy
+    BanDueToDisconnectionPolicy,
 }
 
 impl Display for BlocklistJustification {
@@ -113,7 +113,9 @@ impl Display for BlocklistJustification {
                 f,
                 "sent too many finality signatures: maximum {max_allowed} signatures are allowed"
             ),
-            BlocklistJustification::BanDueToDisconnectionPolicy => write!(f, "random ban based on disconnection policy")
+            BlocklistJustification::BanDueToDisconnectionPolicy => {
+                write!(f, "random ban based on disconnection policy")
+            }
         }
     }
 }

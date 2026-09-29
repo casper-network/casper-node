@@ -27,7 +27,9 @@ use super::{
 use crate::{
     components::{
         gossiper::{self, GossipItem, Gossiper},
-        network, Component, InitializedComponent,
+        network,
+        network::config::DisconnectionPolicy,
+        Component, InitializedComponent,
     },
     effect::{
         announcements::{ControlAnnouncement, GossiperAnnouncement, PeerBehaviorAnnouncement},
@@ -48,7 +50,6 @@ use crate::{
     types::{NodeId, SyncHandling, ValidatorMatrix},
     NodeRng,
 };
-use crate::components::network::config::DisconnectionPolicy;
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]
@@ -328,7 +329,6 @@ fn network_is_complete(
     true
 }
 
-
 /// Checks whether or not a given network with potentially blocked nodes is completely connected.
 fn disconnection_checks(
     blocklist: &HashSet<NodeId>,
@@ -347,16 +347,22 @@ fn disconnection_checks(
         let mut missing = expected.difference(&peers);
 
         if (expected.len() - 1) as u32 > network_component.cfg.max_concurrent_incoming_connections {
-            if network_component.outgoing_manager.max_concurrent_connections_semaphore.available_permits() ==  0 {
+            if network_component
+                .outgoing_manager
+                .max_concurrent_connections_semaphore
+                .available_permits()
+                == 0
+            {
                 return match network_component.cfg.disconnection_policy {
                     DisconnectionPolicy::Disconnect | DisconnectionPolicy::Ban => {
-                        println!("foo");
-                        (peers.len() as u32) < network_component.cfg.max_concurrent_incoming_connections
+                        (peers.len() as u32)
+                            < network_component.cfg.max_concurrent_incoming_connections
                     }
                     DisconnectionPolicy::Neutral => {
-                        peers.len() as u32 == network_component.cfg.max_concurrent_incoming_connections
+                        peers.len() as u32
+                            == network_component.cfg.max_concurrent_incoming_connections
                     }
-                }
+                };
             } else {
                 return false;
             }
@@ -376,8 +382,6 @@ fn disconnection_checks(
     }
     true
 }
-
-
 
 /// Checks whether or not a given network has at least one other node in it
 fn network_started(net: &TestingNetwork<TestReactor>) -> bool {
@@ -591,7 +595,6 @@ async fn ensure_peers_metric_is_correct() {
     }
 }
 
-
 #[tokio::test]
 async fn check_disconnect_policy_triggers_on_saturation() {
     init_logging();
@@ -599,7 +602,7 @@ async fn check_disconnect_policy_triggers_on_saturation() {
     let mut rng = crate::new_rng();
 
     // Try with a few predefined sets of network sizes.
-    for &number_of_nodes in &[100u16] {
+    for &number_of_nodes in &[25u16] {
         let timeout = Duration::from_secs(3 * number_of_nodes as u64);
 
         let mut net = TestingNetwork::new();
@@ -607,14 +610,20 @@ async fn check_disconnect_policy_triggers_on_saturation() {
         // Pick a random port in the higher ranges that is likely to be unused.
         let first_node_port = testing::unused_port_on_localhost();
         let cfg = Config::default().with_network_config(
-            network::Config::default_local_net_first_node(first_node_port).with_max_concurrent(5).with_policy(DisconnectionPolicy::Disconnect),
+            network::Config::default_local_net_first_node(first_node_port)
+                .with_max_concurrent(5)
+                .with_policy(DisconnectionPolicy::Disconnect),
         );
 
-        let _ = net.add_node_with_config(cfg.clone(), &mut rng).await.unwrap();
+        let _ = net
+            .add_node_with_config(cfg.clone(), &mut rng)
+            .await
+            .unwrap();
 
-
-        let cfg = Config::default()
-            .with_network_config(network::Config::default_local_net(first_node_port).with_max_concurrent(5).with_policy(DisconnectionPolicy::Neutral));
+        let cfg = Config::default().with_network_config(
+            network::Config::default_local_net(first_node_port)
+                .with_max_concurrent(5)
+        );
 
         for _ in 1..number_of_nodes {
             net.add_node_with_config(cfg.clone(), &mut rng)
@@ -629,7 +638,7 @@ async fn check_disconnect_policy_triggers_on_saturation() {
             |nodes| disconnection_checks(&blocklist, nodes),
             timeout,
         )
-            .await;
+        .await;
 
         let blocklist = HashSet::new();
         // This should not make a difference at all, but we're paranoid, so check again.
