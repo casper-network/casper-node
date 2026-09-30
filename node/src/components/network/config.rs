@@ -2,11 +2,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use super::EstimatorWeights;
 use casper_types::{ProtocolVersion, TimeDiff};
 use datasize::DataSize;
 use serde::{Deserialize, Serialize};
-
-use super::EstimatorWeights;
 
 /// Default binding address.
 ///
@@ -54,6 +53,8 @@ impl Default for Config {
             blocklist_retain_min_duration: TimeDiff::from_seconds(600),
             blocklist_retain_max_duration: TimeDiff::from_seconds(1600),
             identity: None,
+            max_concurrent_incoming_connections: 300,
+            disconnection_policy: DisconnectionPolicy::Disconnect,
         }
     }
 }
@@ -69,6 +70,18 @@ pub struct IdentityConfig {
     pub secret_key: PathBuf,
     /// Path to a certificate authority certificate
     pub ca_certificate: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, DataSize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisconnectionPolicy {
+    /// Do not disconnect from any peers if we have maxed out the concurrent connections.
+    NoDisconnect,
+    /// Disconnect from upto 20% of the peers picked at random if we have maxed out the concurrent
+    /// connections.
+    Disconnect,
+    /// Ban upto 20% of the peers picked at random if we have maxed out the concurrent connections.
+    Ban,
 }
 
 /// Network configuration.
@@ -123,6 +136,11 @@ pub struct Config {
     /// An identity will be automatically generated when starting up a node if this option is
     /// unspecified.
     pub identity: Option<IdentityConfig>,
+    /// The maximum number of concurrent incoming connections to be handled by the node.
+    pub max_concurrent_incoming_connections: u32,
+    /// The disconnection policy when the node has reached the max concurrent n
+    /// connections.
+    pub disconnection_policy: DisconnectionPolicy,
 }
 
 #[cfg(test)]
@@ -163,5 +181,15 @@ impl Config {
             gossip_interval: DEFAULT_TEST_GOSSIP_INTERVAL,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
+        self.max_concurrent_incoming_connections = max_concurrent;
+        self
+    }
+
+    pub(crate) fn with_policy(mut self, disconnection_policy: DisconnectionPolicy) -> Self {
+        self.disconnection_policy = disconnection_policy;
+        self
     }
 }

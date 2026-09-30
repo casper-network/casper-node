@@ -89,26 +89,29 @@
 //! precedence over the previous one. This prevents problems when a notification of a terminated
 //! connection is overtaken by the new connection announcement.
 
-use std::{
-    collections::{hash_map::Entry, HashMap},
-    error::Error,
-    fmt::{self, Debug, Display, Formatter},
-    mem,
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
-
-use datasize::DataSize;
-use prometheus::IntGauge;
-use rand::Rng;
-use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
-
 use super::{
     blocklist::BlocklistJustification,
+    config::DisconnectionPolicy,
     display_error,
     health::{ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce, TaggedTimestamp},
     NodeId,
 };
+use datasize::DataSize;
+use num_rational::Ratio;
+use prometheus::IntGauge;
+use rand::{seq::IteratorRandom, Rng};
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    error::Error,
+    fmt::{self, Debug, Display, Formatter},
+    mem,
+    net::SocketAddr,
+    ops::Mul,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
 /// An outgoing connection/address in various states.
 #[derive(DataSize, Debug)]
@@ -282,7 +285,7 @@ where
     }
 }
 
-#[derive(DataSize, Debug)]
+#[derive(DataSize, Debug, Clone)]
 /// Connection settings for the outgoing connection manager.
 pub struct OutgoingConfig {
     /// The maximum number of attempts before giving up and forgetting an address, if permitted.
@@ -296,6 +299,9 @@ pub struct OutgoingConfig {
     pub(crate) sweep_timeout: Duration,
     /// Health check configuration.
     pub(crate) health: HealthConfig,
+    /// Represents the maximum number of concurrent unique incoming connections the
+    /// node will service at a given time.
+    pub(crate) max_concurrent_incoming_connections: u32,
 }
 
 impl OutgoingConfig {
@@ -318,9 +324,12 @@ where
     E: DataSize,
 {
     /// Outgoing connections subsystem configuration.
-    config: OutgoingConfig,
+    pub(super) config: OutgoingConfig,
     /// Mapping of address to their current connection state.
     pub(super) outgoing: HashMap<SocketAddr, Outgoing<H, E>>,
+    /// Semaphore for the max incoming concurrent connections.
+    #[data_size(skip)]
+    pub(super) max_concurrent_connections_semaphore: Arc<Semaphore>,
     /// Routing table.
     ///
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
@@ -384,11 +393,20 @@ where
 
     /// Creates a new outgoing manager with an already existing set of metrics.
     pub(super) fn with_metrics(config: OutgoingConfig, metrics: OutgoingMetrics) -> Self {
+        let max_incoming = if config.max_concurrent_incoming_connections == 0 {
+            Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))
+        } else {
+            Arc::new(Semaphore::new(
+                config.max_concurrent_incoming_connections as usize,
+            ))
+        };
+
         Self {
             config,
             outgoing: Default::default(),
             routes: Default::default(),
             metrics,
+            max_concurrent_connections_semaphore: max_incoming,
         }
     }
 
@@ -717,6 +735,16 @@ where
         let mut to_ping_timeout = Vec::new();
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
+        let mut to_disconnect_exclusion = HashSet::new();
+        let has_maxed_incoming_connections = self
+            .max_concurrent_connections_semaphore
+            .available_permits()
+            == 0;
+        let disconnection_number = {
+            let ratio = Ratio::new(20u32, 100);
+            let number = Ratio::new(self.config.max_concurrent_incoming_connections, 1).mul(ratio);
+            number.to_integer() as usize
+        };
 
         for (&addr, outgoing) in &mut self.outgoing {
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
@@ -735,11 +763,12 @@ where
                             info!("unforgettable address reset");
 
                             to_reconnect.push((addr, 0));
+                            to_disconnect_exclusion.insert(addr);
                         } else {
                             // Address had too many attempts at reconnection, we will forget
                             // it after exiting this closure.
                             to_forget.push(addr);
-
+                            to_disconnect_exclusion.insert(addr);
                             info!("address forgotten");
                         }
                     } else {
@@ -749,6 +778,7 @@ where
                             debug!(attempts = failures_so_far, "address reconnecting");
 
                             to_reconnect.push((addr, failures_so_far));
+                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
@@ -757,6 +787,7 @@ where
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
+                        to_disconnect_exclusion.insert(addr);
                     }
                 }
 
@@ -773,6 +804,7 @@ where
 
                         // Count the timeout as a failure against the connection.
                         to_fail.push((addr, failures_so_far + 1));
+                        to_disconnect_exclusion.insert(addr);
                     }
                 }
                 OutgoingState::Connected {
@@ -790,19 +822,31 @@ where
                         HealthCheckOutcome::SendPing(nonce) => {
                             trace!(%nonce, "sending ping");
                             to_ping.push((peer_id, addr, nonce));
+                            to_disconnect_exclusion.insert(addr);
                         }
                         HealthCheckOutcome::GiveUp => {
                             info!("disconnecting after ping retries were exhausted");
                             to_ping_timeout.push(addr);
+                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
                 OutgoingState::Loopback => {
                     // Entry is ignored. Not outputting any `trace` because this is log spam even at
                     // the `trace` level.
+                    to_disconnect_exclusion.insert(addr);
                 }
             }
         }
+
+        let to_disconnect = self
+            .outgoing
+            .keys()
+            .copied()
+            .filter(|addr| {
+                !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections
+            })
+            .choose_multiple(rng, disconnection_number);
 
         // Remove all addresses marked for forgetting.
         for addr in to_forget {
@@ -850,6 +894,45 @@ where
                 error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
             }
             dial_requests.push(DialRequest::Dial { addr, span });
+        }
+
+        for addr in to_disconnect {
+            match self.config.health.policy {
+                DisconnectionPolicy::NoDisconnect => {}
+                DisconnectionPolicy::Disconnect => {
+                    let span = make_span(addr, self.outgoing.get(&addr));
+
+                    let (_, opt_handle) = span.clone().in_scope(|| {
+                        self.change_outgoing_state(
+                            addr,
+                            OutgoingState::Connecting {
+                                failures_so_far: 0,
+                                since: now,
+                            },
+                        )
+                    });
+
+                    if let Some(handle) = opt_handle {
+                        dial_requests.push(DialRequest::Disconnect {
+                            handle,
+                            span: span.clone(),
+                        });
+                    } else {
+                        error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
+                    }
+                    dial_requests.push(DialRequest::Dial { addr, span });
+                }
+                DisconnectionPolicy::Ban => {
+                    if let Some(dial_request) = self.block_addr(
+                        addr,
+                        Instant::now(),
+                        BlocklistJustification::BanDueToDisconnectionPolicy,
+                        rng,
+                    ) {
+                        dial_requests.push(dial_request)
+                    }
+                }
+            }
         }
 
         // Reconnect others.
@@ -1063,6 +1146,7 @@ mod tests {
             unblock_after_max: Duration::from_secs(60),
             sweep_timeout: Duration::from_secs(45),
             health: HealthConfig::test_config(),
+            max_concurrent_incoming_connections: 300,
         }
     }
 
@@ -1075,6 +1159,7 @@ mod tests {
             unblock_after_max: Duration::from_secs(80),
             sweep_timeout: Duration::from_secs(45),
             health: HealthConfig::test_config(),
+            max_concurrent_incoming_connections: 300,
         }
     }
 

@@ -275,6 +275,22 @@ blocklist_retain_min_duration = '2 minutes'
 # <blocklist_retain_min_duration, blocklist_retain_max_duration>.
 blocklist_retain_max_duration = '10 minutes'
 
+# Maximum number of concurrent incoming connections, essentially acting as a cap on the number of peers a node
+# will remaine connected to at a given time. A value of `0` means unlimited.
+# While this setting has a range of permissible values from 0 to the u32::MAX, setting a max limit
+# lower than at least thrice the number of validator slots will prevent a node operating with such
+# a configuration to transition into `Validate`
+max_concurrent_incoming_connections = 300
+# Disconnection policy. Determines the behavior of the node when it has reached the maximum concurrent
+# incoming connection count. Currently, has three possible settings:
+# 'nodisconnect': In this setting the node will not attempt to disconnect from any of its current connections
+# 'disconnect': In this setting the node will randomly select 20% of the  max_concurrent_incoming_connections number of peers to disconnect.
+#               For eg. if the node has reached a max count of 300 connections, then the node will randomly select 60 peers to disconnect
+# 'ban':  In this setting the node will randomly select 20% of the  max_concurrent_incoming_connections number of peers, but in this case will
+#         deliberately ban the connection.
+# note: This behavior is only trigged when then node has reached its max concurrent count and cannot accept any new incoming connections.
+# note: Currently, the 'nodisconnect'  is the default setting and does not attempt any disconnections.
+disconnection_policy = 'nodisconnect'
 # Identity of a node
 #
 # When this section is not specified, an identity will be generated when the node process starts with a self-signed certifcate.
