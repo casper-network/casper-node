@@ -501,8 +501,12 @@ fn has_any_round_content(zug: &Zug<ClContext>) -> bool {
 /// convict its honest signer of equivocation.
 ///
 /// The round leader genuinely signed the replayed echo, but for another consensus instance. Round
-/// ids restart at 0 in every era, so without an instance check it would conflict with the
+/// ids restart at 0 in every era, so if its instance id were ignored it would conflict with the
 /// leader's real echo in this era's round 0, and `detect_fault` would report a double-sign.
+///
+/// This is defence in depth: `handle_signed_message` already rejects an echo signed for another
+/// instance, and `check_proposal_echo` now rejects it earlier, before anything is stored. The test
+/// passes as long as either check is in place.
 #[test]
 fn rejects_proposal_with_echo_from_wrong_instance() {
     let mut rng = crate::new_rng();
@@ -1071,6 +1075,141 @@ fn rejects_block_proposal_after_switch_block() {
         timestamp,
     );
     assert!(zug.accepted_proposal(4).is_some());
+}
+
+/// Returns the WAL entries a node would have recorded for `round_id`: an echo of `proposal` from
+/// each of `kps`, the proposal itself, and a `vote_value` vote from each of `kps`.
+fn wal_round_entries(
+    validators: &Validators<PublicKey>,
+    round_id: RoundId,
+    proposal: &Proposal<ClContext>,
+    vote_value: bool,
+    kps: &[&Keypair],
+) -> Vec<ZugWalEntry<ClContext>> {
+    let echoes = kps.iter().map(|kp| {
+        let msg = create_signed_message(validators, round_id, echo(proposal.hash()), kp);
+        ZugWalEntry::SignedMessage(msg)
+    });
+    let votes = kps.iter().map(|kp| {
+        let msg = create_signed_message(validators, round_id, vote(vote_value), kp);
+        ZugWalEntry::SignedMessage(msg)
+    });
+    echoes
+        .chain([ZugWalEntry::Proposal(proposal.clone(), round_id)])
+        .chain(votes)
+        .collect()
+}
+
+/// Writes `entries` to a new WAL file at `path`.
+fn write_wal(path: &PathBuf, entries: &[ZugWalEntry<ClContext>]) {
+    let mut wal = WriteWal::<ZugWalEntry<ClContext>>::new(path).unwrap();
+    for entry in entries {
+        wal.record_entry(entry).unwrap();
+    }
+}
+
+/// A node running an older version may have recorded a spin proposal on top of an ordinary block
+/// in its WAL. Replaying it must not halt the era: the proposal is skipped, while the signed
+/// messages recorded after it are still restored, so we can't double-sign.
+#[test]
+fn wal_replay_skips_spin_proposal_on_non_switch_parent() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let carol_kp = Keypair::from(CAROL_SECRET_KEY.clone());
+    let kps = [&alice_kp, &bob_kp, &carol_kp];
+    let timestamp = Timestamp::from(100000);
+
+    let proposal0 = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(false)),
+        maybe_parent_round_id: None,
+        inactive: None,
+    };
+    let spin1 = Proposal::<ClContext>::spin(timestamp + TimeDiff::from_millis(1000), 0);
+    let mut entries = wal_round_entries(&validators, 0, &proposal0, true, &kps);
+    entries.extend(wal_round_entries(&validators, 1, &spin1, true, &kps));
+    let dir = tempdir().unwrap();
+    write_wal(&dir.path().join("wal"), &entries);
+
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx, alice_idx]);
+    let mut outcomes = zug.open_wal(dir.path().join("wal"), timestamp);
+    outcomes.extend(zug.handle_timer(timestamp, timestamp, TIMER_ID_UPDATE, &mut rng));
+
+    expect_finalized(&outcomes, &[(&proposal0, 0)]);
+    assert!(zug.round(1).is_none_or(|round| !round.has_proposal()));
+    assert!(zug.accepted_proposal(1).is_none());
+    assert!(!zug.finalized_switch_block());
+    // The votes recorded after the skipped proposal were still replayed.
+    assert!(zug
+        .round(1)
+        .is_some_and(|round| round.votes(true).keys_some().count() == kps.len()));
+}
+
+/// Replaying the WAL skips a block recorded on top of the switch block, but still restores a spin
+/// proposal on top of it.
+#[test]
+fn wal_replay_skips_block_after_switch_block() {
+    let mut rng = crate::new_rng();
+    let (weights, validators) = abc_weights(60, 30, 10);
+    let alice_idx = validators.get_index(&*ALICE_PUBLIC_KEY).unwrap();
+    let alice_kp = Keypair::from(ALICE_SECRET_KEY.clone());
+    let bob_kp = Keypair::from(BOB_SECRET_KEY.clone());
+    let carol_kp = Keypair::from(CAROL_SECRET_KEY.clone());
+    let kps = [&alice_kp, &bob_kp, &carol_kp];
+    let block_time = TimeDiff::from_millis(1000);
+    let mut timestamp = Timestamp::from(100000);
+
+    // Rounds 0 to 2: three blocks in a chain. `new_test_zug` sets the era height to 3, so the
+    // block in round 2 is the switch block.
+    let mut entries = vec![];
+    let mut blocks = vec![];
+    for round_id in 0..3u32 {
+        let proposal = Proposal::<ClContext> {
+            timestamp,
+            maybe_block: Some(new_payload(round_id % 2 == 0)),
+            maybe_parent_round_id: round_id.checked_sub(1),
+            inactive: (round_id > 0).then(Default::default),
+        };
+        entries.extend(wal_round_entries(
+            &validators,
+            round_id,
+            &proposal,
+            true,
+            &kps,
+        ));
+        blocks.push(proposal);
+        timestamp += block_time;
+    }
+    // Round 3: a block on top of the switch block; the round is skipped.
+    let proposal3 = Proposal::<ClContext> {
+        timestamp,
+        maybe_block: Some(new_payload(true)),
+        maybe_parent_round_id: Some(2),
+        inactive: Some(Default::default()),
+    };
+    entries.extend(wal_round_entries(&validators, 3, &proposal3, false, &kps));
+    timestamp += block_time;
+    // Round 4: a spin proposal on top of the switch block.
+    let spin4 = Proposal::<ClContext>::spin(timestamp, 2);
+    entries.extend(wal_round_entries(&validators, 4, &spin4, true, &kps));
+    let dir = tempdir().unwrap();
+    write_wal(&dir.path().join("wal"), &entries);
+
+    let mut zug = new_test_zug(weights, vec![], &[alice_idx; 5]);
+    let mut outcomes = zug.open_wal(dir.path().join("wal"), timestamp);
+    outcomes.extend(zug.handle_timer(timestamp, timestamp, TIMER_ID_UPDATE, &mut rng));
+
+    expect_finalized(
+        &outcomes,
+        &[(&blocks[0], 0), (&blocks[1], 1), (&blocks[2], 2)],
+    );
+    assert!(zug.round(3).is_none_or(|round| !round.has_proposal()));
+    assert!(zug.accepted_proposal(3).is_none());
+    assert!(zug.accepted_proposal(4).is_some());
+    assert!(zug.finalized_switch_block());
 }
 
 /// Tests that a faulty validator counts towards every quorum.

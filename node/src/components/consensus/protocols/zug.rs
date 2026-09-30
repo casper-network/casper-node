@@ -409,12 +409,34 @@ impl<C: Context + 'static> Zug<C> {
     fn accepted_switch_block(&self, round_id: RoundId) -> bool {
         match self.round(round_id).and_then(Round::accepted_proposal) {
             None => false,
-            Some((height, proposal)) => {
-                proposal.maybe_block().is_some() // not a spin proposal
-                    && height.saturating_add(1) >= self.params.end_height() // reached era height
-                    && proposal.timestamp() >= self.params.end_timestamp() // minimum era duration
-            }
+            Some((height, proposal)) => self.is_switch_block(height, proposal),
         }
+    }
+
+    /// Returns whether `proposal`, at the given height relative to the era start, is the switch
+    /// block.
+    fn is_switch_block(&self, height: u64, proposal: &HashedProposal<C>) -> bool {
+        proposal.maybe_block().is_some() // not a spin proposal
+            && height.saturating_add(1) >= self.params.end_height() // reached era height
+            && proposal.timestamp() >= self.params.end_timestamp() // minimum era duration
+    }
+
+    /// Returns whether a proposal with the given parent (and the parent's relative height) is
+    /// allowed to be a spin proposal if `is_spin`, or to carry a block otherwise.
+    ///
+    /// A proposal must be a spin proposal if and only if its parent is the switch block or another
+    /// spin proposal: no block can follow the switch block, and an accepted spin proposal is taken
+    /// as proof that the switch block was finalized (see `finalized_switch_block`). A proposal
+    /// without a parent is the era's first block, so it cannot be a spin proposal.
+    fn spin_matches_parent(
+        &self,
+        maybe_parent: Option<(u64, &HashedProposal<C>)>,
+        is_spin: bool,
+    ) -> bool {
+        let parent_is_terminal = maybe_parent.is_some_and(|(height, parent)| {
+            parent.maybe_block().is_none() || self.is_switch_block(height, parent)
+        });
+        parent_is_terminal == is_spin
     }
 
     /// Returns whether a proposal without a block was accepted, i.e. whether some ancestor of the
@@ -1383,6 +1405,10 @@ impl<C: Context + 'static> Zug<C> {
     /// state, and does the cheap checks first: the proposal is only hashed once the echo's fields
     /// are known to be right. An honest leader always sends its own echo of the proposal, so any
     /// mismatch means the message is malformed.
+    ///
+    /// This is defence in depth: `handle_signed_message` also rejects an echo for another instance,
+    /// and `Round::insert_proposal` only stores a proposal the leader has echoed. This check
+    /// rejects such messages earlier, before anything is added to the state.
     fn check_proposal_echo(
         &self,
         round_id: RoundId,
@@ -1497,8 +1523,12 @@ impl<C: Context + 'static> Zug<C> {
                             continue;
                         }
                         let mut ancestor_values = vec![];
+                        // The number of proposals in the parent's chain, i.e. its height plus one.
+                        // Replay doesn't call `update`, so accepted heights aren't known yet.
+                        let mut parent_chain_len = 0u64;
                         if let Some(mut round_id) = next_proposal.maybe_parent_round_id {
                             loop {
+                                parent_chain_len = parent_chain_len.saturating_add(1);
                                 let proposal = if let Some(proposal) =
                                     self.round(round_id).and_then(Round::proposal)
                                 {
@@ -1519,6 +1549,25 @@ impl<C: Context + 'static> Zug<C> {
                                     Some(parent_round_id) => round_id = parent_round_id,
                                 }
                             }
+                        }
+                        // A node running an older version may have stored a spin proposal on top
+                        // of an ordinary block (or a block on top of the switch block). Skip it
+                        // rather than aborting the replay, so our own signed messages that follow
+                        // it are still restored.
+                        let maybe_parent = next_proposal.maybe_parent_round_id.and_then(|parent| {
+                            let parent_proposal = self.round(parent)?.proposal()?;
+                            Some((parent_chain_len.saturating_sub(1), parent_proposal))
+                        });
+                        let is_spin = next_proposal.maybe_block.is_none();
+                        if !self.spin_matches_parent(maybe_parent, is_spin) {
+                            warn!(
+                                our_idx,
+                                round_id = corresponding_round_id,
+                                is_spin,
+                                "Proposal from WAL must be a spin proposal iff its parent is the \
+                                switch block or a spin proposal; skipping it."
+                            );
+                            continue;
                         }
                         if self
                             .round_mut(corresponding_round_id)
@@ -1916,22 +1965,17 @@ impl<C: Context + 'static> Zug<C> {
                 }
             }
         }
-        if let Some(parent_round_id) = proposal.maybe_parent_round_id() {
-            // A proposal must be a spin proposal if and only if its parent is the switch block or
-            // another spin proposal: no block can follow the switch block, and an accepted spin
-            // proposal is taken as proof that the switch block was finalized (see
-            // `finalized_switch_block`).
-            let parent_is_terminal = self.accepted_switch_block(parent_round_id)
-                || self.accepted_spin_proposal(parent_round_id);
-            if parent_is_terminal != proposal.maybe_block().is_none() {
-                info!(
-                    our_idx,
-                    parent_is_terminal,
-                    is_spin = proposal.maybe_block().is_none(),
-                    "rejecting proposal: must be a spin proposal iff its parent is the switch block or a spin proposal"
-                );
-                return vec![];
-            }
+        let maybe_parent = proposal
+            .maybe_parent_round_id()
+            .and_then(|parent_round_id| self.accepted_proposal(parent_round_id));
+        let is_spin = proposal.maybe_block().is_none();
+        if !self.spin_matches_parent(maybe_parent, is_spin) {
+            info!(
+                our_idx,
+                is_spin,
+                "rejecting proposal: must be a spin proposal iff its parent is the switch block or a spin proposal"
+            );
+            return vec![];
         }
         let block_context = BlockContext::new(proposal.timestamp(), ancestor_values);
         if let Some(block) = proposal

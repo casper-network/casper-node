@@ -97,9 +97,9 @@ async fn injected_consensus_proposal_with_foreign_chain_transaction_is_rejected(
 ///
 /// If the honest node accepts it, it echoes and commits it, `Zug::finalize_round` finalizes the
 /// parent and then outputs nothing for the spin proposal, and `Zug::finalized_switch_block`
-/// becomes true via `accepted_spin_proposal`. From then on `Zug::update` returns early, so the era never
-/// produces a switch block and the chain halts. This needs a single faulty validator holding one
-/// leader slot, and no equivocation.
+/// becomes true via `accepted_spin_proposal`. From then on `Zug::update` returns early, so the era
+/// never produces a switch block and the chain halts. This needs a single faulty validator holding
+/// one leader slot, and no equivocation.
 ///
 /// The honest node must instead refuse the spin proposal, keep the era open and keep producing
 /// blocks.
