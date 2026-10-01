@@ -555,6 +555,10 @@ where
                 peer_consensus_public_key,
                 stream,
             } => {
+                error!(
+                    "ZZZZ new incoming connection from {}, {} (public addr {})",
+                    peer_id, peer_addr, public_addr
+                );
                 if self.cfg.max_incoming_peer_connections != 0 {
                     if let Some(symmetries) = self.connection_symmetries.get(&peer_id) {
                         let incoming_count = symmetries
@@ -563,11 +567,11 @@ where
                             .unwrap_or_default();
 
                         if incoming_count >= self.cfg.max_incoming_peer_connections as usize {
-                            info!(%public_addr,
+                            error!(%public_addr,
                                   %peer_id,
                                   count=incoming_count,
                                   limit=self.cfg.max_incoming_peer_connections,
-                                  "rejecting new incoming connection, limit for peer exceeded"
+                                  "ZZZZ rejecting new incoming connection, limit for peer exceeded"
                             );
                             return Effects::new();
                         }
@@ -637,6 +641,10 @@ where
         span: Span,
     ) -> Effects<Event<P>> {
         span.in_scope(|| {
+            error!(
+                "XXXX dropping incomming_connection from {}, {}",
+                peer_id, peer_addr
+            );
             // Log the outcome.
             match result {
                 Ok(()) => info!("regular connection closing"),
@@ -866,6 +874,10 @@ where
         peer_id: NodeId,
         peer_addr: SocketAddr,
     ) -> Effects<Event<P>> {
+        error!(
+            "XXXX2 dropping outgoing_connection to {}, {}",
+            peer_id, peer_addr
+        );
         let requests = self
             .outgoing_manager
             .handle_connection_drop(peer_addr, Instant::now());

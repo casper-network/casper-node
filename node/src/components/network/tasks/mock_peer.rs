@@ -14,6 +14,7 @@ use std::{
 use casper_types::TimeDiff;
 use futures::StreamExt;
 use tokio::net::TcpListener;
+use tracing::error;
 
 use super::{negotiate_handshake, server_setup_tls, tls_connect, HandshakeOutcome, NetworkContext};
 use crate::{
@@ -39,6 +40,17 @@ pub(crate) struct MockPeer {
 /// A mock peer holding both of its connections to the node.
 pub(crate) struct ConnectedMockPeer {
     node_id: NodeId,
+    /// The node under test's ID.
+    peer_node_id: NodeId,
+    /// The address the mock listens on and advertises to the node.
+    listen_addr: SocketAddr,
+    /// The address the mock dialed.
+    dialed_addr: SocketAddr,
+    /// The mock's local end of the connection it dialed, i.e. the peer address the node sees for
+    /// its incoming connection.
+    dialed_local_addr: SocketAddr,
+    /// The remote address of the connection the node dialed.
+    accepted_addr: SocketAddr,
     /// The connection the mock dialed, i.e. the node's *incoming* connection.
     dialed: FramedTransport,
     /// The connection the node dialed, i.e. the node's *outgoing* connection.
@@ -88,6 +100,13 @@ impl MockPeer {
         self.context.our_id
     }
 
+    /// The address the mock listens on and advertises to the node.
+    pub(crate) fn listen_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("listener has no local address")
+    }
+
     /// Dials the node, completes the handshake, then accepts and completes the node's dial-back.
     ///
     /// Dials from other nodes (which may learn the mock's address via gossip) are dropped.
@@ -95,16 +114,20 @@ impl MockPeer {
         let (node_id, transport) = tls_connect(&self.context, node_addr)
             .await
             .expect("mock could not establish TLS to node");
+        let dialed_local_addr = transport
+            .get_ref()
+            .local_addr()
+            .expect("dialed connection has no local address");
         let dialed = self.handshake::<P>(transport, node_id).await;
 
-        let accepted = tokio::time::timeout(DIAL_BACK_TIMEOUT, async {
+        let (accepted, accepted_addr) = tokio::time::timeout(DIAL_BACK_TIMEOUT, async {
             loop {
-                let (stream, _) = self.listener.accept().await.expect("mock listener failed");
+                let (stream, addr) = self.listener.accept().await.expect("mock listener failed");
                 let (peer_id, transport) = server_setup_tls(&self.context, stream)
                     .await
                     .expect("mock could not accept TLS from node");
                 if peer_id == node_id {
-                    break self.handshake::<P>(transport, peer_id).await;
+                    break (self.handshake::<P>(transport, peer_id).await, addr);
                 }
             }
         })
@@ -113,6 +136,11 @@ impl MockPeer {
 
         ConnectedMockPeer {
             node_id: self.context.our_id,
+            peer_node_id: node_id,
+            listen_addr: self.listen_addr(),
+            dialed_addr: node_addr,
+            dialed_local_addr,
+            accepted_addr,
             dialed,
             accepted,
         }
@@ -140,14 +168,44 @@ impl ConnectedMockPeer {
         self.node_id
     }
 
+    /// The address the mock listens on and advertises to the node.
+    pub(crate) fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
+    /// The mock's local end of the connection it dialed, i.e. the peer address the node logs for
+    /// its incoming connection from this mock.
+    pub(crate) fn dialed_local_addr(&self) -> SocketAddr {
+        self.dialed_local_addr
+    }
+
+    /// The node's end of the connection it dialed to this mock.
+    pub(crate) fn accepted_remote_addr(&self) -> SocketAddr {
+        self.accepted_addr
+    }
+
     /// Whether the connection the mock dialed (the node's incoming connection) is still open.
     pub(crate) async fn dialed_is_open(&mut self) -> bool {
-        is_open(&mut self.dialed).await
+        let open = is_open(&mut self.dialed).await;
+        if !open {
+            error!(
+                "YYYY2 dropping outgoing_connection to {}, {}",
+                self.peer_node_id, self.dialed_addr
+            );
+        }
+        open
     }
 
     /// Whether the connection the node dialed (the node's outgoing connection) is still open.
     pub(crate) async fn accepted_is_open(&mut self) -> bool {
-        is_open(&mut self.accepted).await
+        let open = is_open(&mut self.accepted).await;
+        if !open {
+            error!(
+                "YYYY dropping incomming_connection from {}, {}",
+                self.peer_node_id, self.accepted_addr
+            );
+        }
+        open
     }
 }
 

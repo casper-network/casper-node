@@ -17,7 +17,8 @@ use prometheus::Registry;
 use reactor::ReactorEvent;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
-use tracing::{debug, info};
+use tokio::time;
+use tracing::{debug, error, info};
 
 use casper_types::{Chainspec, ChainspecRawBytes, SecretKey};
 
@@ -769,12 +770,23 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         .context
         .public_addr()
         .expect("node A has no public address");
+    let node_b_addr = net_of(net.nodes(), &node_b)
+        .context
+        .public_addr()
+        .expect("node B has no public address");
+    error!("MMMM node A: id {node_a}, public addr {node_a_addr}");
+    error!("MMMM node B: id {node_b}, public addr {node_b_addr}");
 
     // Connect the mock peers while the reactors keep running.
     let mut mock_ids = Vec::new();
     let mut connecting = Vec::new();
-    for _ in 0..MOCK_PEERS {
+    for i in 0..MOCK_PEERS {
         let mock = MockPeer::new().await;
+        error!(
+            "MMMM mock #{i} created: id {}, listen addr {}",
+            mock.node_id(),
+            mock.listen_addr()
+        );
         mock_ids.push(mock.node_id());
         connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
     }
@@ -794,6 +806,16 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     for handle in connecting {
         mocks.push(handle.await.expect("mock peer task panicked"));
     }
+    for (i, mock) in mocks.iter().enumerate() {
+        error!(
+            "MMMM mock #{i} connected: id {}, listen addr {}, mock -> A from {} (A's incoming \
+             peer addr), A -> mock from {} (A's outgoing)",
+            mock.node_id(),
+            mock.listen_addr(),
+            mock.dialed_local_addr(),
+            mock.accepted_remote_addr()
+        );
+    }
 
     for mock in &mut mocks {
         assert!(mock.dialed_is_open().await, "mock -> A should be open");
@@ -809,6 +831,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         .expect("B should be connected to A");
 
     // Ban every outgoing connection of A.
+    error!("MMMM banning every outgoing connection of node A ({node_a})");
     let banned_at = Instant::now();
     let runner = net.nodes_mut().get_mut(&node_a).unwrap();
     let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
@@ -827,6 +850,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     )
     .await;
 
+    error!("MMMM phase 1: node A has no outgoing connections left");
     // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
     // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
     // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
@@ -837,6 +861,11 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     );
     for mock in &mut mocks {
         let id = mock.node_id();
+        error!(
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {}",
+            mock.listen_addr(),
+            mock.dialed_local_addr()
+        );
         assert!(
             !mock.accepted_is_open().await,
             "A -> mock {id} should have been closed by the ban"
@@ -852,6 +881,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         "B should still be on its original connection to A right after the ban"
     );
 
+    error!("MMMM phase 2: waiting for node B ({node_b}) to give up its connection to A");
     // Phase 2: wait for B to give up on its unanswered pings and replace its connection to A.
     net.settle_on(
         &mut rng,
@@ -884,6 +914,11 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     );
     for mock in &mut mocks {
         let id = mock.node_id();
+        error!(
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {}",
+            mock.listen_addr(),
+            mock.dialed_local_addr()
+        );
         assert!(
             mock.dialed_is_open().await,
             "mock {id} -> A should outlive the ping timeout"
@@ -893,6 +928,8 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
             "A -> mock {id} should stay closed"
         );
     }
+    error!("SSSS The test is over, giving some time for annealing");
+    time::sleep(Duration::from_secs(10)).await;
 
     net.finalize().await;
 }

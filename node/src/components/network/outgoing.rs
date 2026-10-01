@@ -826,6 +826,10 @@ where
                         }
                         HealthCheckOutcome::GiveUp => {
                             info!("disconnecting after ping retries were exhausted");
+                            error!(
+                                "QQQQ dropping outgoing connection to {}, {} due to insufficient ping/pong activity",
+                                peer_id, addr
+                            );
                             to_ping_timeout.push(addr);
                             to_disconnect_exclusion.insert(addr);
                         }
