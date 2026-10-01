@@ -59,7 +59,8 @@ use super::{
 };
 use crate::{
     components::network::{
-        framed_transport, outgoing::OutgoingConfig, BincodeFormat, Config, FromIncoming,
+        blocklist::BlocklistJustification, framed_transport, outgoing::OutgoingConfig,
+        BincodeFormat, Config, FromIncoming,
     },
     effect::{
         announcements::PeerBehaviorAnnouncement, requests::NetworkRequest, AutoClosingResponder,
@@ -699,6 +700,7 @@ pub(super) async fn message_reader<REv, P>(
     mut stream: SplitStream<FullTransport<P>>,
     limiter: LimiterHandle,
     mut close_incoming_receiver: watch::Receiver<()>,
+    mut specific_close_incoming_receiver: watch::Receiver<()>,
     peer_id: NodeId,
     span: Span,
     config: OutgoingConfig,
@@ -730,13 +732,13 @@ where
                             }
 
                             if invalid_message_count >= config.health.pong_limit {
-                                let err = io::Error::new(
-                                    ErrorKind::Other,
-                                    "too many invalid messages received closing connection",
-                                );
-
-                                error!("spam detected closing message reader");
-                                return Err(err);
+                                effect_builder
+                                    .announce_block_peer_with_justification(
+                                        peer_id,
+                                        BlocklistJustification::DishonestPeer,
+                                    )
+                                    .await;
+                                return Ok(());
                             }
                             last_received_timestamp = Instant::now();
                         }
@@ -837,7 +839,11 @@ where
         Ok(())
     };
 
-    let shutdown_messages = async move { while close_incoming_receiver.changed().await.is_ok() {} };
+    let shutdown_messages = async move {
+        while close_incoming_receiver.changed().await.is_ok()
+            && specific_close_incoming_receiver.changed().await.is_ok()
+        {}
+    };
 
     // Now we can wait for either the `shutdown` channel's remote end to do be dropped or the
     // while loop to terminate.

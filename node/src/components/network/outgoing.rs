@@ -335,6 +335,9 @@ where
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
     /// the destination is not connected.
     routes: HashMap<NodeId, SocketAddr>,
+    blocked_addrs_to_node_id: HashMap<SocketAddr, NodeId>,
+    blocked_ids: HashSet<NodeId>,
+
     /// A set of outgoing metrics.
     #[data_size(skip)]
     metrics: OutgoingMetrics,
@@ -405,6 +408,8 @@ where
             config,
             outgoing: Default::default(),
             routes: Default::default(),
+            blocked_addrs_to_node_id: Default::default(),
+            blocked_ids: Default::default(),
             metrics,
             max_concurrent_connections_semaphore: max_incoming,
         }
@@ -485,7 +490,14 @@ where
             (Some(OutgoingState::Connected { .. }), OutgoingState::Connected { .. }) => {
                 trace!("route unchanged, already connected");
             }
-
+            (Some(OutgoingState::Connected { peer_id, .. }), OutgoingState::Blocked { .. }) => {
+                info!(%peer_id, "blocked route added");
+                let addr = self.routes.remove(peer_id);
+                if let Some(addr) = addr {
+                    self.blocked_addrs_to_node_id.insert(addr, *peer_id);
+                    self.blocked_ids.insert(*peer_id);
+                };
+            }
             // Dropping from connected to any other state requires clearing the route.
             (Some(OutgoingState::Connected { peer_id, .. }), _) => {
                 debug!(%peer_id, "route removed");
@@ -679,6 +691,11 @@ where
         }
     }
 
+    /// Checks if a node id is blocked.
+    pub(crate) fn is_blocked_node_id(&self, node_id: NodeId) -> bool {
+        self.blocked_ids.contains(&node_id)
+    }
+
     /// Removes an address from the block list.
     ///
     /// Does nothing if the address was not blocked.
@@ -798,6 +815,9 @@ where
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
+                        if let Some(peer_id) = self.blocked_addrs_to_node_id.remove(&addr) {
+                            self.blocked_ids.remove(&peer_id);
+                        }
                         to_disconnect_exclusion.insert(addr);
                     }
                 }
@@ -909,45 +929,6 @@ where
                 error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
             }
             dial_requests.push(DialRequest::Dial { addr, span });
-        }
-
-        for addr in to_disconnect {
-            match self.config.health.policy {
-                DisconnectionPolicy::NoDisconnect => {}
-                DisconnectionPolicy::Disconnect => {
-                    let span = make_span(addr, self.outgoing.get(&addr));
-
-                    let (_, opt_handle) = span.clone().in_scope(|| {
-                        self.change_outgoing_state(
-                            addr,
-                            OutgoingState::Connecting {
-                                failures_so_far: 0,
-                                since: now,
-                            },
-                        )
-                    });
-
-                    if let Some(handle) = opt_handle {
-                        dial_requests.push(DialRequest::Disconnect {
-                            handle,
-                            span: span.clone(),
-                        });
-                    } else {
-                        error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
-                    }
-                    dial_requests.push(DialRequest::Dial { addr, span });
-                }
-                DisconnectionPolicy::Ban => {
-                    if let Some(dial_request) = self.block_addr(
-                        addr,
-                        Instant::now(),
-                        BlocklistJustification::BanDueToDisconnectionPolicy,
-                        rng,
-                    ) {
-                        dial_requests.push(dial_request)
-                    }
-                }
-            }
         }
 
         // Reconnect others.

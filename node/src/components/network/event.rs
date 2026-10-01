@@ -94,6 +94,9 @@ pub(crate) enum Event<P> {
     /// Housekeeping for the outgoing manager.
     SweepOutgoing,
 
+    /// Sweep Peers
+    EnforceDisconnectionPolicy,
+
     /// Blocklist announcement.
     #[from]
     BlocklistAnnouncement(PeerBehaviorAnnouncement),
@@ -147,6 +150,9 @@ impl<P: Display> Display for Event<P> {
             }
             Event::SweepOutgoing => {
                 write!(f, "sweep outgoing connections")
+            }
+            Event::EnforceDisconnectionPolicy => {
+                write!(f, "sweep peers we are connected to")
             }
         }
     }
