@@ -1034,6 +1034,27 @@ where
     pub(crate) fn node_id(&self) -> NodeId {
         self.context.our_id()
     }
+
+    #[cfg(test)]
+    /// Blocks every address known to the outgoing manager, disconnecting all outgoing connections.
+    ///
+    /// Incoming connections are left untouched.
+    pub(crate) fn flush_peers(&mut self, rng: &mut NodeRng) -> Effects<Event<P>> {
+        let now = Instant::now();
+        let addrs: Vec<_> = self.outgoing_manager.outgoing.keys().copied().collect();
+        let requests: Vec<_> = addrs
+            .into_iter()
+            .filter_map(|addr| {
+                self.outgoing_manager.block_addr(
+                    addr,
+                    now,
+                    BlocklistJustification::BanDueToDisconnectionPolicy,
+                    rng,
+                )
+            })
+            .collect();
+        self.process_dial_requests(requests)
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 //! Tasks run by the component.
 
+#[cfg(test)]
+pub(super) mod mock_peer;
+
 use bincode::Options;
 use futures::{
     future::{self, Either},

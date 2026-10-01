@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,8 +22,12 @@ use tracing::{debug, info};
 use casper_types::{Chainspec, ChainspecRawBytes, SecretKey};
 
 use super::{
-    chain_info::ChainInfo, Event as NetworkEvent, FromIncoming, GossipedAddress, Identity,
-    MessageKind, Network, Payload,
+    chain_info::ChainInfo,
+    outgoing::OutgoingState,
+    symmetry::ConnectionSymmetry,
+    tasks::mock_peer::{ConnectedMockPeer, MockPeer},
+    Event as NetworkEvent, FromIncoming, GossipedAddress, Identity, MessageKind, Network, Payload,
+    PING_INTERVAL, PING_RETRIES, PING_TIMEOUT,
 };
 use crate::{
     components::{
@@ -280,6 +285,13 @@ impl Reactor for TestReactor {
             },
             effects,
         ))
+    }
+}
+
+impl TestReactor {
+    /// Bans every outgoing connection of the node, see `Network::flush_peers`.
+    fn flush_peers(&mut self, rng: &mut NodeRng) -> Effects<Event> {
+        reactor::wrap_effects(Event::Net, self.net.flush_peers(rng))
     }
 }
 
@@ -651,4 +663,236 @@ async fn check_disconnect_policy_triggers_on_saturation() {
         // This test will run multiple times, so ensure we cleanup all ports.
         net.finalize().await;
     }
+}
+
+/// Describes the node's view of its connections to `peer`.
+fn symmetry_of(net: &Network<Event, Message>, peer: &NodeId) -> &'static str {
+    match net.connection_symmetries.get(peer) {
+        None => "none",
+        Some(ConnectionSymmetry::IncomingOnly { .. }) => "incoming-only",
+        Some(ConnectionSymmetry::OutgoingOnly { .. }) => "outgoing-only",
+        Some(ConnectionSymmetry::Symmetric { .. }) => "symmetric",
+        Some(ConnectionSymmetry::Gone) => "gone",
+    }
+}
+
+/// The network component of the node `id`.
+fn net_of<'a>(
+    nodes: &'a HashMap<NodeId, Runner<ConditionCheckReactor<TestReactor>>>,
+    id: &NodeId,
+) -> &'a Network<Event, Message> {
+    &nodes[id].reactor().inner().net
+}
+
+/// When `net`'s current outgoing connection to `addr` was established, if it is connected.
+fn outgoing_connected_since(net: &Network<Event, Message>, addr: &SocketAddr) -> Option<Instant> {
+    match net
+        .outgoing_manager
+        .outgoing
+        .get(addr)
+        .map(|outgoing| &outgoing.state)
+    {
+        Some(OutgoingState::Connected { health, .. }) => Some(health.connected_since),
+        _ => None,
+    }
+}
+
+/// Number of incoming connection permits currently held on the node.
+fn incoming_permits_held(net: &Network<Event, Message>) -> usize {
+    net.cfg.max_concurrent_incoming_connections as usize
+        - net
+            .outgoing_manager
+            .max_concurrent_connections_semaphore
+            .available_permits()
+}
+
+/// Banning a peer only tears down our *outgoing* connection to it. The peer's *incoming*
+/// connection to us, and the `max_concurrent_incoming_connections` permit it holds, is only
+/// released if the peer itself gives up on it.
+///
+/// Node A is connected to a real node B and to silent mock peers, which complete both handshakes
+/// and then never send anything. A then bans all of its outgoing connections:
+///
+/// * Immediately, every peer still holds its incoming connection and permit on A.
+/// * B's pings to A go unanswered, as A's pongs would travel over the banned connection. Once its
+///   ping retries are exhausted, B drops its outgoing connection, which closes A's incoming one.
+///   B then redials, and A accepts it despite the ban, so the permit is taken again.
+/// * The mocks never ping, so nothing ever notices them: their incoming connections outlive the
+///   ping timeout and keep their permits.
+///
+/// Takes a little over a minute, as it waits out the real ping timeouts.
+#[tokio::test]
+async fn banning_outgoing_connections_does_not_release_incoming_slots() {
+    const MOCK_PEERS: usize = 3;
+    // The longest B can take to give up: the honeymoon before its first ping, then one timeout
+    // per try.
+    const GIVE_UP_WITHIN: Duration = Duration::from_secs(
+        PING_INTERVAL.as_secs() + PING_TIMEOUT.as_secs() * (PING_RETRIES as u64 + 1) + 20,
+    );
+
+    init_logging();
+    let mut rng = crate::new_rng();
+    let mut net = TestingNetwork::<TestReactor>::new();
+
+    // No policy-driven disconnects, so only `flush_peers` touches the connections.
+    let first_node_port = testing::unused_port_on_localhost();
+    let (node_a, _) = net
+        .add_node_with_config(
+            Config::default().with_network_config(
+                network::Config::default_local_net_first_node(first_node_port)
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
+            ),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    let (node_b, _) = net
+        .add_node_with_config(
+            Config::default().with_network_config(
+                network::Config::default_local_net(first_node_port)
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
+            ),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+
+    net.settle_on(
+        &mut rng,
+        |nodes| symmetry_of(net_of(nodes, &node_a), &node_b) == "symmetric",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // Only known once the component has initialized.
+    let node_a_addr = net_of(net.nodes(), &node_a)
+        .context
+        .public_addr()
+        .expect("node A has no public address");
+
+    // Connect the mock peers while the reactors keep running.
+    let mut mock_ids = Vec::new();
+    let mut connecting = Vec::new();
+    for _ in 0..MOCK_PEERS {
+        let mock = MockPeer::new().await;
+        mock_ids.push(mock.node_id());
+        connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
+    }
+    let peers: Vec<NodeId> = mock_ids.iter().copied().chain([node_b]).collect();
+
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            peers
+                .iter()
+                .all(|peer| symmetry_of(net_of(nodes, &node_a), peer) == "symmetric")
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    let mut mocks: Vec<ConnectedMockPeer> = Vec::new();
+    for handle in connecting {
+        mocks.push(handle.await.expect("mock peer task panicked"));
+    }
+
+    for mock in &mut mocks {
+        assert!(mock.dialed_is_open().await, "mock -> A should be open");
+        assert!(mock.accepted_is_open().await, "A -> mock should be open");
+    }
+    let permits_before = incoming_permits_held(net_of(net.nodes(), &node_a));
+    assert!(
+        permits_before >= peers.len(),
+        "expected at least one incoming permit per peer, got {permits_before}"
+    );
+
+    let b_to_a_since = outgoing_connected_since(net_of(net.nodes(), &node_b), &node_a_addr)
+        .expect("B should be connected to A");
+
+    // Ban every outgoing connection of A.
+    let banned_at = Instant::now();
+    let runner = net.nodes_mut().get_mut(&node_a).unwrap();
+    let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
+    runner.process_injected_effects(|_| effects).await;
+
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            net_of(nodes, &node_a)
+                .outgoing_manager
+                .connected_peers()
+                .next()
+                .is_none()
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
+    // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
+    // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
+    assert_eq!(
+        incoming_permits_held(net_of(net.nodes(), &node_a)),
+        permits_before,
+        "banning outgoing connections must not have released any incoming permits"
+    );
+    for mock in &mut mocks {
+        let id = mock.node_id();
+        assert!(
+            !mock.accepted_is_open().await,
+            "A -> mock {id} should have been closed by the ban"
+        );
+        assert!(
+            mock.dialed_is_open().await,
+            "mock {id} -> A should still be open after the ban"
+        );
+    }
+    assert_eq!(
+        outgoing_connected_since(net_of(net.nodes(), &node_b), &node_a_addr),
+        Some(b_to_a_since),
+        "B should still be on its original connection to A right after the ban"
+    );
+
+    // Phase 2: wait for B to give up on its unanswered pings and replace its connection to A.
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            outgoing_connected_since(net_of(nodes, &node_b), &node_a_addr)
+                .is_some_and(|since| since > b_to_a_since)
+        },
+        GIVE_UP_WITHIN,
+    )
+    .await;
+    let reconnected_after = banned_at.elapsed();
+    info!(?reconnected_after, "B replaced its connection to A");
+
+    // B closed its original outgoing connection, which was A's incoming one, on its own, and only
+    // after every retry of the ping in flight had timed out.
+    // A ping already in flight at the ban may have used up part of its first timeout.
+    let min_give_up = PING_TIMEOUT * PING_RETRIES as u32;
+    assert!(
+        reconnected_after >= min_give_up,
+        "B should only drop A after its ping retries run out ({min_give_up:?}), \
+         but reconnected after {reconnected_after:?}"
+    );
+
+    // A accepted B's new connection despite the ban, so B's slot is taken again, and the mocks
+    // still hold theirs.
+    assert_eq!(
+        incoming_permits_held(net_of(net.nodes(), &node_a)),
+        permits_before,
+        "A should hold the same number of incoming permits after B reconnected"
+    );
+    for mock in &mut mocks {
+        let id = mock.node_id();
+        assert!(
+            mock.dialed_is_open().await,
+            "mock {id} -> A should outlive the ping timeout"
+        );
+        assert!(
+            !mock.accepted_is_open().await,
+            "A -> mock {id} should stay closed"
+        );
+    }
+
+    net.finalize().await;
 }
