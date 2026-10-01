@@ -186,8 +186,6 @@ where
     syncing_nodes: HashSet<NodeId>,
     #[data_size(skip)]
     channel_management: Option<ChannelManagement>,
-    #[data_size(skip)]
-    incoming_reader_manager: HashMap<NodeId, watch::Sender<()>>,
 
     /// Networking metrics.
     #[data_size(skip)]
@@ -304,7 +302,6 @@ where
             connection_symmetries: HashMap::new(),
             syncing_nodes: HashSet::new(),
             channel_management: None,
-            incoming_reader_manager: HashMap::new(),
             net_metrics,
             outgoing_limiter,
             incoming_limiter,
@@ -650,8 +647,8 @@ where
                         span: boxed_span,
                     }),
                 );
-                self.incoming_reader_manager
-                    .insert(peer_id, close_incoming_sender);
+                self.outgoing_manager
+                    .insert_new_incoming_connection(peer_id, close_incoming_sender);
 
                 effects
             }
@@ -1345,11 +1342,17 @@ where
                         .mul(ratio);
                         number.to_integer() as usize
                     };
-                    let peers = self
-                        .incoming_reader_manager
-                        .keys()
-                        .copied()
-                        .choose_multiple(rng, disconnection_number);
+                    let peers =
+                        self.connection_symmetries
+                            .iter()
+                            .filter(|(node_id, sym)| match sym {
+                                ConnectionSymmetry::IncomingOnly { .. }
+                                | ConnectionSymmetry::Symmetric { .. } => true,
+                                ConnectionSymmetry::OutgoingOnly { .. }
+                                | ConnectionSymmetry::Gone => false,
+                            })
+                            .map(|(node_id, _)| *node_id)
+                            .choose_multiple(rng, disconnection_number);
                     let mut effects = Effects::new();
                     // We have maxed out the number of peers we can hold onto, disconnect/ban random
                     // amount based on disconnection policy
@@ -1363,9 +1366,9 @@ where
                             DisconnectionPolicy::NoDisconnect => {}
                             DisconnectionPolicy::Disconnect => {
                                 for peer in peers {
-                                    let sender = self.incoming_reader_manager.remove(&peer);
                                     info!("PPPP Dropping sender has permits have filled up");
-                                    drop(sender);
+                                    self.outgoing_manager
+                                        .remove_and_drop_incoming_connection(peer);
                                 }
                             }
                             DisconnectionPolicy::Ban => {
@@ -1382,8 +1385,6 @@ where
                                         );
                                         effects.extend(self.process_dial_requests(requests))
                                     }
-                                    let sender = self.incoming_reader_manager.remove(&peer);
-                                    drop(sender);
                                 }
                             }
                         }
@@ -1404,19 +1405,6 @@ where
                         // Note: We do not have a proper by-node-ID blocklist, but rather only block
                         // the current outgoing address of a peer.
                         info!(%offender, %justification, "adding peer to blocklist after transgression");
-
-                        if let Some(sym) = self.connection_symmetries.get(&offender) {
-                            match sym {
-                                ConnectionSymmetry::IncomingOnly { .. }
-                                | ConnectionSymmetry::Symmetric { .. } => {
-                                    info!(%offender, %justification, "removing incoming connection as part of ban");
-                                    let sender = self.incoming_reader_manager.remove(&offender);
-                                    drop(sender);
-                                }
-                                ConnectionSymmetry::OutgoingOnly { .. }
-                                | ConnectionSymmetry::Gone => {}
-                            }
-                        }
 
                         if let Some(addr) = self.outgoing_manager.get_addr(*offender) {
                             let requests = self.outgoing_manager.block_addr(

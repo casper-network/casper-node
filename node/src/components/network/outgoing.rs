@@ -110,7 +110,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
 /// An outgoing connection/address in various states.
@@ -337,6 +337,8 @@ where
     routes: HashMap<NodeId, SocketAddr>,
     blocked_addrs_to_node_id: HashMap<SocketAddr, NodeId>,
     blocked_ids: HashSet<NodeId>,
+    #[data_size(skip)]
+    incoming_reader_manager: HashMap<NodeId, watch::Sender<()>>,
 
     /// A set of outgoing metrics.
     #[data_size(skip)]
@@ -410,15 +412,35 @@ where
             routes: Default::default(),
             blocked_addrs_to_node_id: Default::default(),
             blocked_ids: Default::default(),
+            incoming_reader_manager: Default::default(),
             metrics,
             max_concurrent_connections_semaphore: max_incoming,
         }
+    }
+
+    /// Insert a new incoming connection
+    pub(crate) fn insert_new_incoming_connection(
+        &mut self,
+        node_id: NodeId,
+        sender: watch::Sender<()>,
+    ) {
+        self.incoming_reader_manager.insert(node_id, sender);
+    }
+
+    pub(crate) fn remove_and_drop_incoming_connection(&mut self, node_id: NodeId) {
+        let sender = self.incoming_reader_manager.remove(&node_id);
+        drop(sender);
     }
 
     /// Returns a reference to the internal metrics.
     #[cfg(test)]
     fn metrics(&self) -> &OutgoingMetrics {
         &self.metrics
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocked_ids(&self) -> HashSet<NodeId> {
+        self.blocked_ids.clone()
     }
 }
 
@@ -624,8 +646,8 @@ where
                 OutgoingState::Connected { peer_id, .. } => Some(peer_id),
                 _ => None,
             });
-        span.clone()
-            .in_scope(move || match self.outgoing.entry(addr) {
+        span.clone().in_scope(move || {
+            let request = match self.outgoing.entry(addr) {
                 Entry::Vacant(_vacant) => {
                     info!("unknown address blocked");
                     let until = self.calculate_block_until(now, rng);
@@ -679,7 +701,14 @@ where
                         None
                     }
                 },
-            })
+            };
+
+            if let Some(peer_id) = peer_id {
+                let sender = self.incoming_reader_manager.remove(&peer_id);
+                drop(sender);
+            };
+            request
+        })
     }
 
     /// Checks if an address is blocked.

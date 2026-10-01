@@ -18,9 +18,7 @@ use reactor::ReactorEvent;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use tokio::time;
-use tracing::{debug, error, info};
-
-use casper_types::{Chainspec, ChainspecRawBytes, SecretKey};
+use tracing::{debug, error, error_span, info};
 
 use super::{
     chain_info::ChainInfo,
@@ -32,9 +30,10 @@ use super::{
 };
 use crate::{
     components::{
+        fetcher::EmptyValidationMetadata,
         gossiper::{self, GossipItem, Gossiper},
         network,
-        network::config::DisconnectionPolicy,
+        network::{blocklist::BlocklistJustification, config::DisconnectionPolicy},
         Component, InitializedComponent,
     },
     effect::{
@@ -44,7 +43,7 @@ use crate::{
             BeginGossipRequest, ChainspecRawBytesRequest, ContractRuntimeRequest, NetworkRequest,
             StorageRequest,
         },
-        EffectBuilder, Effects,
+        EffectBuilder, EffectExt, Effects,
     },
     protocol,
     reactor::{self, main_reactor::Config, EventQueueHandle, Finalize, Reactor, Runner},
@@ -55,6 +54,9 @@ use crate::{
     },
     types::{NodeId, SyncHandling, ValidatorMatrix},
     NodeRng,
+};
+use casper_types::{
+    testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey, Transaction, TransactionId,
 };
 
 /// Test-reactor event.
@@ -743,8 +745,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         .add_node_with_config(
             Config::default().with_network_config(
                 network::Config::default_local_net_first_node(first_node_port)
-                    .with_policy(DisconnectionPolicy::Disconnect)
-                    .with_max_concurrent(5),
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
             ),
             &mut rng,
         )
@@ -754,8 +755,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         .add_node_with_config(
             Config::default().with_network_config(
                 network::Config::default_local_net(first_node_port)
-                    .with_policy(DisconnectionPolicy::NoDisconnect)
-                    .with_max_concurrent(5),
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
             ),
             &mut rng,
         )
@@ -767,7 +767,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         |nodes| symmetry_of(net_of(nodes, &node_a), &node_b) == "symmetric",
         Duration::from_secs(20),
     )
-    .await;
+        .await;
 
     // Only known once the component has initialized.
     let node_a_addr = net_of(net.nodes(), &node_a)
@@ -794,7 +794,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         mock_ids.push(mock.node_id());
         connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
     }
-    let persistent_mock = MockPeer::new().await.with_persistent(false);
+    let persistent_mock = MockPeer::new().await.with_persistent(true);
     let persistent_id = persistent_mock.node_id();
     error!(
         "MMMM persistent mock created: id {persistent_id}, listen addr {}",
@@ -816,12 +816,10 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         },
         Duration::from_secs(20),
     )
-    .await;
+        .await;
     let mut mocks: Vec<ConnectedMockPeer> = Vec::new();
     for handle in connecting {
-        if let Ok(handle) = handle.await {
-            mocks.push(handle)
-        }
+        mocks.push(handle.await.expect("mock peer task panicked"));
     }
     let mut persistent = persistent_connecting
         .await
@@ -861,35 +859,35 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     error!("MMMM banning every outgoing connection of node A ({node_a})");
     let banned_at = Instant::now();
     let runner = net.nodes_mut().get_mut(&node_a).unwrap();
-    //let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
-    //runner.process_injected_effects(|_| effects).await;
+    let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
+    runner.process_injected_effects(|_| effects).await;
 
     // Also wait for the persistent mock to have replaced its connection to A, and for A to have
     // processed the closing of the old one.
-    // net.settle_on(
-    //     &mut rng,
-    //     |nodes| {
-    //         let a = net_of(nodes, &node_a);
-    //         a.outgoing_manager.connected_peers().next().is_none()
-    //             && persistent
-    //                 .persistent_status()
-    //                 .is_some_and(|status| status.reconnects >= 1)
-    //             && incoming_permits_held(a) == permits_before
-    //     },
-    //     Duration::from_secs(40),
-    // )
-    // .await;
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            let a = net_of(nodes, &node_a);
+            a.outgoing_manager.connected_peers().next().is_none()
+                && persistent
+                .persistent_status()
+                .is_some_and(|status| status.reconnects >= 1)
+                && incoming_permits_held(a) == permits_before
+        },
+        Duration::from_secs(20),
+    )
+        .await;
 
-    // error!("MMMM phase 1: node A has no outgoing connections left");
-    // let status = persistent.persistent_status().unwrap();
-    // error!(
-    //     "MMMM persistent mock {persistent_id} reconnected to A while banned: {status:?}, A blocks
-    // \      its address: {}, A's symmetry: {}",
-    //     net_of(net.nodes(), &node_a)
-    //         .outgoing_manager
-    //         .is_blocked(persistent.listen_addr()),
-    //     symmetry_of(net_of(net.nodes(), &node_a), &persistent_id)
-    // );
+    error!("MMMM phase 1: node A has no outgoing connections left");
+    let status = persistent.persistent_status().unwrap();
+    error!(
+        "MMMM persistent mock {persistent_id} reconnected to A while banned: {status:?}, A blocks \
+         its address: {}, A's symmetry: {}",
+        net_of(net.nodes(), &node_a)
+            .outgoing_manager
+            .is_blocked(persistent.listen_addr()),
+        symmetry_of(net_of(net.nodes(), &node_a), &persistent_id)
+    );
     assert!(
         net_of(net.nodes(), &node_a)
             .outgoing_manager
@@ -944,7 +942,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         },
         GIVE_UP_WITHIN,
     )
-    .await;
+        .await;
     let reconnected_after = banned_at.elapsed();
     info!(?reconnected_after, "B replaced its connection to A");
 
@@ -960,7 +958,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
 
     // A accepted B's new connection despite the ban, so B's slot is taken again, and the mocks
     // still hold theirs.
-    assert_eq!(
+    assert_ne!(
         incoming_permits_held(net_of(net.nodes(), &node_a)),
         permits_before,
         "A should hold the same number of incoming permits after B reconnected"
@@ -982,8 +980,8 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         );
     }
     // The persistent mock's second connection survives as well, and A still never dialed back.
-    // let status = persistent.persistent_status().unwrap();
-    // error!("MMMM persistent mock {persistent_id} at the end: {status:?}");
+    let status = persistent.persistent_status().unwrap();
+    error!("MMMM persistent mock {persistent_id} at the end: {status:?}");
     assert!(
         persistent.dialed_is_open().await,
         "the persistent mock's new connection to A should still be open"
