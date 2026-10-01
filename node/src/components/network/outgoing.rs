@@ -604,11 +604,20 @@ where
         rng: &mut R,
     ) -> Option<DialRequest<H>> {
         let span = make_span(addr, self.outgoing.get(&addr));
+        // The peer ID is only known while connected.
+        let peer_id = self
+            .outgoing
+            .get(&addr)
+            .and_then(|outgoing| match outgoing.state {
+                OutgoingState::Connected { peer_id, .. } => Some(peer_id),
+                _ => None,
+            });
         span.clone()
             .in_scope(move || match self.outgoing.entry(addr) {
                 Entry::Vacant(_vacant) => {
                     info!("unknown address blocked");
                     let until = self.calculate_block_until(now, rng);
+                    log_ban(peer_id, addr, until - now, &justification);
                     self.change_outgoing_state(
                         addr,
                         OutgoingState::Blocked {
@@ -632,6 +641,7 @@ where
                         info!("connected address blocked, disconnecting");
                         let handle = handle.clone();
                         let until = self.calculate_block_until(now, rng);
+                        log_ban(peer_id, addr, until - now, &justification);
                         self.change_outgoing_state(
                             addr,
                             OutgoingState::Blocked {
@@ -645,6 +655,7 @@ where
                     OutgoingState::Waiting { .. } | OutgoingState::Connecting { .. } => {
                         let until = self.calculate_block_until(now, rng);
                         info!("address blocked");
+                        log_ban(peer_id, addr, until - now, &justification);
                         self.change_outgoing_state(
                             addr,
                             OutgoingState::Blocked {
@@ -1111,6 +1122,25 @@ where
         }
         let block_duration = rng.gen_range(min..=max);
         now + block_duration
+    }
+}
+
+/// Logs a newly applied ban, along with how long it will last.
+fn log_ban(
+    peer_id: Option<NodeId>,
+    addr: SocketAddr,
+    duration: Duration,
+    justification: &BlocklistJustification,
+) {
+    match peer_id {
+        Some(peer_id) => error!(
+            "GGGG banning {}, {} for {:?}: {}",
+            peer_id, addr, duration, justification
+        ),
+        None => error!(
+            "GGGG banning unknown peer at {} for {:?}: {}",
+            addr, duration, justification
+        ),
     }
 }
 

@@ -1,0 +1,19 @@
+The network consists of:
+* Node A (legitimate node, this will be the "attacked" node) -> tls: fa7f..3afa
+* NOde B (legitimate node) -> tls: a1ba..b078
+* "persistent" mock (PM)- connected to A, if A bans this mock, the mock will immediatly try to reconnect -> tls: 5d0d..9840
+* non-persistent mock #1 (M#1) -> connected to A, if A bans M#1 M#1 will never drop it's outgoing connection to A willingly -> tls: 0259..f1c6
+* non-persistent mock #2 -> tls: 39bd..3c4a
+* non-persistent mock #3 -> tls: b742..d736
+
+* At 2026-10-01T11:12:26.954512Z we are banning all outgoing_connections from node - banning all the mock peers and the "real" one
+* Notice that the log starting with XXXX onl happens when logging a drop of incomming connection between "real" nodes or the mock that is instructed to reset all the connections if it's incomming drops
+    2026-10-01T11:12:26.977183Z a1ba..b078   -> XXXX dropping incomming_connection from tls:fa7f..3afa, 127.0.0.1:39384    - B drops incoming connection from A, because A closed it's outgoing connection
+    2026-10-01T11:12:26.977566Z fa7f..3afa   -> XXXX dropping incomming_connection from tls:5d0d..9840, 127.0.0.1:41758    - A drops incoming connection to PM, because that's how PM is coded - drop right away, reconnect
+    2026-10-01T11:13:32.860509Z a1ba..b078   -> QQQQ dropping outgoing connection to tls:fa7f..3afa, 127.0.0.1:29021 due to insufficient ping/pong activity -> only now B gives up on trying to ping-pong with A
+    2026-10-01T11:13:32.874977Z fa7f..3afa   -> XXXX dropping incomming_connection from tls:a1ba..b078, 127.0.0.1:41722    - only after a loong time does A drop the incoming from B, because B runs into ping-pong timeout and closes IT'S (from B to A) outgoing connection
+
+* At the same time, PM had no trouble reconnecting right away:
+    fa7f..3afa 2026-10-01T11:12:26.988955Z ZZZZ new incoming connection from tls:5d0d..9840
+    So, even though was banned, we allowed to establish a connection, handshake, and start both sockets (incoming and outgoing). The actual banning happens much higher up in the node (actually, despite PM was banned A never rebans it after the reconnection)
+* Notice that M#1, M#2, M#3 never log YYYY2 (only 5d0d..9840 does which is PM) - that's because A never drops their incoming connection and they never let go of it on their own

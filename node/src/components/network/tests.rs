@@ -720,6 +720,8 @@ fn incoming_permits_held(net: &Network<Event, Message>) -> usize {
 ///   B then redials, and A accepts it despite the ban, so the permit is taken again.
 /// * The mocks never ping, so nothing ever notices them: their incoming connections outlive the
 ///   ping timeout and keep their permits.
+/// * An additional persistent mock redials A as soon as the ban drops its connection. A accepts the
+///   new connection although the mock is banned.
 ///
 /// Takes a little over a minute, as it waits out the real ping timeouts.
 #[tokio::test]
@@ -790,7 +792,18 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         mock_ids.push(mock.node_id());
         connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
     }
-    let peers: Vec<NodeId> = mock_ids.iter().copied().chain([node_b]).collect();
+    let persistent_mock = MockPeer::new().await.with_persistent(true);
+    let persistent_id = persistent_mock.node_id();
+    error!(
+        "MMMM persistent mock created: id {persistent_id}, listen addr {}",
+        persistent_mock.listen_addr()
+    );
+    let persistent_connecting = tokio::spawn(persistent_mock.connect::<Message>(node_a_addr));
+    let peers: Vec<NodeId> = mock_ids
+        .iter()
+        .copied()
+        .chain([persistent_id, node_b])
+        .collect();
 
     net.settle_on(
         &mut rng,
@@ -806,18 +819,28 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     for handle in connecting {
         mocks.push(handle.await.expect("mock peer task panicked"));
     }
+    let mut persistent = persistent_connecting
+        .await
+        .expect("persistent mock peer task panicked");
     for (i, mock) in mocks.iter().enumerate() {
         error!(
-            "MMMM mock #{i} connected: id {}, listen addr {}, mock -> A from {} (A's incoming \
-             peer addr), A -> mock from {} (A's outgoing)",
+            "MMMM mock #{i} connected: id {}, listen addr {}, mock -> A from {:?} (A's incoming \
+             peer addr), A -> mock from {:?} (A's outgoing)",
             mock.node_id(),
             mock.listen_addr(),
             mock.dialed_local_addr(),
             mock.accepted_remote_addr()
         );
     }
+    error!(
+        "MMMM persistent mock connected: id {persistent_id}, listen addr {}, mock -> A from {:?} \
+         (A's incoming peer addr), A -> mock from {:?} (A's outgoing)",
+        persistent.listen_addr(),
+        persistent.dialed_local_addr(),
+        persistent.accepted_remote_addr()
+    );
 
-    for mock in &mut mocks {
+    for mock in mocks.iter_mut().chain([&mut persistent]) {
         assert!(mock.dialed_is_open().await, "mock -> A should be open");
         assert!(mock.accepted_is_open().await, "A -> mock should be open");
     }
@@ -837,20 +860,46 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
     runner.process_injected_effects(|_| effects).await;
 
+    // Also wait for the persistent mock to have replaced its connection to A, and for A to have
+    // processed the closing of the old one.
     net.settle_on(
         &mut rng,
         |nodes| {
-            net_of(nodes, &node_a)
-                .outgoing_manager
-                .connected_peers()
-                .next()
-                .is_none()
+            let a = net_of(nodes, &node_a);
+            a.outgoing_manager.connected_peers().next().is_none()
+                && persistent
+                    .persistent_status()
+                    .is_some_and(|status| status.reconnects >= 1)
+                && incoming_permits_held(a) == permits_before
         },
         Duration::from_secs(20),
     )
     .await;
 
     error!("MMMM phase 1: node A has no outgoing connections left");
+    let status = persistent.persistent_status().unwrap();
+    error!(
+        "MMMM persistent mock {persistent_id} reconnected to A while banned: {status:?}, A blocks \
+         its address: {}, A's symmetry: {}",
+        net_of(net.nodes(), &node_a)
+            .outgoing_manager
+            .is_blocked(persistent.listen_addr()),
+        symmetry_of(net_of(net.nodes(), &node_a), &persistent_id)
+    );
+    assert!(
+        net_of(net.nodes(), &node_a)
+            .outgoing_manager
+            .is_blocked(persistent.listen_addr()),
+        "the persistent mock's address should be blocked on A"
+    );
+    assert!(
+        persistent.dialed_is_open().await,
+        "A should have accepted the banned persistent mock's new connection"
+    );
+    assert!(
+        !persistent.accepted_is_open().await,
+        "A should not dial the banned persistent mock back"
+    );
     // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
     // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
     // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
@@ -862,7 +911,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     for mock in &mut mocks {
         let id = mock.node_id();
         error!(
-            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {}",
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {:?}",
             mock.listen_addr(),
             mock.dialed_local_addr()
         );
@@ -915,7 +964,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     for mock in &mut mocks {
         let id = mock.node_id();
         error!(
-            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {}",
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {:?}",
             mock.listen_addr(),
             mock.dialed_local_addr()
         );
@@ -928,6 +977,17 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
             "A -> mock {id} should stay closed"
         );
     }
+    // The persistent mock's second connection survives as well, and A still never dialed back.
+    let status = persistent.persistent_status().unwrap();
+    error!("MMMM persistent mock {persistent_id} at the end: {status:?}");
+    assert!(
+        persistent.dialed_is_open().await,
+        "the persistent mock's new connection to A should still be open"
+    );
+    assert!(
+        !persistent.accepted_is_open().await,
+        "A should still not have dialed the persistent mock back"
+    );
     error!("SSSS The test is over, giving some time for annealing");
     time::sleep(Duration::from_secs(10)).await;
 
