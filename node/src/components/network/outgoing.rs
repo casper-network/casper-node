@@ -110,7 +110,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, watch::Sender, Semaphore};
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
 /// An outgoing connection/address in various states.
@@ -338,7 +338,7 @@ where
     blocked_addrs_to_node_id: HashMap<SocketAddr, NodeId>,
     blocked_ids: HashSet<NodeId>,
     #[data_size(skip)]
-    incoming_reader_manager: HashMap<NodeId, watch::Sender<()>>,
+    incoming_reader_manager: HashMap<NodeId, Vec<watch::Sender<()>>>,
 
     /// A set of outgoing metrics.
     #[data_size(skip)]
@@ -424,12 +424,25 @@ where
         node_id: NodeId,
         sender: watch::Sender<()>,
     ) {
-        self.incoming_reader_manager.insert(node_id, sender);
+        println!("Inserting new for {node_id}");
+        match self.incoming_reader_manager.entry(node_id) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(vec![sender]);
+            }
+            Entry::Occupied(occupied) => {
+                occupied.into_mut().push(sender);
+            }
+        }
     }
 
     pub(crate) fn remove_and_drop_incoming_connection(&mut self, node_id: NodeId) {
         let sender = self.incoming_reader_manager.remove(&node_id);
-        drop(sender);
+        if let Some(sender) = sender {
+            info!("dropping sender vector for {node_id} {:?}", sender);
+            drop(sender);
+        } else {
+            info!("no entry for {node_id}")
+        }
     }
 
     /// Returns a reference to the internal metrics.
@@ -703,9 +716,10 @@ where
                 },
             };
 
+            // Drop any incoming connections as well
             if let Some(peer_id) = peer_id {
-                let sender = self.incoming_reader_manager.remove(&peer_id);
-                drop(sender);
+                error!("Dropping incoming connection as part of ban");
+                self.remove_and_drop_incoming_connection(peer_id)
             };
             request
         })
@@ -718,6 +732,14 @@ where
             Some(outgoing) => matches!(outgoing.state, OutgoingState::Blocked { .. }),
             None => false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn number_of_incoming_readers(&self) -> usize {
+        self.incoming_reader_manager
+            .values()
+            .map(|sender_list| sender_list.len())
+            .sum::<usize>()
     }
 
     /// Checks if a node id is blocked.
@@ -792,6 +814,7 @@ where
         let mut to_ping_timeout = Vec::new();
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
+        let mut to_block = Vec::new();
         let mut to_disconnect_exclusion = HashSet::new();
         let has_maxed_incoming_connections = self
             .max_concurrent_connections_semaphore
@@ -845,6 +868,7 @@ where
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
                         if let Some(peer_id) = self.blocked_addrs_to_node_id.remove(&addr) {
+                            println!("unblocking peer id {}", peer_id);
                             self.blocked_ids.remove(&peer_id);
                         }
                         to_disconnect_exclusion.insert(addr);
@@ -872,26 +896,30 @@ where
                     ref mut health,
                     ..
                 } => {
-                    // Check if we need to send a ping, or give up and disconnect.
-                    let health_outcome = health.update_health(rng, &self.config.health, now);
+                    if self.blocked_ids.contains(&peer_id) {
+                        to_block.push(addr)
+                    } else {
+                        // Check if we need to send a ping, or give up and disconnect.
+                        let health_outcome = health.update_health(rng, &self.config.health, now);
 
-                    match health_outcome {
-                        HealthCheckOutcome::DoNothing => {
-                            // Nothing to do.
-                        }
-                        HealthCheckOutcome::SendPing(nonce) => {
-                            trace!(%nonce, "sending ping");
-                            to_ping.push((peer_id, addr, nonce));
-                            to_disconnect_exclusion.insert(addr);
-                        }
-                        HealthCheckOutcome::GiveUp => {
-                            info!("disconnecting after ping retries were exhausted");
-                            error!(
+                        match health_outcome {
+                            HealthCheckOutcome::DoNothing => {
+                                // Nothing to do.
+                            }
+                            HealthCheckOutcome::SendPing(nonce) => {
+                                trace!(%nonce, "sending ping");
+                                to_ping.push((peer_id, addr, nonce));
+                                to_disconnect_exclusion.insert(addr);
+                            }
+                            HealthCheckOutcome::GiveUp => {
+                                info!("disconnecting after ping retries were exhausted");
+                                error!(
                                 "QQQQ dropping outgoing connection to {}, {} due to insufficient ping/pong activity",
                                 peer_id, addr
                             );
-                            to_ping_timeout.push(addr);
-                            to_disconnect_exclusion.insert(addr);
+                                to_ping_timeout.push(addr);
+                                to_disconnect_exclusion.insert(addr);
+                            }
                         }
                     }
                 }
@@ -976,6 +1004,15 @@ where
 
             DialRequest::Dial { addr, span }
         }));
+
+        for addr in to_block {
+            dial_requests.extend(self.block_addr(
+                addr,
+                Instant::now(),
+                BlocklistJustification::BanDueToDisconnectionPolicy,
+                rng,
+            ))
+        }
 
         // Finally, schedule pings.
         dial_requests.extend(to_ping.into_iter().map(|(peer_id, addr, nonce)| {

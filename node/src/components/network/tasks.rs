@@ -714,6 +714,7 @@ where
         + From<PeerBehaviorAnnouncement>
         + Send,
 {
+    info!("FOO: Spawning reader for {}", peer_id);
     let demands_in_flight = Arc::new(Semaphore::new(context.max_in_flight_demands));
     let event_queue = context.event_queue.expect("component not initialized");
 
@@ -840,9 +841,16 @@ where
     };
 
     let shutdown_messages = async move {
-        while close_incoming_receiver.changed().await.is_ok()
-            && specific_close_incoming_receiver.changed().await.is_ok()
-        {}
+        while specific_close_incoming_receiver.changed().await.is_ok() {
+            if !close_incoming_receiver.changed().await.is_ok() {
+                info!(
+                    "{}",
+                    specific_close_incoming_receiver.changed().await.is_ok()
+                );
+                break;
+            }
+        }
+        info!("shutdown message received");
     };
 
     // Now we can wait for either the `shutdown` channel's remote end to do be dropped or the
