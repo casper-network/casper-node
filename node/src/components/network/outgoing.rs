@@ -656,7 +656,7 @@ where
                             since: now,
                             justification,
                             until,
-                            peer_id
+                            peer_id,
                         },
                     );
                     None
@@ -681,7 +681,7 @@ where
                                 since: now,
                                 justification,
                                 until,
-                                peer_id
+                                peer_id,
                             },
                         );
                         Some(DialRequest::Disconnect { span, handle })
@@ -696,7 +696,7 @@ where
                                 since: now,
                                 justification,
                                 until,
-                                peer_id
+                                peer_id,
                             },
                         );
                         None
@@ -722,7 +722,6 @@ where
         }
     }
 
-
     #[cfg(test)]
     pub(crate) fn number_of_incoming_readers(&self) -> usize {
         self.incoming_reader_manager
@@ -734,9 +733,13 @@ where
     /// Checks if a node id is blocked.
     pub(crate) fn is_blocked_node_id(&self, node_id: NodeId) -> bool {
         for state in self.outgoing.values() {
-            if let OutgoingState::Blocked { peer_id: Some(blocked_id), .. } = state.state {
+            if let OutgoingState::Blocked {
+                peer_id: Some(blocked_id),
+                ..
+            } = state.state
+            {
                 if blocked_id == node_id {
-                    return true
+                    return true;
                 }
             }
         }
