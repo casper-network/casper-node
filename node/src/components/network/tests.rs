@@ -354,6 +354,7 @@ async fn check_permit_release(
     node_id: NodeId,
     rng: &mut TestRng,
     network: &mut TestingNetwork<TestReactor>,
+    has_persistent_client: bool,
     timeout: Duration,
 ) {
     let peers = network
@@ -369,14 +370,6 @@ async fn check_permit_release(
                 .collect::<Vec<NodeId>>()
         })
         .expect("must get peer ids");
-
-    let mut ban_set = {
-        let mut ret = HashSet::new();
-        for peer in peers.iter() {
-            ret.insert(*peer);
-        }
-        ret
-    };
 
     time::sleep(timeout).await;
 
@@ -440,7 +433,6 @@ async fn check_permit_release(
                 &node_id,
                 rng,
                 move |event: &Event| {
-                    //info!("{:?}", event);
                     matches!(event, Event::Net(NetworkEvent::IncomingClosed { .. }))
                 },
                 Duration::from_secs(60),
@@ -470,7 +462,12 @@ async fn check_permit_release(
         })
         .expect("must get peer ids");
 
-    assert_eq!(permits as u32, max);
+    if !has_persistent_client {
+        assert_eq!(permits as u32, max);
+    } else {
+        assert!(permits as u32 <= max);
+    }
+
 }
 
 /// Checks whether or not a given network with potentially blocked nodes is completely connected.
@@ -838,25 +835,8 @@ fn incoming_permits_held(net: &Network<Event, Message>) -> usize {
             .available_permits()
 }
 
-/// Banning a peer only tears down our *outgoing* connection to it. The peer's *incoming*
-/// connection to us, and the `max_concurrent_incoming_connections` permit it holds, is only
-/// released if the peer itself gives up on it.
-///
-/// Node A is connected to a real node B and to silent mock peers, which complete both handshakes
-/// and then never send anything. A then bans all of its outgoing connections:
-///
-/// * Immediately, every peer still holds its incoming connection and permit on A.
-/// * B's pings to A go unanswered, as A's pongs would travel over the banned connection. Once its
-///   ping retries are exhausted, B drops its outgoing connection, which closes A's incoming one. B
-///   then redials, and A accepts it despite the ban, so the permit is taken again.
-/// * The mocks never ping, so nothing ever notices them: their incoming connections outlive the
-///   ping timeout and keep their permits.
-/// * An additional persistent mock redials A as soon as the ban drops its connection. A accepts the
-///   new connection although the mock is banned.
-///
-/// Takes a little over a minute, as it waits out the real ping timeouts.
-#[tokio::test]
-async fn banning_outgoing_connections_does_not_release_incoming_slots() {
+
+async fn banning_outgoing_connections_with_and_without_persistent_client(is_persistent: bool) {
     const MOCK_PEERS: usize = 3;
     // The longest B can take to give up: the honeymoon before its first ping, then one timeout
     // per try.
@@ -898,7 +878,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         |nodes| symmetry_of(net_of(nodes, &node_a), &node_b) == "symmetric",
         Duration::from_secs(20),
     )
-    .await;
+        .await;
 
     // Only known once the component has initialized.
     let node_a_addr = net_of(net.nodes(), &node_a)
@@ -925,7 +905,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         mock_ids.push(mock.node_id());
         connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
     }
-    let persistent_mock = MockPeer::new().await.with_persistent(false);
+    let persistent_mock = MockPeer::new().await.with_persistent(is_persistent);
     let persistent_id = persistent_mock.node_id();
     error!(
         "MMMM persistent mock created: id {persistent_id}, listen addr {}",
@@ -947,7 +927,7 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         },
         Duration::from_secs(20),
     )
-    .await;
+        .await;
     let mut mocks: Vec<ConnectedMockPeer> = Vec::new();
     for handle in connecting {
         mocks.push(handle.await.expect("mock peer task panicked"));
@@ -992,25 +972,29 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     // let runner = net.nodes_mut().get_mut(&node_a).unwrap();
     // let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
     // runner.process_injected_effects(|_| effects).await;
-    check_permit_release(node_a, &mut rng, &mut net,Duration::from_secs(10) ).await;
+    check_permit_release(node_a, &mut rng, &mut net, is_persistent, Duration::from_secs(10)).await;
 
-    //time::sleep().await;
 
-    // // Also wait for the persistent mock to have replaced its connection to A, and for A to have
-    // // processed the closing of the old one.
-    // net.settle_on(
-    //     &mut rng,
-    //     |nodes| {
-    //         let a = net_of(nodes, &node_a);
-    //         a.outgoing_manager.connected_peers().next().is_none()
-    //             && persistent
-    //             .persistent_status()
-    //             .is_some_and(|status| status.reconnects >= 1)
-    //             && incoming_permits_held(a) == permits_before
-    //     },
-    //     Duration::from_secs(20),
-    // )
-    // .await;
+    // Also wait for the persistent mock to have replaced its connection to A, and for A to have
+    // processed the closing of the old one.
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            let a = net_of(nodes, &node_a);
+            if is_persistent {
+                a.outgoing_manager.connected_peers().next().is_none()
+                    && persistent
+                    .persistent_status()
+                    .is_some_and(|status| status.reconnects >= 1)
+                    && incoming_permits_held(a) <= 1
+            } else {
+                a.outgoing_manager.connected_peers().next().is_none()
+                    && incoming_permits_held(a) == 0
+            }
+        },
+        Duration::from_secs(20),
+    )
+        .await;
 
     error!("MMMM phase 1: node A has no outgoing connections left");
     println!("{}", node_b);
@@ -1029,20 +1013,32 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
             .is_blocked(persistent.listen_addr()),
         "the persistent mock's address should be blocked on A"
     );
-    // assert!(
-    //     persistent.dialed_is_open().await,
-    //     "A should have accepted the banned persistent mock's new connection"
-    // );
-    // assert!(
-    //     !persistent.accepted_is_open().await,
-    //     "A should not dial the banned persistent mock back"
-    // );
+    if is_persistent {
+        assert!(
+            persistent.dialed_is_open().await,
+            "A should have accepted the banned persistent mock's new connection"
+        );
+    } else {
+        assert!(
+            !persistent.dialed_is_open().await,
+            "A should have accepted the banned persistent mock's new connection"
+        );
+    }
+    assert!(
+        !persistent.accepted_is_open().await,
+        "A should not dial the banned persistent mock back"
+    );
+    let expected_permits = if is_persistent {
+        1
+    } else {
+        0
+    };
     // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
     // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
     // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
     assert_eq!(
         incoming_permits_held(net_of(net.nodes(), &node_a)),
-        0,
+        expected_permits,
         "banning outgoing connections must not have released any incoming permits"
     );
     for mock in &mut mocks {
@@ -1077,19 +1073,9 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
         },
         GIVE_UP_WITHIN,
     )
-    .await;
+        .await;
     let reconnected_after = banned_at.elapsed();
     info!(?reconnected_after, "B replaced its connection to A");
-
-    // // B closed its original outgoing connection, which was A's incoming one, on its own, and only
-    // // after every retry of the ping in flight had timed out.
-    // // A ping already in flight at the ban may have used up part of its first timeout.
-    // let min_give_up = PING_TIMEOUT * PING_RETRIES as u32;
-    // assert!(
-    //     reconnected_after >= min_give_up,
-    //     "B should only drop A after its ping retries run out ({min_give_up:?}), \
-    //      but reconnected after {reconnected_after:?}"
-    // );
 
     // A accepted B's new connection despite the ban, so B's slot is taken again, and the mocks
     // still hold theirs.
@@ -1117,21 +1103,59 @@ async fn banning_outgoing_connections_does_not_release_incoming_slots() {
     // The persistent mock's second connection survives as well, and A still never dialed back.
     //let status = persistent.persistent_status().unwrap();
     error!("MMMM persistent mock {persistent_id} at the end");
-    assert!(
-        !persistent.dialed_is_open().await,
-        "the persistent mock's new connection to A should still be open"
-    );
+    if is_persistent {
+        assert!(
+            persistent.dialed_is_open().await,
+            "the persistent mock's new connection to A should still be open"
+        );
+    } else {
+        assert!(
+            !persistent.dialed_is_open().await,
+            "the persistent mock's new connection to A should still be open"
+        );
+    }
     assert!(
         !persistent.accepted_is_open().await,
         "A should still not have dialed the persistent mock back"
     );
+
+    //drop(persistent);
     error!("SSSS The test is over, giving some time for annealing");
     time::sleep(Duration::from_secs(10)).await;
+
+
+    let current_number_of_readers =  net
+        .nodes()
+        .get(&node_a)
+        .map(|runner| {
+            runner
+                .reactor()
+                .inner()
+                .net
+                .outgoing_manager
+                .number_of_incoming_readers()
+        })
+        .expect("must get peer ids") as u32;
+
+    assert_eq!(current_number_of_readers, 0);
 
     net.finalize().await;
 }
 
-/// Check that a network of varying sizes will connect all nodes properly.
+/// Ensure that banning via the reactor causes incoming connections for the banned
+/// peer id are also closed releasing resources.
+#[tokio::test]
+async fn banning_outgoing_connections_does_release_incoming_slots() {
+    banning_outgoing_connections_with_and_without_persistent_client(false).await
+}
+
+/// Same test as above but we go one step further to ensure that a persistent client
+/// that has been banned doesn't get to spawn message readers and hold onto a resource.
+#[tokio::test]
+async fn banning_connections_with_a_persistent_client_does_not_spawn_additional_message_readers() {
+    banning_outgoing_connections_with_and_without_persistent_client(true).await
+}
+
 #[tokio::test]
 async fn check_blocking_triggers_release_of_permit() {
     init_logging();
@@ -1169,7 +1193,7 @@ async fn check_blocking_triggers_release_of_permit() {
         )
         .await;
 
-        check_permit_release(node_id_1, &mut rng, &mut net, timeout).await;
+        check_permit_release(node_id_1, &mut rng, &mut net,false,  timeout ).await;
 
         // This test will run multiple times, so ensure we cleanup all ports.
         net.finalize().await;
