@@ -54,9 +54,7 @@ use crate::{
     types::{NodeId, SyncHandling, ValidatorMatrix},
     NodeRng,
 };
-use casper_types::{
-    testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey,
-};
+use casper_types::{testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey};
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]
@@ -296,7 +294,6 @@ impl Reactor for TestReactor {
     }
 }
 
-
 impl NetworkedReactor for TestReactor {
     fn node_id(&self) -> NodeId {
         self.net.node_id()
@@ -460,7 +457,6 @@ async fn check_permit_release(
     } else {
         assert!(permits as u32 <= max);
     }
-
 }
 
 /// Checks whether or not a given network with potentially blocked nodes is completely connected.
@@ -828,7 +824,6 @@ fn incoming_permits_held(net: &Network<Event, Message>) -> usize {
             .available_permits()
 }
 
-
 async fn banning_outgoing_connections_with_and_without_persistent_client(is_persistent: bool) {
     const MOCK_PEERS: usize = 3;
     // The longest B can take to give up: the honeymoon before its first ping, then one timeout
@@ -871,7 +866,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         |nodes| symmetry_of(net_of(nodes, &node_a), &node_b) == "symmetric",
         Duration::from_secs(20),
     )
-        .await;
+    .await;
 
     // Only known once the component has initialized.
     let node_a_addr = net_of(net.nodes(), &node_a)
@@ -920,7 +915,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         },
         Duration::from_secs(20),
     )
-        .await;
+    .await;
     let mut mocks: Vec<ConnectedMockPeer> = Vec::new();
     for handle in connecting {
         mocks.push(handle.await.expect("mock peer task panicked"));
@@ -965,8 +960,14 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
     // let runner = net.nodes_mut().get_mut(&node_a).unwrap();
     // let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
     // runner.process_injected_effects(|_| effects).await;
-    check_permit_release(node_a, &mut rng, &mut net, is_persistent, Duration::from_secs(10)).await;
-
+    check_permit_release(
+        node_a,
+        &mut rng,
+        &mut net,
+        is_persistent,
+        Duration::from_secs(10),
+    )
+    .await;
 
     // Also wait for the persistent mock to have replaced its connection to A, and for A to have
     // processed the closing of the old one.
@@ -977,8 +978,8 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
             if is_persistent {
                 a.outgoing_manager.connected_peers().next().is_none()
                     && persistent
-                    .persistent_status()
-                    .is_some_and(|status| status.reconnects >= 1)
+                        .persistent_status()
+                        .is_some_and(|status| status.reconnects >= 1)
                     && incoming_permits_held(a) <= 1
             } else {
                 a.outgoing_manager.connected_peers().next().is_none()
@@ -987,7 +988,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         },
         Duration::from_secs(20),
     )
-        .await;
+    .await;
 
     error!("MMMM phase 1: node A has no outgoing connections left");
     println!("{}", node_b);
@@ -1021,11 +1022,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         !persistent.accepted_is_open().await,
         "A should not dial the banned persistent mock back"
     );
-    let expected_permits = if is_persistent {
-        1
-    } else {
-        0
-    };
+    let expected_permits = if is_persistent { 1 } else { 0 };
     // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
     // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
     // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
@@ -1066,7 +1063,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         },
         GIVE_UP_WITHIN,
     )
-        .await;
+    .await;
     let reconnected_after = banned_at.elapsed();
     info!(?reconnected_after, "B replaced its connection to A");
 
@@ -1116,8 +1113,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
     error!("SSSS The test is over, giving some time for annealing");
     time::sleep(Duration::from_secs(10)).await;
 
-
-    let current_number_of_readers =  net
+    let current_number_of_readers = net
         .nodes()
         .get(&node_a)
         .map(|runner| {
@@ -1186,7 +1182,7 @@ async fn check_blocking_triggers_release_of_permit() {
         )
         .await;
 
-        check_permit_release(node_id_1, &mut rng, &mut net,false,  timeout ).await;
+        check_permit_release(node_id_1, &mut rng, &mut net, false, timeout).await;
 
         // This test will run multiple times, so ensure we cleanup all ports.
         net.finalize().await;

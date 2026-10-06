@@ -97,7 +97,7 @@ use super::{
 };
 use datasize::DataSize;
 use prometheus::IntGauge;
-use rand::{ Rng};
+use rand::Rng;
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     error::Error,
