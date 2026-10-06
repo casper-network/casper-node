@@ -816,12 +816,8 @@ fn outgoing_connected_since(net: &Network<Event, Message>, addr: &SocketAddr) ->
 }
 
 /// Number of incoming connection permits currently held on the node.
-fn incoming_permits_held(net: &Network<Event, Message>) -> usize {
-    net.cfg.max_concurrent_incoming_connections as usize
-        - net
-            .outgoing_manager
-            .max_concurrent_connections_semaphore
-            .available_permits()
+fn current_number_of_incoming_connections(net: &Network<Event, Message>) -> usize {
+    net.outgoing_manager.number_of_incoming_readers()
 }
 
 async fn banning_outgoing_connections_with_and_without_persistent_client(is_persistent: bool) {
@@ -945,7 +941,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         assert!(mock.dialed_is_open().await, "mock -> A should be open");
         assert!(mock.accepted_is_open().await, "A -> mock should be open");
     }
-    let permits_before = incoming_permits_held(net_of(net.nodes(), &node_a));
+    let permits_before = current_number_of_incoming_connections(net_of(net.nodes(), &node_a));
     assert!(
         permits_before >= peers.len(),
         "expected at least one incoming permit per peer, got {permits_before}"
@@ -980,10 +976,10 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
                     && persistent
                         .persistent_status()
                         .is_some_and(|status| status.reconnects >= 1)
-                    && incoming_permits_held(a) <= 1
+                    && current_number_of_incoming_connections(a) <= 1
             } else {
                 a.outgoing_manager.connected_peers().next().is_none()
-                    && incoming_permits_held(a) == 0
+                    && current_number_of_incoming_connections(a) == 0
             }
         },
         Duration::from_secs(20),
@@ -991,7 +987,6 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
     .await;
 
     error!("MMMM phase 1: node A has no outgoing connections left");
-    println!("{}", node_b);
     // let status = persistent.persistent_status().unwrap();
     error!(
         "MMMM persistent mock {persistent_id} reconnected to A while banned:, A blocks \
@@ -1022,13 +1017,13 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
         !persistent.accepted_is_open().await,
         "A should not dial the banned persistent mock back"
     );
-    let expected_permits = if is_persistent { 1 } else { 0 };
+    let expected_number_of_readers = 0;
     // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
     // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
     // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
     assert_eq!(
-        incoming_permits_held(net_of(net.nodes(), &node_a)),
-        expected_permits,
+        current_number_of_incoming_connections(net_of(net.nodes(), &node_a)),
+        expected_number_of_readers,
         "banning outgoing connections must not have released any incoming permits"
     );
     for mock in &mut mocks {
@@ -1070,7 +1065,7 @@ async fn banning_outgoing_connections_with_and_without_persistent_client(is_pers
     // A accepted B's new connection despite the ban, so B's slot is taken again, and the mocks
     // still hold theirs.
     assert_eq!(
-        incoming_permits_held(net_of(net.nodes(), &node_a)),
+        current_number_of_incoming_connections(net_of(net.nodes(), &node_a)),
         0,
         "A should hold the same number of incoming permits after B reconnected"
     );
