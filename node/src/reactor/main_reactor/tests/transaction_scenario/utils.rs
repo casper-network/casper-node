@@ -51,6 +51,19 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How many blocks the chain must advance after an injection before the scenario settles.
 pub(crate) const BLOCKS_TO_ADVANCE: u64 = 5;
 
+/// What [`TestScenario::inject_spin_proposal`] injected.
+pub(crate) struct InjectedSpinProposal {
+    /// The era the spin proposal was proposed in.
+    pub(crate) era_id: EraId,
+    /// The round of the spin proposal's parent.
+    pub(crate) parent_round_id: u32,
+    /// Whether the parent was an accepted switch block, i.e. whether the spin proposal was
+    /// legitimate.
+    pub(crate) parent_is_switch_block: bool,
+    /// The honest node's highest complete block height just before the injection.
+    pub(crate) height_before_injection: u64,
+}
+
 pub(crate) struct TestStateSnapshot {
     pub(crate) exec_infos: BTreeMap<TransactionHash, ExecutionInfo>,
     pub(crate) balances: BTreeMap<AccountHash, BalanceAmount>,
@@ -216,19 +229,14 @@ impl TestScenario {
         if self.state == TestScenarioState::PreSetup {
             return Err(TestScenarioError::UnexpectedState);
         }
-        let (honest_id, honest_p2p_addr, leader_secret, leader_public, rejected_hashes) = {
-            let injection = self
+        let (honest_id, honest_p2p_addr, leader_secret, leader_public) = self.injection_target();
+        let rejected_hashes = Arc::clone(
+            &self
                 .injection
                 .as_ref()
-                .expect("scenario must be built with message injection enabled");
-            (
-                injection.honest_id,
-                injection.honest_p2p_addr,
-                Arc::clone(&injection.leader_secret),
-                injection.leader_public.clone(),
-                Arc::clone(&injection.rejected_hashes),
-            )
-        };
+                .expect("scenario must be built with message injection enabled")
+                .rejected_hashes,
+        );
 
         // A valid, correctly-signed transfer from the impersonated leader (a funded genesis
         // validator). Only `txn_chain_name` may differ from the running chain.
@@ -240,28 +248,8 @@ impl TestScenario {
         );
         let transaction_hash = transaction.hash();
 
-        // Wait until the honest node is sitting in a round led by the impersonated validator with
-        // no proposal yet - the window in which we can step in with the tip still stable.
-        let leader_public_wait = leader_public.clone();
-        self.data
-            .fixture
-            .try_run_until(
-                move |nodes: &Nodes| {
-                    nodes
-                        .get(&honest_id)
-                        .and_then(|runner| {
-                            let consensus = runner.main_reactor().consensus();
-                            let era_id = consensus.current_era()?;
-                            consensus
-                                .zug_for_era(era_id)
-                                .map(|zug| zug.is_awaiting_proposal_from(&leader_public_wait))
-                        })
-                        .unwrap_or(false)
-                },
-                INJECTION_WINDOW_TIMEOUT,
-            )
-            .await
-            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)?;
+        self.wait_for_injection_window(honest_id, leader_public.clone())
+            .await?;
 
         let height_before_injection = self.data.fixture.highest_complete_block().height();
 
@@ -380,6 +368,201 @@ impl TestScenario {
 
         self.state = TestScenarioState::Running;
         Ok(transaction_hash)
+    }
+
+    /// Injects, on behalf of the impersonated leader, a _spin_ (block-less) proposal chained to
+    /// the current tip, which is an ordinary, non-switch block. An honest leader only ever proposes
+    /// a spin proposal on top of a switch block (or another spin proposal), so this models a
+    /// Byzantine leader.
+    ///
+    /// Waits until the honest node either considers the era's switch block finalized, or the chain
+    /// has advanced [`BLOCKS_TO_ADVANCE`] blocks past the injection, whichever comes first.
+    ///
+    /// Requires the scenario to have been built with
+    /// [`TestScenarioBuilder::with_message_injection`] and set up.
+    pub(crate) async fn inject_spin_proposal(
+        &mut self,
+    ) -> Result<InjectedSpinProposal, TestScenarioError> {
+        if self.state == TestScenarioState::PreSetup {
+            return Err(TestScenarioError::UnexpectedState);
+        }
+        let (honest_id, honest_p2p_addr, leader_secret, leader_public) = self.injection_target();
+
+        self.wait_for_injection_window(honest_id, leader_public.clone())
+            .await?;
+
+        let height_before_injection = self.data.fixture.highest_complete_block().height();
+
+        // Build the signed spin proposal from the honest node's live Zug state: proposed for the
+        // round node 0 is awaiting node 1 in, chained to the current tip, with the leader's echo
+        // signed by node 1's key.
+        let (era_id, parent_round_id, parent_is_switch_block, proposal_message) = {
+            let era_supervisor = self
+                .data
+                .fixture
+                .network
+                .nodes()
+                .get(&honest_id)
+                .expect("honest node should be present")
+                .main_reactor()
+                .consensus();
+            let era_id = era_supervisor
+                .current_era()
+                .expect("there should be an open era");
+            let zug = era_supervisor
+                .zug_for_era(era_id)
+                .expect("the open era should be running Zug");
+            let leader_idx = zug
+                .validator_index(&leader_public)
+                .expect("impersonated validator should be in the validator set");
+            let leader_keypair = Keypair::from(Arc::clone(&leader_secret));
+            let (_round_id, parent_round_id, proposal_message) = zug
+                .signed_spin_proposal_message(
+                    leader_idx,
+                    ROUND_LOOKAHEAD,
+                    Timestamp::now(),
+                    &leader_keypair,
+                )
+                .expect("impersonated validator should lead a round on top of an accepted parent");
+            let parent_is_switch_block = zug.is_accepted_switch_block(parent_round_id);
+            (
+                era_id,
+                parent_round_id,
+                parent_is_switch_block,
+                proposal_message,
+            )
+        };
+
+        let chainspec = Arc::clone(&self.data.fixture.chainspec);
+        tokio::spawn(async move {
+            let mut injector =
+                MessageInjector::connect_accepting_dial_back(honest_p2p_addr, &chainspec).await;
+            injector
+                .send_consensus_message(era_id, proposal_message)
+                .await;
+            // Nothing to serve for a spin proposal; this just keeps the connection alive and
+            // answers pings, like a real peer would.
+            injector.serve_proposed_transactions(vec![]).await;
+        });
+
+        let target_height = height_before_injection + BLOCKS_TO_ADVANCE;
+        self.data
+            .fixture
+            .try_run_until(
+                move |nodes: &Nodes| {
+                    let Some(runner) = nodes.get(&honest_id) else {
+                        return false;
+                    };
+                    let era_ended = runner
+                        .main_reactor()
+                        .consensus()
+                        .zug_for_era(era_id)
+                        .is_some_and(|zug| zug.has_finalized_switch_block());
+                    let height = runner
+                        .main_reactor()
+                        .storage()
+                        .get_highest_complete_block()
+                        .expect("should not error reading db")
+                        .map(|block| block.height())
+                        .unwrap_or(0);
+                    era_ended || height >= target_height
+                },
+                SETTLE_TIMEOUT,
+            )
+            .await
+            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)?;
+
+        self.state = TestScenarioState::Running;
+        Ok(InjectedSpinProposal {
+            era_id,
+            parent_round_id,
+            parent_is_switch_block,
+            height_before_injection,
+        })
+    }
+
+    /// Whether the honest node's Zug instance for `era_id` considers the era's switch block
+    /// finalized.
+    pub(crate) fn consensus_considers_era_ended(&self, era_id: EraId) -> bool {
+        let honest_id = self.injection_target().0;
+        self.data
+            .fixture
+            .network
+            .nodes()
+            .get(&honest_id)
+            .expect("honest node should be present")
+            .main_reactor()
+            .consensus()
+            .zug_for_era(era_id)
+            .is_some_and(|zug| zug.has_finalized_switch_block())
+    }
+
+    /// Runs the network until the honest node's highest complete block reaches `height`.
+    pub(crate) async fn run_until_height(
+        &mut self,
+        height: u64,
+        within: Duration,
+    ) -> Result<(), TestScenarioError> {
+        let honest_id = self.injection_target().0;
+        self.data
+            .fixture
+            .try_run_until(
+                move |nodes: &Nodes| {
+                    nodes.get(&honest_id).is_some_and(|runner| {
+                        runner
+                            .main_reactor()
+                            .storage()
+                            .get_highest_complete_block()
+                            .expect("should not error reading db")
+                            .is_some_and(|block| block.height() >= height)
+                    })
+                },
+                within,
+            )
+            .await
+            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)
+    }
+
+    /// Returns the honest node's id and address, and the impersonated leader's keys.
+    fn injection_target(&self) -> (NodeId, SocketAddr, Arc<SecretKey>, PublicKey) {
+        let injection = self
+            .injection
+            .as_ref()
+            .expect("scenario must be built with message injection enabled");
+        (
+            injection.honest_id,
+            injection.honest_p2p_addr,
+            Arc::clone(&injection.leader_secret),
+            injection.leader_public.clone(),
+        )
+    }
+
+    /// Waits until the honest node is sitting in a round led by the impersonated validator with no
+    /// proposal yet - the window in which we can step in with the tip still stable.
+    async fn wait_for_injection_window(
+        &mut self,
+        honest_id: NodeId,
+        leader_public: PublicKey,
+    ) -> Result<(), TestScenarioError> {
+        self.data
+            .fixture
+            .try_run_until(
+                move |nodes: &Nodes| {
+                    nodes
+                        .get(&honest_id)
+                        .and_then(|runner| {
+                            let consensus = runner.main_reactor().consensus();
+                            let era_id = consensus.current_era()?;
+                            consensus
+                                .zug_for_era(era_id)
+                                .map(|zug| zug.is_awaiting_proposal_from(&leader_public))
+                        })
+                        .unwrap_or(false)
+                },
+                INJECTION_WINDOW_TIMEOUT,
+            )
+            .await
+            .map_err(|_| TestScenarioError::NetworkDidNotStabilize)
     }
 
     /// Whether the honest node's transaction acceptor rejected the given transaction.
