@@ -140,10 +140,12 @@ impl OutgoingStateInsight {
                 since,
                 justification,
                 until,
+                ..
             } => OutgoingStateInsight::Blocked {
                 since: anchor.convert(*since),
                 justification: justification.to_string(),
                 until: anchor.convert(*until),
+                
             },
             OutgoingState::Loopback => OutgoingStateInsight::Loopback,
         }

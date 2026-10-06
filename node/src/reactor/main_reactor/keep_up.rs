@@ -134,12 +134,13 @@ impl MainReactor {
             return None;
         }
 
+        // We make this check to ensure that nodes participating as validators
+        // are sufficiently connected to both other validators and also non
+        // validating nodes. This check prevents validating nodes from
+        // choking consensus traffic
         if (self.chainspec.core_config.validator_slots * 3)
             > self.net.max_concurrent_incoming_connections()
-            && self.net.max_concurrent_incoming_connections() != 0
         {
-            // node is not permitted to be a validator if its max concurrent is fewer than thrice
-            // the number of the validator slots
             return None;
         }
 

@@ -99,7 +99,7 @@ use datasize::DataSize;
 use prometheus::IntGauge;
 use rand::Rng;
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem,
@@ -167,6 +167,8 @@ where
         justification: BlocklistJustification,
         /// Until when the block took effect.
         until: Instant,
+        /// The peers remote ID.
+        peer_id: Option<NodeId>,
     },
     /// The address is owned by ourselves and will not be tried again.
     Loopback,
@@ -332,8 +334,6 @@ where
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
     /// the destination is not connected.
     routes: HashMap<NodeId, SocketAddr>,
-    blocked_addrs_to_node_id: HashMap<SocketAddr, NodeId>,
-    blocked_ids: HashSet<NodeId>,
     #[data_size(skip)]
     incoming_reader_manager: HashMap<NodeId, Vec<watch::Sender<()>>>,
 
@@ -407,8 +407,6 @@ where
             config,
             outgoing: Default::default(),
             routes: Default::default(),
-            blocked_addrs_to_node_id: Default::default(),
-            blocked_ids: Default::default(),
             incoming_reader_manager: Default::default(),
             metrics,
             max_concurrent_connections_semaphore: max_incoming,
@@ -518,11 +516,7 @@ where
             }
             (Some(OutgoingState::Connected { peer_id, .. }), OutgoingState::Blocked { .. }) => {
                 info!(%peer_id, "blocked route added");
-                let addr = self.routes.remove(peer_id);
-                if let Some(addr) = addr {
-                    self.blocked_addrs_to_node_id.insert(addr, *peer_id);
-                    self.blocked_ids.insert(*peer_id);
-                };
+                self.routes.remove(peer_id);
             }
             // Dropping from connected to any other state requires clearing the route.
             (Some(OutgoingState::Connected { peer_id, .. }), _) => {
@@ -662,6 +656,7 @@ where
                             since: now,
                             justification,
                             until,
+                            peer_id
                         },
                     );
                     None
@@ -686,6 +681,7 @@ where
                                 since: now,
                                 justification,
                                 until,
+                                peer_id
                             },
                         );
                         Some(DialRequest::Disconnect { span, handle })
@@ -700,6 +696,7 @@ where
                                 since: now,
                                 justification,
                                 until,
+                                peer_id
                             },
                         );
                         None
@@ -725,6 +722,7 @@ where
         }
     }
 
+
     #[cfg(test)]
     pub(crate) fn number_of_incoming_readers(&self) -> usize {
         self.incoming_reader_manager
@@ -735,7 +733,14 @@ where
 
     /// Checks if a node id is blocked.
     pub(crate) fn is_blocked_node_id(&self, node_id: NodeId) -> bool {
-        self.blocked_ids.contains(&node_id)
+        for state in self.outgoing.values() {
+            if let OutgoingState::Blocked { peer_id: Some(blocked_id), .. } = state.state {
+                if blocked_id == node_id {
+                    return true
+                }
+            }
+        }
+        false
     }
 
     /// Removes an address from the block list.
@@ -840,14 +845,12 @@ where
                         }
                     }
                 }
-
-                OutgoingState::Blocked { until, .. } => {
+                OutgoingState::Blocked { until, peer_id, .. } => {
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
-                        if let Some(peer_id) = self.blocked_addrs_to_node_id.remove(&addr) {
-                            self.blocked_ids.remove(&peer_id);
-                        }
+                    } else if peer_id.is_some() {
+                        to_block.push(addr)
                     }
                 }
 
@@ -871,24 +874,20 @@ where
                     ref mut health,
                     ..
                 } => {
-                    if self.blocked_ids.contains(&peer_id) {
-                        to_block.push(addr)
-                    } else {
-                        // Check if we need to send a ping, or give up and disconnect.
-                        let health_outcome = health.update_health(rng, &self.config.health, now);
+                    // Check if we need to send a ping, or give up and disconnect.
+                    let health_outcome = health.update_health(rng, &self.config.health, now);
 
-                        match health_outcome {
-                            HealthCheckOutcome::DoNothing => {
-                                // Nothing to do.
-                            }
-                            HealthCheckOutcome::SendPing(nonce) => {
-                                trace!(%nonce, "sending ping");
-                                to_ping.push((peer_id, addr, nonce));
-                            }
-                            HealthCheckOutcome::GiveUp => {
-                                info!("disconnecting after ping retries were exhausted");
-                                to_ping_timeout.push(addr);
-                            }
+                    match health_outcome {
+                        HealthCheckOutcome::DoNothing => {
+                            // Nothing to do.
+                        }
+                        HealthCheckOutcome::SendPing(nonce) => {
+                            trace!(%nonce, "sending ping");
+                            to_ping.push((peer_id, addr, nonce));
+                        }
+                        HealthCheckOutcome::GiveUp => {
+                            info!("disconnecting after ping retries were exhausted");
+                            to_ping_timeout.push(addr);
                         }
                     }
                 }
