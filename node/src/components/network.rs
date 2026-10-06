@@ -565,12 +565,8 @@ where
                 peer_consensus_public_key,
                 stream,
             } => {
-                error!(
-                    "ZZZZ new incoming connection from {}, {} (public addr {})",
-                    peer_id, peer_addr, public_addr
-                );
                 if self.outgoing_manager.is_blocked_node_id(peer_id) {
-                    error!(%public_addr,
+                    warn!(%public_addr,
                           %peer_id,
                           "Incoming connection peer ID present on block list dropping stream"
                     );
@@ -586,11 +582,11 @@ where
                             .unwrap_or_default();
 
                         if incoming_count >= self.cfg.max_incoming_peer_connections as usize {
-                            error!(%public_addr,
+                            info!(%public_addr,
                                   %peer_id,
                                   count=incoming_count,
                                   limit=self.cfg.max_incoming_peer_connections,
-                                  "ZZZZ rejecting new incoming connection, limit for peer exceeded"
+                                  "rejecting new incoming connection, limit for peer exceeded"
                             );
                             return Effects::new();
                         }
@@ -629,12 +625,6 @@ where
                     watch::channel(());
                 self.outgoing_manager
                     .insert_new_incoming_connection(peer_id, close_incoming_sender);
-                println!(
-                    "Current permit count {}",
-                    self.outgoing_manager
-                        .max_concurrent_connections_semaphore
-                        .available_permits()
-                );
                 let boxed_span = Box::new(span.clone());
                 effects.extend(
                     tasks::message_reader(
@@ -671,16 +661,6 @@ where
         span: Span,
     ) -> Effects<Event<P>> {
         span.in_scope(|| {
-            error!(
-                "XXXX dropping incomming_connection from {}, {}",
-                peer_id, peer_addr
-            );
-            println!(
-                "Permit count {}",
-                self.outgoing_manager
-                    .max_concurrent_connections_semaphore
-                    .available_permits()
-            );
             // Log the outcome.
             match result {
                 Ok(()) => info!("regular connection closing"),
@@ -910,10 +890,6 @@ where
         peer_id: NodeId,
         peer_addr: SocketAddr,
     ) -> Effects<Event<P>> {
-        error!(
-            "XXXX2 dropping outgoing_connection to {}, {}",
-            peer_id, peer_addr
-        );
         let requests = self
             .outgoing_manager
             .handle_connection_drop(peer_addr, Instant::now());
@@ -1081,27 +1057,6 @@ where
     /// Returns the node id of this network node.
     pub(crate) fn node_id(&self) -> NodeId {
         self.context.our_id()
-    }
-
-    #[cfg(test)]
-    /// Blocks every address known to the outgoing manager, disconnecting all outgoing connections.
-    ///
-    /// Incoming connections are left untouched.
-    pub(crate) fn flush_peers(&mut self, rng: &mut NodeRng) -> Effects<Event<P>> {
-        let now = Instant::now();
-        let addrs: Vec<_> = self.outgoing_manager.outgoing.keys().copied().collect();
-        let requests: Vec<_> = addrs
-            .into_iter()
-            .filter_map(|addr| {
-                self.outgoing_manager.block_addr(
-                    addr,
-                    now,
-                    BlocklistJustification::BanDueToDisconnectionPolicy,
-                    rng,
-                )
-            })
-            .collect();
-        self.process_dial_requests(requests)
     }
 }
 
@@ -1344,7 +1299,6 @@ where
                     effects
                 }
                 Event::EnforceDisconnectionPolicy => {
-                    let now = Instant::now();
                     let disconnection_number = {
                         let ratio = Ratio::new(20u32, 100);
                         let number = Ratio::new(
@@ -1368,7 +1322,7 @@ where
                         let peers = self
                             .connection_symmetries
                             .iter()
-                            .filter(|(node_id, sym)| match sym {
+                            .filter(|(_node_id, sym)| match sym {
                                 ConnectionSymmetry::IncomingOnly { .. }
                                 | ConnectionSymmetry::Symmetric { .. } => true,
                                 ConnectionSymmetry::OutgoingOnly { .. }

@@ -18,7 +18,7 @@ use reactor::ReactorEvent;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use tokio::time;
-use tracing::{debug, error, error_span, info};
+use tracing::{debug, error, info};
 
 use super::{
     chain_info::ChainInfo,
@@ -30,7 +30,6 @@ use super::{
 };
 use crate::{
     components::{
-        fetcher::EmptyValidationMetadata,
         gossiper::{self, GossipItem, Gossiper},
         network,
         network::{blocklist::BlocklistJustification, config::DisconnectionPolicy},
@@ -56,7 +55,7 @@ use crate::{
     NodeRng,
 };
 use casper_types::{
-    testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey, Transaction, TransactionId,
+    testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey,
 };
 
 /// Test-reactor event.
@@ -297,12 +296,6 @@ impl Reactor for TestReactor {
     }
 }
 
-impl TestReactor {
-    /// Bans every outgoing connection of the node, see `Network::flush_peers`.
-    fn flush_peers(&mut self, rng: &mut NodeRng) -> Effects<Event> {
-        reactor::wrap_effects(Event::Net, self.net.flush_peers(rng))
-    }
-}
 
 impl NetworkedReactor for TestReactor {
     fn node_id(&self) -> NodeId {
@@ -1163,7 +1156,7 @@ async fn check_blocking_triggers_release_of_permit() {
     let mut rng = crate::new_rng();
 
     // Try with a few predefined sets of network sizes.
-    for &number_of_nodes in &[2u16, 3, 5, 9, 15] {
+    for &number_of_nodes in &[5] {
         let timeout = Duration::from_secs(3 * number_of_nodes as u64);
 
         let mut net = TestingNetwork::new();

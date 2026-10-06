@@ -842,7 +842,7 @@ where
 
     let shutdown_messages = async move {
         while specific_close_incoming_receiver.changed().await.is_ok() {
-            if !close_incoming_receiver.changed().await.is_ok() {
+            if close_incoming_receiver.changed().await.is_err() {
                 info!(
                     "{}",
                     specific_close_incoming_receiver.changed().await.is_ok()

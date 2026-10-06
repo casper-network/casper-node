@@ -91,26 +91,23 @@
 
 use super::{
     blocklist::BlocklistJustification,
-    config::DisconnectionPolicy,
     display_error,
     health::{ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce, TaggedTimestamp},
     NodeId,
 };
 use datasize::DataSize;
-use num_rational::Ratio;
 use prometheus::IntGauge;
-use rand::{seq::IteratorRandom, Rng};
+use rand::{ Rng};
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem,
     net::SocketAddr,
-    ops::Mul,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{watch, watch::Sender, Semaphore};
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
 /// An outgoing connection/address in various states.
@@ -424,7 +421,6 @@ where
         node_id: NodeId,
         sender: watch::Sender<()>,
     ) {
-        println!("Inserting new for {node_id}");
         match self.incoming_reader_manager.entry(node_id) {
             Entry::Vacant(vacant) => {
                 vacant.insert(vec![sender]);
@@ -449,11 +445,6 @@ where
     #[cfg(test)]
     fn metrics(&self) -> &OutgoingMetrics {
         &self.metrics
-    }
-
-    #[cfg(test)]
-    pub(crate) fn blocked_ids(&self) -> HashSet<NodeId> {
-        self.blocked_ids.clone()
     }
 }
 
@@ -815,16 +806,6 @@ where
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
         let mut to_block = Vec::new();
-        let mut to_disconnect_exclusion = HashSet::new();
-        let has_maxed_incoming_connections = self
-            .max_concurrent_connections_semaphore
-            .available_permits()
-            == 0;
-        let disconnection_number = {
-            let ratio = Ratio::new(20u32, 100);
-            let number = Ratio::new(self.config.max_concurrent_incoming_connections, 1).mul(ratio);
-            number.to_integer() as usize
-        };
 
         for (&addr, outgoing) in &mut self.outgoing {
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
@@ -843,12 +824,10 @@ where
                             info!("unforgettable address reset");
 
                             to_reconnect.push((addr, 0));
-                            to_disconnect_exclusion.insert(addr);
                         } else {
                             // Address had too many attempts at reconnection, we will forget
                             // it after exiting this closure.
                             to_forget.push(addr);
-                            to_disconnect_exclusion.insert(addr);
                             info!("address forgotten");
                         }
                     } else {
@@ -858,7 +837,6 @@ where
                             debug!(attempts = failures_so_far, "address reconnecting");
 
                             to_reconnect.push((addr, failures_so_far));
-                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
@@ -868,10 +846,8 @@ where
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
                         if let Some(peer_id) = self.blocked_addrs_to_node_id.remove(&addr) {
-                            println!("unblocking peer id {}", peer_id);
                             self.blocked_ids.remove(&peer_id);
                         }
-                        to_disconnect_exclusion.insert(addr);
                     }
                 }
 
@@ -888,7 +864,6 @@ where
 
                         // Count the timeout as a failure against the connection.
                         to_fail.push((addr, failures_so_far + 1));
-                        to_disconnect_exclusion.insert(addr);
                     }
                 }
                 OutgoingState::Connected {
@@ -909,16 +884,10 @@ where
                             HealthCheckOutcome::SendPing(nonce) => {
                                 trace!(%nonce, "sending ping");
                                 to_ping.push((peer_id, addr, nonce));
-                                to_disconnect_exclusion.insert(addr);
                             }
                             HealthCheckOutcome::GiveUp => {
                                 info!("disconnecting after ping retries were exhausted");
-                                error!(
-                                "QQQQ dropping outgoing connection to {}, {} due to insufficient ping/pong activity",
-                                peer_id, addr
-                            );
                                 to_ping_timeout.push(addr);
-                                to_disconnect_exclusion.insert(addr);
                             }
                         }
                     }
@@ -926,19 +895,9 @@ where
                 OutgoingState::Loopback => {
                     // Entry is ignored. Not outputting any `trace` because this is log spam even at
                     // the `trace` level.
-                    to_disconnect_exclusion.insert(addr);
                 }
             }
         }
-
-        let to_disconnect = self
-            .outgoing
-            .keys()
-            .copied()
-            .filter(|addr| {
-                !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections
-            })
-            .choose_multiple(rng, disconnection_number);
 
         // Remove all addresses marked for forgetting.
         for addr in to_forget {
@@ -1181,11 +1140,11 @@ fn log_ban(
 ) {
     match peer_id {
         Some(peer_id) => error!(
-            "GGGG banning {}, {} for {:?}: {}",
+            "banning {}, {} for {:?}: {}",
             peer_id, addr, duration, justification
         ),
         None => error!(
-            "GGGG banning unknown peer at {} for {:?}: {}",
+            "banning unknown peer at {} for {:?}: {}",
             addr, duration, justification
         ),
     }

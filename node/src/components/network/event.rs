@@ -152,7 +152,7 @@ impl<P: Display> Display for Event<P> {
                 write!(f, "sweep outgoing connections")
             }
             Event::EnforceDisconnectionPolicy => {
-                write!(f, "sweep peers we are connected to")
+                write!(f, "randomly disconnect and/or ban from peers based on the disconnection policy")
             }
         }
     }

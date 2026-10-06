@@ -58,6 +58,7 @@ pub(crate) struct ConnectedMockPeer {
 }
 
 /// The connections of a connected mock.
+#[allow(clippy::large_enum_variant)]
 enum Links {
     /// The test owns the connections and probes them on demand.
     Probed {
