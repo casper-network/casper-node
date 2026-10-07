@@ -44,18 +44,6 @@ pub(crate) mod tasks;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::{
-        hash_map::{Entry, HashMap},
-        BTreeMap, BTreeSet, HashSet,
-    },
-    fmt::{self, Debug, Display, Formatter},
-    io,
-    net::{SocketAddr, TcpListener},
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
-};
-
 use datasize::DataSize;
 use itertools::Itertools;
 use prometheus::Registry;
@@ -64,6 +52,18 @@ use rand::{
     Rng,
 };
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::{
+        hash_map::{Entry, HashMap},
+        BTreeMap, BTreeSet, HashSet,
+    },
+    fmt::{self, Debug, Display, Formatter},
+    io,
+    net::{SocketAddr, TcpListener},
+    ops::Mul,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 use tokio::{
     net::TcpStream,
     sync::{
@@ -104,7 +104,10 @@ use self::{
     tasks::{MessageQueueItem, NetworkContext},
 };
 use crate::{
-    components::{gossiper::GossipItem, Component, ComponentState, InitializedComponent},
+    components::{
+        gossiper::GossipItem, network::config::DisconnectionPolicy, Component, ComponentState,
+        InitializedComponent,
+    },
     effect::{
         announcements::PeerBehaviorAnnouncement,
         requests::{BeginGossipRequest, NetworkInfoRequest, NetworkRequest, StorageRequest},
@@ -119,6 +122,7 @@ use crate::{
 use casper_types::{EraId, PublicKey, SecretKey};
 #[cfg(test)]
 use futures::{future::BoxFuture, FutureExt};
+use num_rational::Ratio;
 use tokio::sync::{mpsc::UnboundedSender, OwnedSemaphorePermit};
 
 const COMPONENT_NAME: &str = "network";
@@ -405,6 +409,12 @@ where
                 .set_timeout(OUTGOING_MANAGER_SWEEP_INTERVAL)
                 .event(|_| Event::SweepOutgoing),
         );
+        // Start regular housekeeping of the outgoing connections.
+        effects.extend(
+            effect_builder
+                .set_timeout(OUTGOING_MANAGER_SWEEP_INTERVAL)
+                .event(|_| Event::EnforceDisconnectionPolicy),
+        );
 
         <Self as InitializedComponent<REv>>::set_state(self, ComponentState::Initialized);
         Ok(effects)
@@ -555,6 +565,15 @@ where
                 peer_consensus_public_key,
                 stream,
             } => {
+                if self.outgoing_manager.is_blocked_node_id(peer_id) {
+                    warn!(%public_addr,
+                          %peer_id,
+                          "Incoming connection peer ID present on block list dropping stream"
+                    );
+                    drop(stream);
+                    drop(permit);
+                    return Effects::new();
+                }
                 if self.cfg.max_incoming_peer_connections != 0 {
                     if let Some(symmetries) = self.connection_symmetries.get(&peer_id) {
                         let incoming_count = symmetries
@@ -602,6 +621,10 @@ where
                 }
 
                 // Now we can start the message reader.
+                let (close_incoming_sender, incoming_specific_close_incoming_receiver) =
+                    watch::channel(());
+                self.outgoing_manager
+                    .insert_new_incoming_connection(peer_id, close_incoming_sender);
                 let boxed_span = Box::new(span.clone());
                 effects.extend(
                     tasks::message_reader(
@@ -610,6 +633,7 @@ where
                         self.incoming_limiter
                             .create_handle(peer_id, peer_consensus_public_key),
                         self.channel_management().close_incoming_receiver.clone(),
+                        incoming_specific_close_incoming_receiver,
                         peer_id,
                         span.clone(),
                         self.outgoing_manager.config.clone(),
@@ -1182,6 +1206,7 @@ where
                 | Event::GossipOurAddress
                 | Event::PeerAddressReceived(_)
                 | Event::SweepOutgoing
+                | Event::EnforceDisconnectionPolicy
                 | Event::BlocklistAnnouncement(_) => {
                     warn!(
                         ?event,
@@ -1273,6 +1298,73 @@ where
 
                     effects
                 }
+                Event::EnforceDisconnectionPolicy => {
+                    let disconnection_number = {
+                        let ratio = Ratio::new(20u32, 100);
+                        let number = Ratio::new(
+                            self.outgoing_manager
+                                .config
+                                .max_concurrent_incoming_connections,
+                            1,
+                        )
+                        .mul(ratio);
+                        number.to_integer() as usize
+                    };
+                    let mut effects = Effects::new();
+                    // We have maxed out the number of peers we can hold onto, disconnect/ban random
+                    // amount based on disconnection policy
+                    if self
+                        .outgoing_manager
+                        .max_concurrent_connections_semaphore
+                        .available_permits()
+                        == 0
+                    {
+                        let peers = self
+                            .connection_symmetries
+                            .iter()
+                            .filter(|(_node_id, sym)| match sym {
+                                ConnectionSymmetry::IncomingOnly { .. }
+                                | ConnectionSymmetry::Symmetric { .. } => true,
+                                ConnectionSymmetry::OutgoingOnly { .. }
+                                | ConnectionSymmetry::Gone => false,
+                            })
+                            .map(|(node_id, _)| *node_id)
+                            .choose_multiple(rng, disconnection_number);
+                        match self.cfg.disconnection_policy {
+                            DisconnectionPolicy::NoDisconnect => {}
+                            DisconnectionPolicy::Disconnect => {
+                                for peer in peers {
+                                    info!("PPPP Dropping sender has permits have filled up");
+                                    self.outgoing_manager
+                                        .remove_and_drop_incoming_connection(peer);
+                                }
+                            }
+                            DisconnectionPolicy::Ban => {
+                                for peer in peers {
+                                    let out_going_addrs = self.outgoing_manager.get_addr(peer);
+                                    if let Some(connected_out_going_addr) = out_going_addrs {
+                                        let justification =
+                                            BlocklistJustification::BanDueToDisconnectionPolicy;
+                                        let requests = self.outgoing_manager.block_addr(
+                                            connected_out_going_addr,
+                                            Instant::now(),
+                                            justification,
+                                            rng,
+                                        );
+                                        effects.extend(self.process_dial_requests(requests))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    effects.extend(
+                        effect_builder
+                            .set_timeout(OUTGOING_MANAGER_SWEEP_INTERVAL)
+                            .event(|_| Event::EnforceDisconnectionPolicy),
+                    );
+                    effects
+                }
                 Event::BlocklistAnnouncement(announcement) => match announcement {
                     PeerBehaviorAnnouncement::OffenseCommitted {
                         offender,
@@ -1281,6 +1373,8 @@ where
                         // Note: We do not have a proper by-node-ID blocklist, but rather only block
                         // the current outgoing address of a peer.
                         info!(%offender, %justification, "adding peer to blocklist after transgression");
+                        let new_symmetry = ConnectionSymmetry::Gone;
+                        self.connection_symmetries.insert(*offender, new_symmetry);
 
                         if let Some(addr) = self.outgoing_manager.get_addr(*offender) {
                             let requests = self.outgoing_manager.block_addr(

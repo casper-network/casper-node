@@ -91,26 +91,23 @@
 
 use super::{
     blocklist::BlocklistJustification,
-    config::DisconnectionPolicy,
     display_error,
     health::{ConnectionHealth, HealthCheckOutcome, HealthConfig, Nonce, TaggedTimestamp},
     NodeId,
 };
 use datasize::DataSize;
-use num_rational::Ratio;
 use prometheus::IntGauge;
-use rand::{seq::IteratorRandom, Rng};
+use rand::Rng;
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem,
     net::SocketAddr,
-    ops::Mul,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, error, error_span, field::Empty, info, trace, warn, Span};
 
 /// An outgoing connection/address in various states.
@@ -170,6 +167,8 @@ where
         justification: BlocklistJustification,
         /// Until when the block took effect.
         until: Instant,
+        /// The peers remote ID.
+        peer_id: Option<NodeId>,
     },
     /// The address is owned by ourselves and will not be tried again.
     Loopback,
@@ -335,6 +334,9 @@ where
     /// Contains a mapping from node IDs to connected socket addresses. A missing entry means that
     /// the destination is not connected.
     routes: HashMap<NodeId, SocketAddr>,
+    #[data_size(skip)]
+    incoming_reader_manager: HashMap<NodeId, Vec<watch::Sender<()>>>,
+
     /// A set of outgoing metrics.
     #[data_size(skip)]
     metrics: OutgoingMetrics,
@@ -405,8 +407,35 @@ where
             config,
             outgoing: Default::default(),
             routes: Default::default(),
+            incoming_reader_manager: Default::default(),
             metrics,
             max_concurrent_connections_semaphore: max_incoming,
+        }
+    }
+
+    /// Insert a new incoming connection
+    pub(crate) fn insert_new_incoming_connection(
+        &mut self,
+        node_id: NodeId,
+        sender: watch::Sender<()>,
+    ) {
+        match self.incoming_reader_manager.entry(node_id) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(vec![sender]);
+            }
+            Entry::Occupied(occupied) => {
+                occupied.into_mut().push(sender);
+            }
+        }
+    }
+
+    pub(crate) fn remove_and_drop_incoming_connection(&mut self, node_id: NodeId) {
+        let sender = self.incoming_reader_manager.remove(&node_id);
+        if let Some(sender) = sender {
+            info!("dropping sender vector for {node_id} {:?}", sender);
+            drop(sender);
+        } else {
+            info!("no entry for {node_id}")
         }
     }
 
@@ -485,7 +514,10 @@ where
             (Some(OutgoingState::Connected { .. }), OutgoingState::Connected { .. }) => {
                 trace!("route unchanged, already connected");
             }
-
+            (Some(OutgoingState::Connected { peer_id, .. }), OutgoingState::Blocked { .. }) => {
+                info!(%peer_id, "blocked route added");
+                self.routes.remove(peer_id);
+            }
             // Dropping from connected to any other state requires clearing the route.
             (Some(OutgoingState::Connected { peer_id, .. }), _) => {
                 debug!(%peer_id, "route removed");
@@ -604,17 +636,27 @@ where
         rng: &mut R,
     ) -> Option<DialRequest<H>> {
         let span = make_span(addr, self.outgoing.get(&addr));
-        span.clone()
-            .in_scope(move || match self.outgoing.entry(addr) {
+        // The peer ID is only known while connected.
+        let peer_id = self
+            .outgoing
+            .get(&addr)
+            .and_then(|outgoing| match outgoing.state {
+                OutgoingState::Connected { peer_id, .. } => Some(peer_id),
+                _ => None,
+            });
+        span.clone().in_scope(move || {
+            let request = match self.outgoing.entry(addr) {
                 Entry::Vacant(_vacant) => {
                     info!("unknown address blocked");
                     let until = self.calculate_block_until(now, rng);
+                    log_ban(peer_id, addr, until - now, &justification);
                     self.change_outgoing_state(
                         addr,
                         OutgoingState::Blocked {
                             since: now,
                             justification,
                             until,
+                            peer_id,
                         },
                     );
                     None
@@ -632,12 +674,14 @@ where
                         info!("connected address blocked, disconnecting");
                         let handle = handle.clone();
                         let until = self.calculate_block_until(now, rng);
+                        log_ban(peer_id, addr, until - now, &justification);
                         self.change_outgoing_state(
                             addr,
                             OutgoingState::Blocked {
                                 since: now,
                                 justification,
                                 until,
+                                peer_id,
                             },
                         );
                         Some(DialRequest::Disconnect { span, handle })
@@ -645,18 +689,28 @@ where
                     OutgoingState::Waiting { .. } | OutgoingState::Connecting { .. } => {
                         let until = self.calculate_block_until(now, rng);
                         info!("address blocked");
+                        log_ban(peer_id, addr, until - now, &justification);
                         self.change_outgoing_state(
                             addr,
                             OutgoingState::Blocked {
                                 since: now,
                                 justification,
                                 until,
+                                peer_id,
                             },
                         );
                         None
                     }
                 },
-            })
+            };
+
+            // Drop any incoming connections as well
+            if let Some(peer_id) = peer_id {
+                error!("Dropping incoming connection as part of ban");
+                self.remove_and_drop_incoming_connection(peer_id)
+            };
+            request
+        })
     }
 
     /// Checks if an address is blocked.
@@ -666,6 +720,30 @@ where
             Some(outgoing) => matches!(outgoing.state, OutgoingState::Blocked { .. }),
             None => false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn number_of_incoming_readers(&self) -> usize {
+        self.incoming_reader_manager
+            .values()
+            .map(|sender_list| sender_list.len())
+            .sum::<usize>()
+    }
+
+    /// Checks if a node id is blocked.
+    pub(crate) fn is_blocked_node_id(&self, node_id: NodeId) -> bool {
+        for state in self.outgoing.values() {
+            if let OutgoingState::Blocked {
+                peer_id: Some(blocked_id),
+                ..
+            } = state.state
+            {
+                if blocked_id == node_id {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Removes an address from the block list.
@@ -735,16 +813,7 @@ where
         let mut to_ping_timeout = Vec::new();
         let mut to_reconnect = Vec::new();
         let mut to_ping = Vec::new();
-        let mut to_disconnect_exclusion = HashSet::new();
-        let has_maxed_incoming_connections = self
-            .max_concurrent_connections_semaphore
-            .available_permits()
-            == 0;
-        let disconnection_number = {
-            let ratio = Ratio::new(20u32, 100);
-            let number = Ratio::new(self.config.max_concurrent_incoming_connections, 1).mul(ratio);
-            number.to_integer() as usize
-        };
+        let mut to_block = Vec::new();
 
         for (&addr, outgoing) in &mut self.outgoing {
             // Note: `Span::in_scope` is no longer serviceable here due to borrow limitations.
@@ -763,12 +832,10 @@ where
                             info!("unforgettable address reset");
 
                             to_reconnect.push((addr, 0));
-                            to_disconnect_exclusion.insert(addr);
                         } else {
                             // Address had too many attempts at reconnection, we will forget
                             // it after exiting this closure.
                             to_forget.push(addr);
-                            to_disconnect_exclusion.insert(addr);
                             info!("address forgotten");
                         }
                     } else {
@@ -778,16 +845,15 @@ where
                             debug!(attempts = failures_so_far, "address reconnecting");
 
                             to_reconnect.push((addr, failures_so_far));
-                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
-
-                OutgoingState::Blocked { until, .. } => {
+                OutgoingState::Blocked { until, peer_id, .. } => {
                     if now >= until {
                         info!("address unblocked");
                         to_reconnect.push((addr, 0));
-                        to_disconnect_exclusion.insert(addr);
+                    } else if peer_id.is_some() {
+                        to_block.push(addr)
                     }
                 }
 
@@ -804,7 +870,6 @@ where
 
                         // Count the timeout as a failure against the connection.
                         to_fail.push((addr, failures_so_far + 1));
-                        to_disconnect_exclusion.insert(addr);
                     }
                 }
                 OutgoingState::Connected {
@@ -822,31 +887,19 @@ where
                         HealthCheckOutcome::SendPing(nonce) => {
                             trace!(%nonce, "sending ping");
                             to_ping.push((peer_id, addr, nonce));
-                            to_disconnect_exclusion.insert(addr);
                         }
                         HealthCheckOutcome::GiveUp => {
                             info!("disconnecting after ping retries were exhausted");
                             to_ping_timeout.push(addr);
-                            to_disconnect_exclusion.insert(addr);
                         }
                     }
                 }
                 OutgoingState::Loopback => {
                     // Entry is ignored. Not outputting any `trace` because this is log spam even at
                     // the `trace` level.
-                    to_disconnect_exclusion.insert(addr);
                 }
             }
         }
-
-        let to_disconnect = self
-            .outgoing
-            .keys()
-            .copied()
-            .filter(|addr| {
-                !to_disconnect_exclusion.contains(addr) && has_maxed_incoming_connections
-            })
-            .choose_multiple(rng, disconnection_number);
 
         // Remove all addresses marked for forgetting.
         for addr in to_forget {
@@ -896,45 +949,6 @@ where
             dial_requests.push(DialRequest::Dial { addr, span });
         }
 
-        for addr in to_disconnect {
-            match self.config.health.policy {
-                DisconnectionPolicy::NoDisconnect => {}
-                DisconnectionPolicy::Disconnect => {
-                    let span = make_span(addr, self.outgoing.get(&addr));
-
-                    let (_, opt_handle) = span.clone().in_scope(|| {
-                        self.change_outgoing_state(
-                            addr,
-                            OutgoingState::Connecting {
-                                failures_so_far: 0,
-                                since: now,
-                            },
-                        )
-                    });
-
-                    if let Some(handle) = opt_handle {
-                        dial_requests.push(DialRequest::Disconnect {
-                            handle,
-                            span: span.clone(),
-                        });
-                    } else {
-                        error!("did not expect connection under ping timeout to not have a residual connection handle. this is a bug");
-                    }
-                    dial_requests.push(DialRequest::Dial { addr, span });
-                }
-                DisconnectionPolicy::Ban => {
-                    if let Some(dial_request) = self.block_addr(
-                        addr,
-                        Instant::now(),
-                        BlocklistJustification::BanDueToDisconnectionPolicy,
-                        rng,
-                    ) {
-                        dial_requests.push(dial_request)
-                    }
-                }
-            }
-        }
-
         // Reconnect others.
         dial_requests.extend(to_reconnect.into_iter().map(|(addr, failures_so_far)| {
             let span = make_span(addr, self.outgoing.get(&addr));
@@ -951,6 +965,15 @@ where
 
             DialRequest::Dial { addr, span }
         }));
+
+        for addr in to_block {
+            dial_requests.extend(self.block_addr(
+                addr,
+                Instant::now(),
+                BlocklistJustification::BanDueToDisconnectionPolicy,
+                rng,
+            ))
+        }
 
         // Finally, schedule pings.
         dial_requests.extend(to_ping.into_iter().map(|(peer_id, addr, nonce)| {
@@ -1107,6 +1130,25 @@ where
         }
         let block_duration = rng.gen_range(min..=max);
         now + block_duration
+    }
+}
+
+/// Logs a newly applied ban, along with how long it will last.
+fn log_ban(
+    peer_id: Option<NodeId>,
+    addr: SocketAddr,
+    duration: Duration,
+    justification: &BlocklistJustification,
+) {
+    match peer_id {
+        Some(peer_id) => error!(
+            "banning {}, {} for {:?}: {}",
+            peer_id, addr, duration, justification
+        ),
+        None => error!(
+            "banning unknown peer at {} for {:?}: {}",
+            addr, duration, justification
+        ),
     }
 }
 

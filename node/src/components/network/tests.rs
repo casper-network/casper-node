@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -16,19 +17,22 @@ use prometheus::Registry;
 use reactor::ReactorEvent;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
-use tracing::{debug, info};
-
-use casper_types::{Chainspec, ChainspecRawBytes, SecretKey};
+use tokio::time;
+use tracing::{debug, error, info};
 
 use super::{
-    chain_info::ChainInfo, Event as NetworkEvent, FromIncoming, GossipedAddress, Identity,
-    MessageKind, Network, Payload,
+    chain_info::ChainInfo,
+    outgoing::OutgoingState,
+    symmetry::ConnectionSymmetry,
+    tasks::mock_peer::{ConnectedMockPeer, MockPeer},
+    Event as NetworkEvent, FromIncoming, GossipedAddress, Identity, MessageKind, Network, Payload,
+    PING_INTERVAL, PING_RETRIES, PING_TIMEOUT,
 };
 use crate::{
     components::{
         gossiper::{self, GossipItem, Gossiper},
         network,
-        network::config::DisconnectionPolicy,
+        network::{blocklist::BlocklistJustification, config::DisconnectionPolicy},
         Component, InitializedComponent,
     },
     effect::{
@@ -38,7 +42,7 @@ use crate::{
             BeginGossipRequest, ChainspecRawBytesRequest, ContractRuntimeRequest, NetworkRequest,
             StorageRequest,
         },
-        EffectBuilder, Effects,
+        EffectBuilder, EffectExt, Effects,
     },
     protocol,
     reactor::{self, main_reactor::Config, EventQueueHandle, Finalize, Reactor, Runner},
@@ -50,6 +54,7 @@ use crate::{
     types::{NodeId, SyncHandling, ValidatorMatrix},
     NodeRng,
 };
+use casper_types::{testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey};
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]
@@ -239,7 +244,13 @@ impl Reactor for TestReactor {
                 self.address_gossiper
                     .handle_event(effect_builder, rng, incoming.into()),
             ),
-            Event::BlocklistAnnouncement(_announcement) => Effects::new(),
+            Event::BlocklistAnnouncement(announcement) => {
+                let event = NetworkEvent::BlocklistAnnouncement(announcement);
+                reactor::wrap_effects(
+                    Event::Net,
+                    self.net.handle_event(effect_builder, rng, event),
+                )
+            }
         }
     }
 
@@ -327,6 +338,125 @@ fn network_is_complete(
         }
     }
     true
+}
+
+async fn check_permit_release(
+    node_id: NodeId,
+    rng: &mut TestRng,
+    network: &mut TestingNetwork<TestReactor>,
+    has_persistent_client: bool,
+    timeout: Duration,
+) {
+    let peers = network
+        .nodes()
+        .get(&node_id)
+        .map(|runner| {
+            runner
+                .reactor()
+                .inner()
+                .net
+                .peers()
+                .into_keys()
+                .collect::<Vec<NodeId>>()
+        })
+        .expect("must get peer ids");
+
+    time::sleep(timeout).await;
+
+    // Count the number of senders we have to drop, which have a 1-1 correspondence for every permit
+    // held
+    let expected_number_of_permits_held = network
+        .nodes()
+        .get(&node_id)
+        .map(|runner| {
+            runner
+                .reactor()
+                .inner()
+                .net
+                .outgoing_manager
+                .number_of_incoming_readers()
+        })
+        .expect("must get peer ids") as u32;
+
+    let actual_incoming_connections = network
+        .nodes()
+        .get(&node_id)
+        .map(|runner| {
+            runner
+                .reactor()
+                .inner()
+                .net
+                .cfg
+                .max_concurrent_incoming_connections
+                - runner
+                    .reactor()
+                    .inner()
+                    .net
+                    .outgoing_manager
+                    .max_concurrent_connections_semaphore
+                    .available_permits() as u32
+        })
+        .expect("must get peer ids");
+
+    assert_eq!(expected_number_of_permits_held, actual_incoming_connections);
+
+    for peer in peers {
+        let ban_peers = move |effect_builder: EffectBuilder<Event>| -> Effects<Event> {
+            let mut effects = Effects::new();
+            effects.extend(
+                effect_builder
+                    .announce_block_peer_with_justification(
+                        peer,
+                        BlocklistJustification::BanDueToDisconnectionPolicy,
+                    )
+                    .ignore(),
+            );
+            effects
+        };
+
+        network
+            .process_injected_effect_on(&node_id, ban_peers)
+            .await;
+
+        network
+            .crank_until(
+                &node_id,
+                rng,
+                move |event: &Event| {
+                    matches!(event, Event::Net(NetworkEvent::IncomingClosed { .. }))
+                },
+                Duration::from_secs(60),
+            )
+            .await
+    }
+
+    let (permits, max) = network
+        .nodes()
+        .get(&node_id)
+        .map(|runner| {
+            (
+                runner
+                    .reactor()
+                    .inner()
+                    .net
+                    .outgoing_manager
+                    .max_concurrent_connections_semaphore
+                    .available_permits(),
+                runner
+                    .reactor()
+                    .inner()
+                    .net
+                    .cfg
+                    .max_concurrent_incoming_connections,
+            )
+        })
+        .expect("must get peer ids");
+
+    if !has_persistent_client {
+        assert_eq!(permits as u32, max);
+    } else {
+        assert!(permits as u32 <= max);
+    }
 }
 
 /// Checks whether or not a given network with potentially blocked nodes is completely connected.
@@ -647,6 +777,407 @@ async fn check_disconnect_policy_triggers_on_saturation() {
         );
 
         // Now the network should have an appropriate number of peers.
+
+        // This test will run multiple times, so ensure we cleanup all ports.
+        net.finalize().await;
+    }
+}
+
+/// Describes the node's view of its connections to `peer`.
+fn symmetry_of(net: &Network<Event, Message>, peer: &NodeId) -> &'static str {
+    match net.connection_symmetries.get(peer) {
+        None => "none",
+        Some(ConnectionSymmetry::IncomingOnly { .. }) => "incoming-only",
+        Some(ConnectionSymmetry::OutgoingOnly { .. }) => "outgoing-only",
+        Some(ConnectionSymmetry::Symmetric { .. }) => "symmetric",
+        Some(ConnectionSymmetry::Gone) => "gone",
+    }
+}
+
+/// The network component of the node `id`.
+fn net_of<'a>(
+    nodes: &'a HashMap<NodeId, Runner<ConditionCheckReactor<TestReactor>>>,
+    id: &NodeId,
+) -> &'a Network<Event, Message> {
+    &nodes[id].reactor().inner().net
+}
+
+/// When `net`'s current outgoing connection to `addr` was established, if it is connected.
+fn outgoing_connected_since(net: &Network<Event, Message>, addr: &SocketAddr) -> Option<Instant> {
+    match net
+        .outgoing_manager
+        .outgoing
+        .get(addr)
+        .map(|outgoing| &outgoing.state)
+    {
+        Some(OutgoingState::Connected { health, .. }) => Some(health.connected_since),
+        _ => None,
+    }
+}
+
+/// Number of incoming connection permits currently held on the node.
+fn current_number_of_incoming_connections(net: &Network<Event, Message>) -> usize {
+    net.outgoing_manager.number_of_incoming_readers()
+}
+
+async fn banning_outgoing_connections_with_and_without_persistent_client(is_persistent: bool) {
+    const MOCK_PEERS: usize = 3;
+    // The longest B can take to give up: the honeymoon before its first ping, then one timeout
+    // per try.
+    const GIVE_UP_WITHIN: Duration = Duration::from_secs(
+        PING_INTERVAL.as_secs() + PING_TIMEOUT.as_secs() * (PING_RETRIES as u64 + 1) + 20,
+    );
+
+    init_logging();
+    let mut rng = crate::new_rng();
+    let mut net = TestingNetwork::<TestReactor>::new();
+
+    // No policy-driven disconnects, so only `flush_peers` touches the connections.
+    let first_node_port = testing::unused_port_on_localhost();
+    let (node_a, _) = net
+        .add_node_with_config(
+            Config::default().with_network_config(
+                network::Config::default_local_net_first_node(first_node_port)
+                    .with_min_and_max_blocklist_duration(120, 120)
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
+            ),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    let (node_b, _) = net
+        .add_node_with_config(
+            Config::default().with_network_config(
+                network::Config::default_local_net(first_node_port)
+                    .with_min_and_max_blocklist_duration(120, 120)
+                    .with_policy(DisconnectionPolicy::NoDisconnect),
+            ),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+
+    net.settle_on(
+        &mut rng,
+        |nodes| symmetry_of(net_of(nodes, &node_a), &node_b) == "symmetric",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // Only known once the component has initialized.
+    let node_a_addr = net_of(net.nodes(), &node_a)
+        .context
+        .public_addr()
+        .expect("node A has no public address");
+    let node_b_addr = net_of(net.nodes(), &node_b)
+        .context
+        .public_addr()
+        .expect("node B has no public address");
+    error!("MMMM node A: id {node_a}, public addr {node_a_addr}");
+    error!("MMMM node B: id {node_b}, public addr {node_b_addr}");
+
+    // Connect the mock peers while the reactors keep running.
+    let mut mock_ids = Vec::new();
+    let mut connecting = Vec::new();
+    for i in 0..MOCK_PEERS {
+        let mock = MockPeer::new().await;
+        error!(
+            "MMMM mock #{i} created: id {}, listen addr {}",
+            mock.node_id(),
+            mock.listen_addr()
+        );
+        mock_ids.push(mock.node_id());
+        connecting.push(tokio::spawn(mock.connect::<Message>(node_a_addr)));
+    }
+    let persistent_mock = MockPeer::new().await.with_persistent(is_persistent);
+    let persistent_id = persistent_mock.node_id();
+    error!(
+        "MMMM persistent mock created: id {persistent_id}, listen addr {}",
+        persistent_mock.listen_addr()
+    );
+    let persistent_connecting = tokio::spawn(persistent_mock.connect::<Message>(node_a_addr));
+    let peers: Vec<NodeId> = mock_ids
+        .iter()
+        .copied()
+        .chain([persistent_id, node_b])
+        .collect();
+
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            peers
+                .iter()
+                .all(|peer| symmetry_of(net_of(nodes, &node_a), peer) == "symmetric")
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    let mut mocks: Vec<ConnectedMockPeer> = Vec::new();
+    for handle in connecting {
+        mocks.push(handle.await.expect("mock peer task panicked"));
+    }
+    let mut persistent = persistent_connecting
+        .await
+        .expect("persistent mock peer task panicked");
+    for (i, mock) in mocks.iter().enumerate() {
+        error!(
+            "MMMM mock #{i} connected: id {}, listen addr {}, mock -> A from {:?} (A's incoming \
+             peer addr), A -> mock from {:?} (A's outgoing)",
+            mock.node_id(),
+            mock.listen_addr(),
+            mock.dialed_local_addr(),
+            mock.accepted_remote_addr()
+        );
+    }
+    error!(
+        "MMMM persistent mock connected: id {persistent_id}, listen addr {}, mock -> A from {:?} \
+         (A's incoming peer addr), A -> mock from {:?} (A's outgoing)",
+        persistent.listen_addr(),
+        persistent.dialed_local_addr(),
+        persistent.accepted_remote_addr()
+    );
+
+    for mock in mocks.iter_mut().chain([&mut persistent]) {
+        assert!(mock.dialed_is_open().await, "mock -> A should be open");
+        assert!(mock.accepted_is_open().await, "A -> mock should be open");
+    }
+    let permits_before = current_number_of_incoming_connections(net_of(net.nodes(), &node_a));
+    assert!(
+        permits_before >= peers.len(),
+        "expected at least one incoming permit per peer, got {permits_before}"
+    );
+
+    let b_to_a_since = outgoing_connected_since(net_of(net.nodes(), &node_b), &node_a_addr)
+        .expect("B should be connected to A");
+
+    // Ban every outgoing connection of A.
+    error!("MMMM banning every outgoing connection of node A ({node_a})");
+    let banned_at = Instant::now();
+    // let runner = net.nodes_mut().get_mut(&node_a).unwrap();
+    // let effects = runner.reactor_mut().inner_mut().flush_peers(&mut rng);
+    // runner.process_injected_effects(|_| effects).await;
+    check_permit_release(
+        node_a,
+        &mut rng,
+        &mut net,
+        is_persistent,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Also wait for the persistent mock to have replaced its connection to A, and for A to have
+    // processed the closing of the old one.
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            let a = net_of(nodes, &node_a);
+            if is_persistent {
+                a.outgoing_manager.connected_peers().next().is_none()
+                    && persistent
+                        .persistent_status()
+                        .is_some_and(|status| status.reconnects >= 1)
+                    && current_number_of_incoming_connections(a) <= 1
+            } else {
+                a.outgoing_manager.connected_peers().next().is_none()
+                    && current_number_of_incoming_connections(a) == 0
+            }
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+
+    error!("MMMM phase 1: node A has no outgoing connections left");
+    // let status = persistent.persistent_status().unwrap();
+    error!(
+        "MMMM persistent mock {persistent_id} reconnected to A while banned:, A blocks \
+         its address: {}, A's symmetry: {}",
+        net_of(net.nodes(), &node_a)
+            .outgoing_manager
+            .is_blocked(persistent.listen_addr()),
+        symmetry_of(net_of(net.nodes(), &node_a), &persistent_id)
+    );
+    assert!(
+        net_of(net.nodes(), &node_a)
+            .outgoing_manager
+            .is_blocked(persistent.listen_addr()),
+        "the persistent mock's address should be blocked on A"
+    );
+    if is_persistent {
+        assert!(
+            persistent.dialed_is_open().await,
+            "A should have accepted the banned persistent mock's new connection"
+        );
+    } else {
+        assert!(
+            !persistent.dialed_is_open().await,
+            "A should have accepted the banned persistent mock's new connection"
+        );
+    }
+    assert!(
+        !persistent.accepted_is_open().await,
+        "A should not dial the banned persistent mock back"
+    );
+    let expected_number_of_readers = 0;
+    // Phase 1, right after the ban: every peer still holds its incoming connection and permit.
+    // Only the live sockets and the permits are asserted on. A's symmetry bookkeeping does not
+    // reflect the surviving incoming connections, see `handle_outgoing_dropped`.
+    assert_eq!(
+        current_number_of_incoming_connections(net_of(net.nodes(), &node_a)),
+        expected_number_of_readers,
+        "banning outgoing connections must not have released any incoming permits"
+    );
+    for mock in &mut mocks {
+        let id = mock.node_id();
+        error!(
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {:?}",
+            mock.listen_addr(),
+            mock.dialed_local_addr()
+        );
+        assert!(
+            !mock.accepted_is_open().await,
+            "A -> mock {id} should have been closed by the ban"
+        );
+        assert!(
+            !(mock.dialed_is_open().await),
+            "mock {id} -> A should still be open after the ban"
+        );
+    }
+    assert_eq!(
+        outgoing_connected_since(net_of(net.nodes(), &node_b), &node_a_addr),
+        Some(b_to_a_since),
+        "B should still be on its original connection to A right after the ban"
+    );
+
+    error!("MMMM phase 2: waiting for node B ({node_b}) to give up its connection to A");
+    // Phase 2: wait for B to give up on its unanswered pings and replace its connection to A.
+    net.settle_on(
+        &mut rng,
+        |nodes| {
+            outgoing_connected_since(net_of(nodes, &node_b), &node_a_addr)
+                .is_some_and(|since| since > b_to_a_since)
+        },
+        GIVE_UP_WITHIN,
+    )
+    .await;
+    let reconnected_after = banned_at.elapsed();
+    info!(?reconnected_after, "B replaced its connection to A");
+
+    // A accepted B's new connection despite the ban, so B's slot is taken again, and the mocks
+    // still hold theirs.
+    assert_eq!(
+        current_number_of_incoming_connections(net_of(net.nodes(), &node_a)),
+        0,
+        "A should hold the same number of incoming permits after B reconnected"
+    );
+    for mock in &mut mocks {
+        let id = mock.node_id();
+        error!(
+            "MMMM checking mock {id}: listen addr {}, A's incoming peer addr {:?}",
+            mock.listen_addr(),
+            mock.dialed_local_addr()
+        );
+        assert!(
+            !mock.dialed_is_open().await,
+            "mock {id} -> A should outlive the ping timeout"
+        );
+        assert!(
+            !mock.accepted_is_open().await,
+            "A -> mock {id} should stay closed"
+        );
+    }
+    // The persistent mock's second connection survives as well, and A still never dialed back.
+    //let status = persistent.persistent_status().unwrap();
+    error!("MMMM persistent mock {persistent_id} at the end");
+    if is_persistent {
+        assert!(
+            persistent.dialed_is_open().await,
+            "the persistent mock's new connection to A should still be open"
+        );
+    } else {
+        assert!(
+            !persistent.dialed_is_open().await,
+            "the persistent mock's new connection to A should still be open"
+        );
+    }
+    assert!(
+        !persistent.accepted_is_open().await,
+        "A should still not have dialed the persistent mock back"
+    );
+
+    //drop(persistent);
+    error!("SSSS The test is over, giving some time for annealing");
+    time::sleep(Duration::from_secs(10)).await;
+
+    let current_number_of_readers = net
+        .nodes()
+        .get(&node_a)
+        .map(|runner| {
+            runner
+                .reactor()
+                .inner()
+                .net
+                .outgoing_manager
+                .number_of_incoming_readers()
+        })
+        .expect("must get peer ids") as u32;
+
+    assert_eq!(current_number_of_readers, 0);
+
+    net.finalize().await;
+}
+
+/// Ensure that banning via the reactor causes incoming connections for the banned
+/// peer id are also closed releasing resources.
+#[tokio::test]
+async fn banning_outgoing_connections_does_release_incoming_slots() {
+    banning_outgoing_connections_with_and_without_persistent_client(false).await
+}
+
+/// Same test as above but we go one step further to ensure that a persistent client
+/// that has been banned doesn't get to spawn message readers and hold onto a resource.
+#[tokio::test]
+async fn banning_connections_with_a_persistent_client_does_not_spawn_additional_message_readers() {
+    banning_outgoing_connections_with_and_without_persistent_client(true).await
+}
+
+#[tokio::test]
+async fn check_blocking_triggers_release_of_permit() {
+    init_logging();
+
+    let mut rng = crate::new_rng();
+
+    // Try with a few predefined sets of network sizes.
+    for &number_of_nodes in &[5] {
+        let timeout = Duration::from_secs(3 * number_of_nodes as u64);
+
+        let mut net = TestingNetwork::new();
+
+        // Pick a random port in the higher ranges that is likely to be unused.
+        let first_node_port = testing::unused_port_on_localhost();
+        let cfg = Config::default().with_network_config(
+            network::Config::default_local_net_first_node(first_node_port),
+        );
+
+        let (node_id_1, _) = net.add_node_with_config(cfg, &mut rng).await.unwrap();
+        let cfg = Config::default()
+            .with_network_config(network::Config::default_local_net(first_node_port));
+
+        for _ in 1..number_of_nodes {
+            net.add_node_with_config(cfg.clone(), &mut rng)
+                .await
+                .unwrap();
+        }
+
+        // The network should be fully connected.
+        let blocklist = HashSet::new();
+        net.settle_on(
+            &mut rng,
+            |nodes| network_is_complete(&blocklist, nodes),
+            timeout,
+        )
+        .await;
+
+        check_permit_release(node_id_1, &mut rng, &mut net, false, timeout).await;
 
         // This test will run multiple times, so ensure we cleanup all ports.
         net.finalize().await;

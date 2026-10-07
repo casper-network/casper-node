@@ -183,6 +183,12 @@ impl Config {
         }
     }
 
+    pub(crate) fn with_min_and_max_blocklist_duration(mut self, min: u32, max: u32) -> Self {
+        self.blocklist_retain_max_duration = TimeDiff::from_seconds(max);
+        self.blocklist_retain_min_duration = TimeDiff::from_seconds(min);
+        self
+    }
+
     pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
         self.max_concurrent_incoming_connections = max_concurrent;
         self
