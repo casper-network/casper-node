@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "casper-execution-engine"
-version = "9.0.1"
+version = "9.0.2"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "casper-node"
-version = "2.2.3"
+version = "2.2.4"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "casper-types"
-version = "7.1.1"
+version = "8.0.0"
 dependencies = [
  "base16",
  "base64 0.13.1",
