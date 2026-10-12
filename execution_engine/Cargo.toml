@@ -1,6 +1,6 @@
 [package]
 name = "casper-execution-engine"
-version = "9.0.2" # when updating, also update 'html_root_url' in lib.rs
+version = "9.0.2" # when updating, also update 'html_root_url' in lib.rs 
 authors = ["Henry Till <henrytill@gmail.com>", "Ed Hastings <ed@casperlabs.io>", "Michał Papierski <michal@casper.network>"]
 edition = "2021"
 description = "Casper execution engine crates."
