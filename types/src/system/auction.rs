@@ -503,9 +503,7 @@ impl BidsExt for Vec<BidKind> {
         for bid_kind in unified {
             if let BidKind::Unified(unified) = bid_kind {
                 let delegators = unified
-                    .delegators()
-                    .iter()
-                    .map(|(_, y)| DelegatorKind::PublicKey(y.delegator_public_key().clone()))
+                    .delegators().values().map(|y| DelegatorKind::PublicKey(y.delegator_public_key().clone()))
                     .collect();
                 ret.insert(unified.validator_public_key().clone(), delegators);
             }
