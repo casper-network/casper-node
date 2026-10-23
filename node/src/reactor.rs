@@ -858,6 +858,15 @@ where
             .await
     }
 
+    pub(crate) async fn process_effects_directly(&mut self, effects: Effects<R::Event>) {
+        process_effects(None, self.scheduler, effects, QueueKind::Regular)
+            .instrument(debug_span!(
+                "process injected effects",
+                ev = self.current_event_id
+            ))
+            .await
+    }
+
     /// Processes a single event if there is one and we haven't previously handled an exit code.
     pub(crate) async fn try_crank(&mut self, rng: &mut NodeRng) -> TryCrankOutcome {
         if self.is_shutting_down.is_set() {

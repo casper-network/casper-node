@@ -280,6 +280,7 @@ where
                     ping_retries: PING_RETRIES,
                     pong_limit: (1 + PING_RETRIES as u32) * 2,
                     policy: cfg.disconnection_policy,
+                    ping_reset_duration: Duration::from_millis(cfg.ping_reset_duration.millis())
                 },
                 max_concurrent_incoming_connections: cfg.max_concurrent_incoming_connections,
             },
@@ -672,7 +673,7 @@ where
                     entry.remove();
                 }
             }
-
+            self.outgoing_manager.remove_and_drop_incoming_connection(peer_id);
             Effects::new()
         })
     }

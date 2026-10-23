@@ -427,8 +427,10 @@ pub(super) async fn server_setup_tls<REv>(
     .and_then(|ssl| SslStream::new(ssl, stream))
     .map_err(ConnectionError::TlsInitialization)?;
 
-    SslStream::accept(Pin::new(&mut tls_stream))
+    let accept_future = SslStream::accept(Pin::new(&mut tls_stream));
+    tokio::time::timeout(Duration::from_millis(context.handshake_timeout.millis()), accept_future)
         .await
+        .map_err(|_elapsed_err| ConnectionError::DidNotSendHandshake)?
         .map_err(ConnectionError::TlsHandshake)?;
 
     // We can now verify the certificate.
@@ -714,13 +716,14 @@ where
         + From<PeerBehaviorAnnouncement>
         + Send,
 {
-    info!("FOO: Spawning reader for {}", peer_id);
+    debug!("Spawning reader for {}", peer_id);
     let demands_in_flight = Arc::new(Semaphore::new(context.max_in_flight_demands));
     let event_queue = context.event_queue.expect("component not initialized");
 
     let read_messages = async move {
         let mut last_received_timestamp = Instant::now();
         let mut invalid_message_count = 0;
+        let mut last_received_invalid_ping: Option<Instant> = None;
         while let Some(msg_result) = stream.next().await {
             match msg_result {
                 Ok(msg) => {
@@ -729,7 +732,16 @@ where
                         Message::Handshake { .. } | Message::Pong { .. } | Message::Payload(_) => {}
                         Message::Ping { .. } => {
                             if last_received_timestamp.elapsed() < config.health.ping_interval {
+                                println!("received invalid ping");
                                 invalid_message_count += 1;
+                                if let Some(last_received_invalid_ping) = last_received_invalid_ping {
+                                    println!("checking for ping forgiveness");
+                                    if  last_received_invalid_ping.elapsed() >= config.health.ping_reset_duration {
+                                        println!("resetting");
+                                        invalid_message_count = 0;
+                                    }
+                                }
+                                last_received_invalid_ping = Some(Instant::now())
                             }
 
                             if invalid_message_count >= config.health.pong_limit {

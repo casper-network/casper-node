@@ -55,6 +55,7 @@ impl Default for Config {
             identity: None,
             max_concurrent_incoming_connections: 300,
             disconnection_policy: DisconnectionPolicy::Disconnect,
+            ping_reset_duration: TimeDiff::from_millis(20)
         }
     }
 }
@@ -74,6 +75,8 @@ pub struct IdentityConfig {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, DataSize)]
 #[serde(rename_all = "lowercase")]
+// Disallow unknown fields to ensure config files and command-line overrides contain valid keys.
+#[serde(deny_unknown_fields)]
 pub enum DisconnectionPolicy {
     /// Do not disconnect from any peers if we have maxed out the concurrent connections.
     NoDisconnect,
@@ -141,6 +144,10 @@ pub struct Config {
     /// The disconnection policy when the node has reached the max concurrent n
     /// connections.
     pub disconnection_policy: DisconnectionPolicy,
+    /// The amount of time after which the invalid ping counter is reset upon receiving
+    /// an invalid ping. This is to prevent honest connections from accruing too many
+    /// invalid pings over the lifetime of the connection.
+    pub ping_reset_duration: TimeDiff
 }
 
 #[cfg(test)]
@@ -196,6 +203,10 @@ impl Config {
 
     pub(crate) fn with_policy(mut self, disconnection_policy: DisconnectionPolicy) -> Self {
         self.disconnection_policy = disconnection_policy;
+        self
+    }
+    pub(crate) fn with_ping_reset_duration(mut self, ping_reset_duration: u32) -> Self {
+        self.ping_reset_duration = TimeDiff::from_millis(ping_reset_duration as u64);
         self
     }
 }
