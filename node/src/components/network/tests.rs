@@ -1253,7 +1253,6 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
 
         // This is how we currently derive pong limit
         let pong_limit = (1 + PING_RETRIES) * 2;
-        println!("{}", node_id_1);
         for peer in peers {
             for _ in 0..=(2 * pong_limit) {
                 if !should_proc_tripwire {
