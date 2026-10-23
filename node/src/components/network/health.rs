@@ -291,7 +291,7 @@ mod tests {
                 ping_retries: 3,
                 pong_limit: 6,
                 policy: DisconnectionPolicy::NoDisconnect,
-                ping_reset_duration: Duration::from_secs(5),
+                ping_reset_duration: Duration::from_millis(20),
             }
         }
     }

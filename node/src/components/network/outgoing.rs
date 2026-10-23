@@ -706,8 +706,6 @@ where
 
             // Drop any incoming connections as well
             if let Some(peer_id) = peer_id {
-                //Remove it from the connected set of peers
-                self.routes.remove(&peer_id);
                 warn!("Dropping incoming connection as part of ban");
                 self.remove_and_drop_incoming_connection(peer_id)
             };
