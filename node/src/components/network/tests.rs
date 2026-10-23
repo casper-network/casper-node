@@ -32,7 +32,10 @@ use crate::{
     components::{
         gossiper::{self, GossipItem, Gossiper},
         network,
-        network::{blocklist::BlocklistJustification, config::DisconnectionPolicy, Message as NetMessage},
+        network::{
+            blocklist::BlocklistJustification, config::DisconnectionPolicy,
+            health::TaggedTimestamp, Message as NetMessage,
+        },
         Component, InitializedComponent,
     },
     effect::{
@@ -55,7 +58,6 @@ use crate::{
     NodeRng,
 };
 use casper_types::{testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey};
-use crate::components::network::health::{TaggedTimestamp};
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]
@@ -1199,12 +1201,14 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
         // Pick a random port in the higher ranges that is likely to be unused.
         let first_node_port = testing::unused_port_on_localhost();
         let cfg = Config::default().with_network_config(
-            network::Config::default_local_net_first_node(first_node_port).with_ping_reset_duration(20),
+            network::Config::default_local_net_first_node(first_node_port)
+                .with_ping_reset_duration(20),
         );
 
         let (node_id_1, _) = net.add_node_with_config(cfg, &mut rng).await.unwrap();
-        let cfg = Config::default()
-            .with_network_config(network::Config::default_local_net(first_node_port).with_ping_reset_duration(20));
+        let cfg = Config::default().with_network_config(
+            network::Config::default_local_net(first_node_port).with_ping_reset_duration(20),
+        );
 
         for _ in 1..number_of_nodes {
             net.add_node_with_config(cfg.clone(), &mut rng)
@@ -1219,9 +1223,8 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
             |nodes| network_is_complete(&blocklist, nodes),
             timeout,
         )
-            .await;
-        net
-            .nodes()
+        .await;
+        net.nodes()
             .get(&node_id_1)
             .map(|runner| {
                 runner
@@ -1249,7 +1252,7 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
             .expect("must get peer ids");
 
         // This is how we currently derive pong limit
-        let pong_limit = (1 + PING_RETRIES)  * 2;
+        let pong_limit = (1 + PING_RETRIES) * 2;
         println!("{}", node_id_1);
         for peer in peers {
             for _ in 0..=(2 * pong_limit) {
@@ -1257,31 +1260,31 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
                     time::sleep(Duration::from_millis(30)).await;
                 }
                 let tagged_timestamp = TaggedTimestamp::new(&mut rng, Instant::now());
-                net
-                    .nodes()
+                net.nodes()
                     .get(&node_id_1)
                     .map(|runner| {
-                        runner
-                            .reactor()
-                            .inner()
-                            .net
-                            .send_message(peer, Arc::new(NetMessage::Ping { nonce: tagged_timestamp.nonce() }), None)
+                        runner.reactor().inner().net.send_message(
+                            peer,
+                            Arc::new(NetMessage::Ping {
+                                nonce: tagged_timestamp.nonce(),
+                            }),
+                            None,
+                        )
                     })
                     .expect("must get peer ids");
             }
             // Did we send invalid pings too frequently to cause the protection
             // to kick in
             if should_proc_tripwire {
-                net
-                    .crank_until(
-                        &peer,
-                        &mut rng,
-                        move |event: &Event| {
-                            matches!(event, Event::Net(NetworkEvent::IncomingClosed { .. }))
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await
+                net.crank_until(
+                    &peer,
+                    &mut rng,
+                    move |event: &Event| {
+                        matches!(event, Event::Net(NetworkEvent::IncomingClosed { .. }))
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
             } else {
                 // The network should be fully connected.
                 let blocklist = HashSet::new();
@@ -1290,13 +1293,12 @@ async fn check_ping_counter_behavior(should_proc_tripwire: bool) {
                     |nodes| network_is_complete(&blocklist, nodes),
                     timeout,
                 )
-                    .await;
+                .await;
             }
         }
         net.finalize().await;
     }
 }
-
 
 /// Check that invalid pings, received sparsely doesn't cause the ping protection to kick in.
 #[tokio::test]

@@ -31,7 +31,7 @@ const DEFAULT_MAX_ADDR_PENDING_TIME: TimeDiff = TimeDiff::from_seconds(60);
 /// Default timeout during which the handshake needs to be completed.
 const DEFAULT_HANDSHAKE_TIMEOUT: TimeDiff = TimeDiff::from_seconds(20);
 
-const DEFAULT_PING_RESET_DURATION: TimeDiff = TimeDiff::from_millis( 20);
+const DEFAULT_PING_RESET_DURATION: TimeDiff = TimeDiff::from_millis(20);
 
 impl Default for Config {
     fn default() -> Self {
@@ -57,7 +57,7 @@ impl Default for Config {
             identity: None,
             max_concurrent_incoming_connections: 300,
             disconnection_policy: DisconnectionPolicy::Disconnect,
-            ping_reset_duration: DEFAULT_PING_RESET_DURATION
+            ping_reset_duration: DEFAULT_PING_RESET_DURATION,
         }
     }
 }
@@ -149,7 +149,7 @@ pub struct Config {
     /// The amount of time after which the invalid ping counter is reset upon receiving
     /// an invalid ping. This is to prevent honest connections from accruing too many
     /// invalid pings over the lifetime of the connection.
-    pub ping_reset_duration: TimeDiff
+    pub ping_reset_duration: TimeDiff,
 }
 
 #[cfg(test)]

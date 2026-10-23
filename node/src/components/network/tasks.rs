@@ -428,10 +428,13 @@ pub(super) async fn server_setup_tls<REv>(
     .map_err(ConnectionError::TlsInitialization)?;
 
     let accept_future = SslStream::accept(Pin::new(&mut tls_stream));
-    tokio::time::timeout(Duration::from_millis(context.handshake_timeout.millis()), accept_future)
-        .await
-        .map_err(|_elapsed_err| ConnectionError::DidNotSendHandshake)?
-        .map_err(ConnectionError::TlsHandshake)?;
+    tokio::time::timeout(
+        Duration::from_millis(context.handshake_timeout.millis()),
+        accept_future,
+    )
+    .await
+    .map_err(|_elapsed_err| ConnectionError::DidNotSendHandshake)?
+    .map_err(ConnectionError::TlsHandshake)?;
 
     // We can now verify the certificate.
     let peer_cert = tls_stream
@@ -733,8 +736,11 @@ where
                         Message::Ping { .. } => {
                             if last_received_timestamp.elapsed() < config.health.ping_interval {
                                 invalid_message_count += 1;
-                                if let Some(last_received_invalid_ping) = last_received_invalid_ping {
-                                    if  last_received_invalid_ping.elapsed() >= config.health.ping_reset_duration {
+                                if let Some(last_received_invalid_ping) = last_received_invalid_ping
+                                {
+                                    if last_received_invalid_ping.elapsed()
+                                        >= config.health.ping_reset_duration
+                                    {
                                         invalid_message_count = 0;
                                     }
                                 }

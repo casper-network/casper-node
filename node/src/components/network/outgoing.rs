@@ -704,7 +704,6 @@ where
                 },
             };
 
-
             // Drop any incoming connections as well
             if let Some(peer_id) = peer_id {
                 //Remove it from the connected set of peers
