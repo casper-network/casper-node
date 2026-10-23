@@ -732,12 +732,9 @@ where
                         Message::Handshake { .. } | Message::Pong { .. } | Message::Payload(_) => {}
                         Message::Ping { .. } => {
                             if last_received_timestamp.elapsed() < config.health.ping_interval {
-                                println!("received invalid ping");
                                 invalid_message_count += 1;
                                 if let Some(last_received_invalid_ping) = last_received_invalid_ping {
-                                    println!("checking for ping forgiveness");
                                     if  last_received_invalid_ping.elapsed() >= config.health.ping_reset_duration {
-                                        println!("resetting");
                                         invalid_message_count = 0;
                                     }
                                 }

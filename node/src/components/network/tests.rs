@@ -55,7 +55,7 @@ use crate::{
     NodeRng,
 };
 use casper_types::{testing::TestRng, Chainspec, ChainspecRawBytes, SecretKey};
-use crate::components::network::health::{Nonce, TaggedTimestamp};
+use crate::components::network::health::{TaggedTimestamp};
 
 /// Test-reactor event.
 #[derive(Debug, From, Serialize)]

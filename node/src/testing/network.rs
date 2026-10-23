@@ -601,16 +601,6 @@ where
             .instrument(error_span!("inject", node_id = %node_id))
             .await
     }
-
-    /// Just dump the raw effects
-    pub(crate) async fn process_effects_directly(&mut self, node_id: &NodeId, effects: Effects<R::Event>) {
-        let runner = self.nodes.get_mut(node_id).unwrap();
-        let node_id = runner.reactor().node_id();
-        runner
-            .process_effects_directly(effects)
-            .instrument(error_span!("inject", node_id = %node_id))
-            .await
-    }
 }
 
 impl<R> Finalize for TestingNetwork<R>
