@@ -163,7 +163,6 @@ impl Display for TransactionRuntimeParams {
             } => write!(
                 formatter,
                 "vm-casper-v2 {{ transferred_value: {transferred_value}, seed: {seed:?} }}",
-                
             ),
         }
     }

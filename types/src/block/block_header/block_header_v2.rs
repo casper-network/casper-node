@@ -350,7 +350,7 @@ impl Display for BlockHeaderV2 {
             )?;
         }
         if let Some(era_end) = &self.era_end {
-            write!(formatter, ", era_end: {era_end}" )?;
+            write!(formatter, ", era_end: {era_end}")?;
         }
         Ok(())
     }

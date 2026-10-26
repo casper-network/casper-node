@@ -106,7 +106,7 @@ impl Display for BlockValidationError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             BlockValidationError::Bytesrepr(error) => {
-                write!(formatter, "error validating block: {error}", )
+                write!(formatter, "error validating block: {error}",)
             }
             BlockValidationError::UnexpectedBlockHash {
                 block,
@@ -517,7 +517,7 @@ impl Display for Block {
             self.protocol_version()
         )?;
         if let Some(era_end) = self.clone_era_end() {
-            write!(formatter, ", era_end: {era_end}", )?;
+            write!(formatter, ", era_end: {era_end}",)?;
         }
         Ok(())
     }

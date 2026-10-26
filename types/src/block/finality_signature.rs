@@ -130,8 +130,8 @@ impl From<FinalitySignatureV2> for FinalitySignature {
 impl Display for FinalitySignature {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            FinalitySignature::V1(fs) => write!(f, "{fs}", ),
-            FinalitySignature::V2(fs) => write!(f, "{fs}", ),
+            FinalitySignature::V1(fs) => write!(f, "{fs}",),
+            FinalitySignature::V2(fs) => write!(f, "{fs}",),
         }
     }
 }

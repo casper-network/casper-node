@@ -241,10 +241,7 @@ impl fmt::Display for EraEndV2 {
                 .map(|(public_key, amounts)| format!("{public_key}: {amounts:?}")),
         );
 
-        write!(
-            formatter,
-            "era end: slash {slashings}, reward {rewards}",
-        )
+        write!(formatter, "era end: slash {slashings}, reward {rewards}",)
     }
 }
 

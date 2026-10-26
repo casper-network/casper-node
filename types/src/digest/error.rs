@@ -29,7 +29,7 @@ impl Display for Error {
                 )
             }
             Error::Base16DecodeError(error) => {
-                write!(formatter, "base16 decode error: {error}", )
+                write!(formatter, "base16 decode error: {error}",)
             }
         }
     }
@@ -128,7 +128,7 @@ impl Display for ChunkWithProofVerificationError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             ChunkWithProofVerificationError::MerkleVerificationError(error) => {
-                write!(formatter, "{error}", )
+                write!(formatter, "{error}",)
             }
             ChunkWithProofVerificationError::ChunkWithProofHasEmptyMerkleProof {
                 chunk_with_proof,
@@ -136,7 +136,6 @@ impl Display for ChunkWithProofVerificationError {
                 write!(
                     formatter,
                     "chunk with proof has empty merkle proof: {chunk_with_proof:?}",
-
                 )
             }
             ChunkWithProofVerificationError::UnexpectedRootHash => {

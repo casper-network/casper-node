@@ -395,7 +395,7 @@ where
         CLType::U512 => do_wrapping_addition::<U512, _>(cl_value, to_add),
         other => {
             let expected = format!("integral type compatible with {}", any::type_name::<Y>());
-            let found = format!("{other:?}", );
+            let found = format!("{other:?}",);
             Err(StoredValueTypeMismatch::new(expected, found).into())
         }
     }

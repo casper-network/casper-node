@@ -670,11 +670,7 @@ impl Display for BidAddr {
             BidAddr::DelegatedPurse {
                 validator,
                 delegator,
-            } => write!(
-                f,
-                "{tag}{validator}{}",
-                base16::encode_lower(&delegator),
-            ),
+            } => write!(f, "{tag}{validator}{}", base16::encode_lower(&delegator),),
 
             BidAddr::Credit { validator, era_id } => write!(
                 f,
@@ -688,11 +684,7 @@ impl Display for BidAddr {
             BidAddr::ReservedDelegationPurse {
                 validator,
                 delegator,
-            } => write!(
-                f,
-                "{tag}{validator}{}",
-                base16::encode_lower(&delegator),
-            ),
+            } => write!(f, "{tag}{validator}{}", base16::encode_lower(&delegator),),
             BidAddr::UnbondAccount {
                 validator,
                 unbonder,
@@ -710,15 +702,12 @@ impl Debug for BidAddr {
         match self {
             BidAddr::Unified(validator) => write!(f, "BidAddr::Unified({validator:?})"),
             BidAddr::Validator(validator) => write!(f, "BidAddr::Validator({validator:?})"),
-            BidAddr::ValidatorRev(validator) => write!(f, "BidAddr::ValidatorRev({validator:?})", ),
+            BidAddr::ValidatorRev(validator) => write!(f, "BidAddr::ValidatorRev({validator:?})",),
             BidAddr::DelegatedAccount {
                 validator,
                 delegator,
             } => {
-                write!(
-                    f,
-                    "BidAddr::DelegatedAccount({validator:?}{delegator:?})",
-                )
+                write!(f, "BidAddr::DelegatedAccount({validator:?}{delegator:?})",)
             }
             BidAddr::DelegatedPurse {
                 validator,

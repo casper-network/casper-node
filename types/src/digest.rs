@@ -279,9 +279,9 @@ impl LowerHex for Digest {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let hex_string = base16::encode_lower(&self.value());
         if f.alternate() {
-            write!(f, "0x{hex_string}", )
+            write!(f, "0x{hex_string}",)
         } else {
-            write!(f, "{hex_string}", )
+            write!(f, "{hex_string}",)
         }
     }
 }
@@ -290,9 +290,9 @@ impl UpperHex for Digest {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let hex_string = base16::encode_upper(&self.value());
         if f.alternate() {
-            write!(f, "0x{hex_string}", )
+            write!(f, "0x{hex_string}",)
         } else {
-            write!(f, "{hex_string}", )
+            write!(f, "{hex_string}",)
         }
     }
 }
