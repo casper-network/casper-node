@@ -1253,12 +1253,11 @@ pub fn verify<T: AsRef<[u8]>>(
             verifier
                 .verify(message.as_ref(), signature)
                 .map_err(|error| {
-                    Error::AsymmetricKey(format!("failed to verify secp256k1 signature: {}", error))
+                    Error::AsymmetricKey(format!("failed to verify secp256k1 signature: {error}", ))
                 })
         }
         _ => Err(Error::AsymmetricKey(format!(
-            "type mismatch between {} and {}",
-            signature, public_key
+            "type mismatch between {signature} and {public_key}",
         ))),
     }
 }

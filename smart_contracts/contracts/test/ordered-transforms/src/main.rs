@@ -33,7 +33,7 @@ pub extern "C" fn call() {
     let n: u32 = runtime::get_named_arg("n");
     let mut named_keys = NamedKeys::new();
     for i in 0..n {
-        named_keys.insert(format!("uref-{}", i), Key::URef(storage::new_uref(0_i32)));
+        named_keys.insert(format!("uref-{i}"), Key::URef(storage::new_uref(0_i32)));
     }
     named_keys.insert("n-urefs".to_string(), Key::URef(storage::new_uref(n)));
 
@@ -61,7 +61,7 @@ pub extern "C" fn perform_operations() {
     .unwrap_or_revert();
     let urefs: Vec<URef> = (0..n)
         .map(
-            |i| match runtime::get_key(&format!("uref-{}", i)).unwrap_or_revert() {
+            |i| match runtime::get_key(&format!("uref-{i}")).unwrap_or_revert() {
                 Key::URef(uref) => uref,
                 _ => panic!("Bad URef."),
             },

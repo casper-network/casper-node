@@ -170,8 +170,7 @@ impl TestEnv {
         TestEnv {
             block: TestBlockBuilder::new().build(rng).into(),
             validator_keys,
-            peers: iter::repeat_n(()
-                ,num_peers)
+            peers: iter::repeat_n((), num_peers)
                 .map(|_| NodeId::from(rng.gen::<KeyFingerprint>()))
                 .collect(),
         }

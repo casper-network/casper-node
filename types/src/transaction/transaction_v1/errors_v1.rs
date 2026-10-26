@@ -407,8 +407,7 @@ impl Display for InvalidTransaction {
             InvalidTransaction::GasPriceConversion { amount, gas_price } => {
                                                 write!(
                                                     formatter,
-                                                    "failed to divide the amount {} by the gas price {}",
-                                                    amount, gas_price
+                                                    "failed to divide the amount {amount} by the gas price {gas_price}",
                                                 )
                                             }
             InvalidTransaction::UnableToCalculateGasLimit => {
@@ -435,27 +434,24 @@ impl Display for InvalidTransaction {
                                             } => {
                                                 write!(
                                                     formatter,
-                                                    "received a transaction with gas price tolerance {} but this chain will only go as low as {}",
-                                                    provided_gas_price_tolerance, min_gas_price_tolerance
+                                                    "received a transaction with gas price tolerance {provided_gas_price_tolerance} but this chain will only go as low as {min_gas_price_tolerance}"
                                                 )
                                             }
             InvalidTransaction::CouldNotDeserializeField { error } => {
                                                 match error {
                                                     FieldDeserializationError::IndexNotExists { index } => write!(
                                                         formatter,
-                                                        "tried to deserialize a field under index {} but it is not present in the payload",
-                                                        index
+                                                        "tried to deserialize a field under index {index} but it is not present in the payload"
+
                                                     ),
                                                     FieldDeserializationError::FromBytesError { index, error } => write!(
                                                         formatter,
-                                                        "tried to deserialize a field under index {} but it failed with error: {}",
-                                                        index,
-                                                        error
+                                                        "tried to deserialize a field under index {index} but it failed with error: {error}",
                                                     ),
                                                     FieldDeserializationError::LingeringBytesInField { index } => write!(
                                                         formatter,
-                                                        "tried to deserialize a field under index {} but after deserialization there were still bytes left",
-                                                        index,
+                                                        "tried to deserialize a field under index {index} but after deserialization there were still bytes left",
+
                                                     ),
                                                 }
                                             }
@@ -492,7 +488,7 @@ impl Display for InvalidTransaction {
             InvalidTransaction::UnexpectedEntryPoint {
                                                 entry_point, lane_id
                                             } => {
-                                                write!(formatter, "unexpected entry_point {} lane_id {}", entry_point, lane_id)
+                                                write!(formatter, "unexpected entry_point {entry_point} lane_id {lane_id}")
                                             }
             InvalidTransaction::InsufficientBurnAmount { minimum, attempted } => {
                                                 write!(formatter, "insufficient burn amount: {minimum} {attempted}")
@@ -613,11 +609,11 @@ impl StdError for InvalidTransaction {
 
 impl InvalidTransaction {
     pub fn unexpected_arg_type(arg_name: String, expected: Vec<CLType>, got: CLType) -> Self {
-        let expected = expected.iter().map(|el| format!("{}", el)).collect();
+        let expected = expected.iter().map(|el| format!("{el}")).collect();
         InvalidTransaction::UnexpectedArgType {
             arg_name,
             expected,
-            got: format!("{}", got),
+            got: format!("{got}"),
         }
     }
 }
@@ -676,10 +672,10 @@ impl Display for ErrorV1 {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             ErrorV1::EncodeToJson(error) => {
-                write!(formatter, "encoding to json: {}", error)
+                write!(formatter, "encoding to json: {error}")
             }
             ErrorV1::DecodeFromJson(error) => {
-                write!(formatter, "decoding from json: {}", error)
+                write!(formatter, "decoding from json: {error}")
             }
             ErrorV1::InvalidPayment => write!(formatter, "invalid payment"),
         }
@@ -724,10 +720,10 @@ impl Display for DecodeFromJsonErrorV1 {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             DecodeFromJsonErrorV1::FromHex(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}")
             }
             DecodeFromJsonErrorV1::TryFromSlice(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}")
             }
         }
     }

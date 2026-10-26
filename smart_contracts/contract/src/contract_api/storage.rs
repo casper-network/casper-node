@@ -355,7 +355,7 @@ pub fn add_contract_version(
     // output_ptr.truncate(32usize);
     let entity_hash: ContractHash = match bytesrepr::deserialize(output_ptr) {
         Ok(hash) => hash,
-        Err(err) => panic!("{}", format!("{:?}", err)),
+        Err(err) => panic!("{}", format!("{err:?}")),
     };
     (entity_hash, entity_version)
 }

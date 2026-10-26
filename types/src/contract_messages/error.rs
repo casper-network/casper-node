@@ -59,16 +59,16 @@ impl Display for FromStrError {
                 write!(f, "string not properly formatted")
             }
             FromStrError::EntityAddrParseError(err) => {
-                write!(f, "could not parse entity addr: {}", err)
+                write!(f, "could not parse entity addr: {err}", )
             }
             FromStrError::MessageTopicParseError(err) => {
-                write!(f, "could not parse topic hash: {}", err)
+                write!(f, "could not parse topic hash: {err}", )
             }
             FromStrError::Hex(error) => {
-                write!(f, "failed to decode address portion from hex: {}", error)
+                write!(f, "failed to decode address portion from hex: {error}", )
             }
-            FromStrError::Int(error) => write!(f, "failed to parse an int: {}", error),
-            FromStrError::Length(error) => write!(f, "address portion is wrong length: {}", error),
+            FromStrError::Int(error) => write!(f, "failed to parse an int: {error}", ),
+            FromStrError::Length(error) => write!(f, "address portion is wrong length: {error}", ),
         }
     }
 }

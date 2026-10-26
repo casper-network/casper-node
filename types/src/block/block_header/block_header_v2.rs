@@ -346,12 +346,11 @@ impl Display for BlockHeaderV2 {
         if let Some(last_switch_block_hash) = &self.last_switch_block_hash {
             write!(
                 formatter,
-                ", last_switch_block_hash: {}",
-                last_switch_block_hash
+                ", last_switch_block_hash: {last_switch_block_hash}",
             )?;
         }
         if let Some(era_end) = &self.era_end {
-            write!(formatter, ", era_end: {}", era_end)?;
+            write!(formatter, ", era_end: {era_end}" )?;
         }
         Ok(())
     }

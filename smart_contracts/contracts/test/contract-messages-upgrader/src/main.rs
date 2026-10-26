@@ -41,7 +41,7 @@ pub extern "C" fn upgraded_emit_message() {
 
     runtime::emit_message(
         MESSAGE_EMITTER_GENERIC_TOPIC,
-        &format!("{}{}", MESSAGE_PREFIX, suffix).into(),
+        &format!("{MESSAGE_PREFIX}{suffix}").into(),
     )
     .unwrap_or_revert();
 }
@@ -77,7 +77,7 @@ pub extern "C" fn emit_message_from_each_version() {
     // Emit another message from this version.
     runtime::emit_message(
         MESSAGE_EMITTER_GENERIC_TOPIC,
-        &format!("{}{}", MESSAGE_PREFIX, suffix).into(),
+        &format!("{MESSAGE_PREFIX}{suffix}").into(),
     )
     .unwrap_or_revert();
 }

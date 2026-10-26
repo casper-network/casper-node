@@ -791,7 +791,7 @@ where
                                 //       we exit with an error and close the connection.
                                 .map_err(|_| {
                                     io::Error::other("demand limiter semaphore closed unexpectedly")
-                                    })?;
+                                })?;
 
                             Metrics::record_trie_request_start(&context.net_metrics);
 

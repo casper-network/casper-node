@@ -238,13 +238,12 @@ impl fmt::Display for EraEndV2 {
         let rewards = DisplayIter::new(
             self.rewards
                 .iter()
-                .map(|(public_key, amounts)| format!("{}: {:?}", public_key, amounts)),
+                .map(|(public_key, amounts)| format!("{public_key}: {amounts:?}")),
         );
 
         write!(
             formatter,
-            "era end: slash {}, reward {}",
-            slashings, rewards
+            "era end: slash {slashings}, reward {rewards}",
         )
     }
 }

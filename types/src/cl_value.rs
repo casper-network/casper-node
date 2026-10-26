@@ -65,8 +65,8 @@ impl From<bytesrepr::Error> for CLValueError {
 impl Display for CLValueError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
-            CLValueError::Serialization(error) => write!(formatter, "CLValue error: {}", error),
-            CLValueError::Type(error) => write!(formatter, "Type mismatch: {}", error),
+            CLValueError::Serialization(error) => write!(formatter, "CLValue error: {error}", ),
+            CLValueError::Type(error) => write!(formatter, "Type mismatch: {error}", ),
         }
     }
 }

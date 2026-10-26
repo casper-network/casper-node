@@ -442,8 +442,7 @@ impl Session {
                 writer.write_all(b"\n").await?;
             }
             OutputFormat::Bincode => {
-                let buf = bincode::serialize(response)
-                    .map_err(io::Error::other)?;
+                let buf = bincode::serialize(response).map_err(io::Error::other)?;
                 writer.write_all(&buf).await?;
             }
         }

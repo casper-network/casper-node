@@ -706,7 +706,7 @@ where
 
             // Drop any incoming connections as well
             if let Some(peer_id) = peer_id {
-                warn!("Dropping incoming connection as part of ban");
+                debug!("Dropping incoming connection as part of ban {}", peer_id);
                 self.remove_and_drop_incoming_connection(peer_id)
             };
             request

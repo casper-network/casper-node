@@ -71,13 +71,13 @@ impl Display for FromStrError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             FromStrError::InvalidPrefix => write!(f, "invalid prefix"),
-            FromStrError::Hex(error) => write!(f, "decode from hex: {}", error),
-            FromStrError::Account(error) => write!(f, "account from string error: {:?}", error),
-            FromStrError::Hash(error) => write!(f, "hash from string error: {}", error),
+            FromStrError::Hex(error) => write!(f, "decode from hex: {error}", ),
+            FromStrError::Account(error) => write!(f, "account from string error: {error:?}", ),
+            FromStrError::Hash(error) => write!(f, "hash from string error: {error}", ),
             FromStrError::AccountHash(error) => {
-                write!(f, "account hash from string error: {:?}", error)
+                write!(f, "account hash from string error: {error:?}", )
             }
-            FromStrError::URef(error) => write!(f, "uref from string error: {:?}", error),
+            FromStrError::URef(error) => write!(f, "uref from string error: {error:?}", ),
         }
     }
 }

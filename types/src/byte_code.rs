@@ -73,12 +73,12 @@ impl Display for FromStrError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             FromStrError::InvalidPrefix => write!(f, "invalid prefix"),
-            FromStrError::Hex(error) => write!(f, "decode from hex: {}", error),
-            FromStrError::Hash(error) => write!(f, "hash from string error: {}", error),
+            FromStrError::Hex(error) => write!(f, "decode from hex: {error}", ),
+            FromStrError::Hash(error) => write!(f, "hash from string error: {error}", ),
             FromStrError::AccountHash(error) => {
-                write!(f, "account hash from string error: {:?}", error)
+                write!(f, "account hash from string error: {error:?}", )
             }
-            FromStrError::URef(error) => write!(f, "uref from string error: {:?}", error),
+            FromStrError::URef(error) => write!(f, "uref from string error: {error:?}", ),
         }
     }
 }
@@ -113,7 +113,7 @@ impl ByteCodeAddr {
 
     /// Formats the `ByteCodeAddr` for users getting and putting.
     pub fn to_formatted_string(&self) -> String {
-        format!("{}", self)
+        format!("{self}", )
     }
 
     /// Parses a string formatted as per `Self::to_formatted_string()` into a
@@ -229,10 +229,10 @@ impl Debug for ByteCodeAddr {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             ByteCodeAddr::V1CasperWasm(addr) => {
-                write!(f, "ByteCodeAddr::V1CasperWasm({:?})", addr)
+                write!(f, "ByteCodeAddr::V1CasperWasm({addr:?})", )
             }
             ByteCodeAddr::V2CasperWasm(addr) => {
-                write!(f, "ByteCodeAddr::V2CasperWasm({:?})", addr)
+                write!(f, "ByteCodeAddr::V2CasperWasm({addr:?})", )
             }
             ByteCodeAddr::Empty => {
                 write!(f, "ByteCodeAddr::Empty")

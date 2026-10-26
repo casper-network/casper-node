@@ -332,7 +332,7 @@ impl Display for BlockV2 {
             self.protocol_version()
         )?;
         if let Some(era_end) = self.era_end() {
-            write!(formatter, ", era_end: {}", era_end)?;
+            write!(formatter, ", era_end: {era_end}")?;
         }
         Ok(())
     }

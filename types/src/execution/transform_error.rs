@@ -35,10 +35,10 @@ impl Display for TransformError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             TransformError::Serialization(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}", )
             }
             TransformError::TypeMismatch(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}", )
             }
             TransformError::Deprecated => {
                 write!(formatter, "type no longer supported")

@@ -1336,7 +1336,6 @@ where
                             DisconnectionPolicy::NoDisconnect => {}
                             DisconnectionPolicy::Disconnect => {
                                 for peer in peers {
-                                    info!("PPPP Dropping sender has permits have filled up");
                                     self.outgoing_manager
                                         .remove_and_drop_incoming_connection(peer);
                                 }

@@ -148,9 +148,9 @@ impl<VID: Display> Display for EraReport<VID> {
         let rewards = DisplayIter::new(
             self.rewards
                 .iter()
-                .map(|(public_key, amount)| format!("{}: {}", public_key, amount)),
+                .map(|(public_key, amount)| format!("{public_key}: {amount}")),
         );
-        write!(f, "era end: slash {}, reward {}", slashings, rewards)
+        write!(f, "era end: slash {slashings}, reward {rewards}")
     }
 }
 

@@ -47,19 +47,19 @@ impl Display for Error {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Error::AsymmetricKey(error_msg) => {
-                write!(formatter, "asymmetric key error: {}", error_msg)
+                write!(formatter, "asymmetric key error: {error_msg}", )
             }
             Error::FromHex(error) => {
-                write!(formatter, "decoding from hex: {}", error)
+                write!(formatter, "decoding from hex: {error}", )
             }
             Error::FromBase64(error) => {
-                write!(formatter, "decoding from base 64: {}", error)
+                write!(formatter, "decoding from base 64: {error}", )
             }
             Error::SignatureError => {
                 write!(formatter, "error in signature")
             }
             Error::System(error_msg) => {
-                write!(formatter, "invalid operation on system key: {}", error_msg)
+                write!(formatter, "invalid operation on system key: {error_msg}", )
             }
         }
     }

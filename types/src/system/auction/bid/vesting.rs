@@ -68,8 +68,7 @@ impl VestingSchedule {
 
         assert!(
             locked_amounts_length < LOCKED_AMOUNTS_MAX_LENGTH,
-            "vesting schedule period must be less than {} weeks",
-            LOCKED_AMOUNTS_MAX_LENGTH,
+            "vesting schedule period must be less than {LOCKED_AMOUNTS_MAX_LENGTH} weeks",
         );
 
         if locked_amounts_length == 0 || vesting_schedule_period_millis == 0 {
