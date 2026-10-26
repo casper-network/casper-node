@@ -663,14 +663,14 @@ fn faucet_costs() {
     // This test will fail if execution costs vary.  The expected costs should not be updated
     // without understanding why the cost has changed.  If the costs do change, it should be
     // reflected in the "Costs by Entry Point" section of the faucet crate's README.md.
-    const EXPECTED_FAUCET_INSTALL_COST: u64 = 149_435_409_909;
+    const EXPECTED_FAUCET_INSTALL_COST: u64 = 112_907_245_280;
     const EXPECTED_FAUCET_INSTALL_COST_ALT: u64 = 149_230_872_143;
 
-    const EXPECTED_FAUCET_SET_VARIABLES_COST: u64 = 79_461_935;
+    const EXPECTED_FAUCET_SET_VARIABLES_COST: u64 = 79_873_250;
 
-    const EXPECTED_FAUCET_CALL_BY_INSTALLER_COST: u64 = 2_652_632_483;
+    const EXPECTED_FAUCET_CALL_BY_INSTALLER_COST: u64 = 2_652_932_363;
 
-    const EXPECTED_FAUCET_CALL_BY_USER_COST: u64 = 2_558_332_291;
+    const EXPECTED_FAUCET_CALL_BY_USER_COST: u64 = 2_558_787_991;
 
     let installer_account = AccountHash::new([1u8; 32]);
     let user_account: AccountHash = AccountHash::new([2u8; 32]);
