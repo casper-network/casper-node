@@ -32,7 +32,7 @@ where
 
     let total_weight: U512 = trusted_validator_weights
         .values()
-        .map(|weight| *weight)
+        .copied()
         .sum();
 
     match maybe_block_signatures {

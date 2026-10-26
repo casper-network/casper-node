@@ -190,8 +190,7 @@ mod tests {
         let actual_peers: BTreeSet<_> = leap_activity
             .peers()
             .keys()
-            .map(|node_id| *node_id)
-            .collect();
+            .copied().collect();
         assert_eq!(expected_peers, actual_peers);
     }
 

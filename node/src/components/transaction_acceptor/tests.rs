@@ -3267,7 +3267,7 @@ async fn should_reject_txn_with_system_public_key_as_initiator_from_peer() {
     assert!(matches!(
         result,
         Err(super::Error::Parameters {
-            failure: ParameterFailure::InvalidAssociatedKeys { .. },
+            failure: ParameterFailure::InvalidAssociatedKeys,
             ..
         })
     ))

@@ -345,10 +345,22 @@ where
     for<'de> P: Serialize + Deserialize<'de>,
     for<'de> Message<P>: Serialize + Deserialize<'de>,
 {
-    let (peer_id, transport) = match server_setup_tls(&context, stream).await {
-        Ok(value) => value,
-        Err(error) => {
+    let (peer_id, transport) = match tokio::time::timeout(
+        Duration::from_millis(context.handshake_timeout.millis()),
+        server_setup_tls(&context, stream),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
             return IncomingConnection::FailedEarly { peer_addr, error };
+        }
+        Err(_elapsed) => {
+            warn!("server setup timed out");
+            return IncomingConnection::FailedEarly {
+                peer_addr,
+                error: ConnectionError::DidNotSendHandshake,
+            };
         }
     };
 
@@ -427,14 +439,9 @@ pub(super) async fn server_setup_tls<REv>(
     .and_then(|ssl| SslStream::new(ssl, stream))
     .map_err(ConnectionError::TlsInitialization)?;
 
-    let accept_future = SslStream::accept(Pin::new(&mut tls_stream));
-    tokio::time::timeout(
-        Duration::from_millis(context.handshake_timeout.millis()),
-        accept_future,
-    )
-    .await
-    .map_err(|_elapsed_err| ConnectionError::DidNotSendHandshake)?
-    .map_err(ConnectionError::TlsHandshake)?;
+    SslStream::accept(Pin::new(&mut tls_stream))
+        .await
+        .map_err(ConnectionError::TlsHandshake)?;
 
     // We can now verify the certificate.
     let peer_cert = tls_stream
@@ -783,11 +790,8 @@ where
                                 //       never do. If this happens, there is a bug in the code;
                                 //       we exit with an error and close the connection.
                                 .map_err(|_| {
-                                    io::Error::new(
-                                        ErrorKind::Other,
-                                        "demand limiter semaphore closed unexpectedly",
-                                    )
-                                })?;
+                                    io::Error::other("demand limiter semaphore closed unexpectedly")
+                                    })?;
 
                             Metrics::record_trie_request_start(&context.net_metrics);
 

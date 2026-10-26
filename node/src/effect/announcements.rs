@@ -187,6 +187,7 @@ impl QueueDumpFormat {
 
 /// A `TransactionAcceptor` announcement.
 #[derive(Debug, Serialize)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TransactionAcceptorAnnouncement {
     /// A transaction which wasn't previously stored on this node has been accepted and stored.
     AcceptedNewTransaction {
