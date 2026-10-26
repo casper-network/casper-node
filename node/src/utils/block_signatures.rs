@@ -31,8 +31,8 @@ where
     let mut minimum_weight: Option<U512> = None;
 
     let total_weight: U512 = trusted_validator_weights
-        .iter()
-        .map(|(_, weight)| *weight)
+        .values()
+        .map(|weight| *weight)
         .sum();
 
     match maybe_block_signatures {

@@ -20,7 +20,7 @@ pub trait Chunkable {
     /// would require instantiating a `Vec<u8>` locally (see [`casper_types::bytesrepr::ToBytes`])
     /// but can't be returned as reference. Alternative encoding would be to consume `Self` and
     /// return `Vec<u8>` but that may do it unnecessarily if `Self` would be to used again.
-    fn as_bytes(&self) -> Result<Cow<Vec<u8>>, Self::Error>;
+    fn as_bytes(&self) -> Result<Cow<'_, Vec<u8>>, Self::Error>;
 
     /// Serializes the `self` using the [`Chunkable`] implementation for that type
     /// and returns a [`Digest`] of the serialized bytes.

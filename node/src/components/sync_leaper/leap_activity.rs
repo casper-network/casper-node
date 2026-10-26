@@ -189,8 +189,8 @@ mod tests {
         let expected_peers: BTreeSet<_> = expected_peers.into_iter().collect();
         let actual_peers: BTreeSet<_> = leap_activity
             .peers()
-            .iter()
-            .map(|(node_id, _)| *node_id)
+            .keys()
+            .map(|node_id| *node_id)
             .collect();
         assert_eq!(expected_peers, actual_peers);
     }
