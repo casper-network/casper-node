@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use wasmer::{wasmparser::Operator, sys::ModuleMiddleware};
+use wasmer::{sys::ModuleMiddleware, wasmparser::Operator};
 use wasmer_middlewares::Metering;
 
 /// Calculated based on the benchmark results and fitted for approx ~1000 CSPR of computation and

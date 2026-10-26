@@ -20,7 +20,7 @@ use middleware::{
 };
 use regex::Regex;
 use wasmer::{
-    AsStoreMut, AsStoreRef, sys::CompilerConfig, Engine, Function, FunctionEnv, FunctionEnvMut,
+    sys::CompilerConfig, AsStoreMut, AsStoreRef, Engine, Function, FunctionEnv, FunctionEnvMut,
     Instance, Memory, MemoryView, Module, RuntimeError, Store, StoreMut, Table, TypedFunction,
 };
 use wasmer_compiler_singlepass::Singlepass;
