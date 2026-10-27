@@ -246,7 +246,7 @@ impl TryFrom<Key> for BlockGlobalAddr {
 impl Display for BlockGlobalAddr {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         let tag = self.tag();
-        write!(f, "{}", tag,)
+        write!(f, "{tag}")
     }
 }
 

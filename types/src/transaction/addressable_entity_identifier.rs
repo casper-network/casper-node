@@ -63,10 +63,10 @@ impl AddressableEntityIdentifier {
 impl Display for AddressableEntityIdentifier {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
-            AddressableEntityIdentifier::Hash(hash) => write!(formatter, "entity-hash({})", hash),
-            AddressableEntityIdentifier::Name(name) => write!(formatter, "entity-name({})", name),
+            AddressableEntityIdentifier::Hash(hash) => write!(formatter, "entity-hash({hash})",),
+            AddressableEntityIdentifier::Name(name) => write!(formatter, "entity-name({name})",),
             AddressableEntityIdentifier::Addr(entity_addr) => {
-                write!(formatter, "entity-addr({})", entity_addr)
+                write!(formatter, "entity-addr({entity_addr})")
             }
         }
     }

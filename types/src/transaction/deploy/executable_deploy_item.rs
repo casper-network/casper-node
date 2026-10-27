@@ -637,8 +637,7 @@ impl Display for ExecutableDeployItem {
                 name, entry_point, ..
             } => write!(
                 f,
-                "stored-contract-by-name: {}, entry-point: {}",
-                name, entry_point,
+                "stored-contract-by-name: {name}, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::StoredVersionedContractByHash {
                 hash,
@@ -667,15 +666,13 @@ impl Display for ExecutableDeployItem {
                 ..
             } => write!(
                 f,
-                "stored-versioned-contract: {}, version: {}, entry-point: {}",
-                name, ver, entry_point,
+                "stored-versioned-contract: {name}, version: {ver}, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::StoredVersionedContractByName {
                 name, entry_point, ..
             } => write!(
                 f,
-                "stored-versioned-contract: {}, version: latest, entry-point: {}",
-                name, entry_point,
+                "stored-versioned-contract: {name}, version: latest, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::Transfer { .. } => write!(f, "transfer"),
         }

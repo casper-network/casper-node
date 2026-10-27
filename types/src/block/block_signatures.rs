@@ -255,8 +255,8 @@ impl BlockSignatures {
 impl Display for BlockSignatures {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
-            BlockSignatures::V1(block_signatures) => write!(formatter, "{}", block_signatures),
-            BlockSignatures::V2(block_signatures) => write!(formatter, "{}", block_signatures),
+            BlockSignatures::V1(block_signatures) => write!(formatter, "{block_signatures}",),
+            BlockSignatures::V2(block_signatures) => write!(formatter, "{block_signatures}",),
         }
     }
 }
@@ -365,9 +365,8 @@ impl Display for BlockSignaturesMergeError {
             } => {
                 write!(
                     formatter,
-                    "mismatch between block hashes while merging block signatures - self: {}, \
-                    other: {}",
-                    self_hash, other_hash
+                    "mismatch between block hashes while merging block signatures - self: {self_hash}, \
+                    other: {other_hash}",
                 )
             }
             BlockSignaturesMergeError::BlockHeightMismatch {
@@ -376,9 +375,8 @@ impl Display for BlockSignaturesMergeError {
             } => {
                 write!(
                     formatter,
-                    "mismatch between block heights while merging block signatures - self: {}, \
-                    other: {}",
-                    self_height, other_height
+                    "mismatch between block heights while merging block signatures - self: {self_height}, \
+                    other: {other_height}",
                 )
             }
             BlockSignaturesMergeError::EraIdMismatch {
@@ -387,9 +385,8 @@ impl Display for BlockSignaturesMergeError {
             } => {
                 write!(
                     formatter,
-                    "mismatch between era ids while merging block signatures - self: {}, other: \
-                    {}",
-                    self_era_id, other_era_id
+                    "mismatch between era ids while merging block signatures - self: {self_era_id}, other: \
+                    {other_era_id}",
                 )
             }
             BlockSignaturesMergeError::ChainNameHashMismatch {
@@ -398,9 +395,8 @@ impl Display for BlockSignaturesMergeError {
             } => {
                 write!(
                     formatter,
-                    "mismatch between chain name hashes while merging block signatures - self: {}, \
-                    other: {}",
-                    self_chain_name_hash, other_chain_name_hash
+                    "mismatch between chain name hashes while merging block signatures - self: {self_chain_name_hash}, \
+                    other: {other_chain_name_hash}",
                 )
             }
             BlockSignaturesMergeError::VersionMismatch => {

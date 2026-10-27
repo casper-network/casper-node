@@ -291,6 +291,7 @@ max_concurrent_incoming_connections = 300
 # note: This behavior is only trigged when then node has reached its max concurrent count and cannot accept any new incoming connections.
 # note: Currently, the 'nodisconnect'  is the default setting and does not attempt any disconnections.
 disconnection_policy = 'nodisconnect'
+ping_reset_duration = '120 seconds'
 
 # Identity of a node
 #

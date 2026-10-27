@@ -453,7 +453,7 @@ impl Display for TransactionInvocationTarget {
                 write!(formatter, "invocable-entity({:10})", HexFmt(addr))
             }
             TransactionInvocationTarget::ByName(alias) => {
-                write!(formatter, "invocable-entity({})", alias)
+                write!(formatter, "invocable-entity({alias})")
             }
             TransactionInvocationTarget::ByPackageHash {
                 addr,
@@ -475,8 +475,7 @@ impl Display for TransactionInvocationTarget {
             } => {
                 write!(
                     formatter,
-                    "package({}, version {:?}, protocol_version_major {:?})",
-                    alias, version, protocol_version_major
+                    "package({alias}, version {version:?}, protocol_version_major {protocol_version_major:?})"
                 )
             }
         }

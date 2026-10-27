@@ -49,6 +49,7 @@ impl EventMetadata {
 
 /// `TransactionAcceptor` events.
 #[derive(Debug, Serialize)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     /// The initiating event to accept a new `Transaction`.
     Accept {

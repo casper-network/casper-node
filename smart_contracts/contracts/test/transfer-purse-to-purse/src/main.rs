@@ -72,7 +72,7 @@ pub extern "C" fn call() {
     let final_balance = system::get_purse_balance(main_purse)
         .unwrap_or_revert_with(ApiError::User(CustomError::UnableToGetBalance as u16));
 
-    let result = format!("{:?}", transfer_result);
+    let result = format!("{transfer_result:?}",);
     // Add new urefs
     let result_key: Key = storage::new_uref(result).into();
     runtime::put_key(PURSE_TRANSFER_RESULT, result_key);

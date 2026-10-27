@@ -166,7 +166,7 @@ pub fn recurse() {
     // The important bit
     {
         let call_stack = runtime::get_call_stack();
-        let name = alloc::format!("call_stack-{}", current_depth);
+        let name = alloc::format!("call_stack-{current_depth}");
         let call_stack_at = storage::new_uref(call_stack);
         runtime::put_key(&name, Key::URef(call_stack_at));
     }

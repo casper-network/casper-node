@@ -197,13 +197,13 @@ impl Display for FromStrError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             FromStrError::InvalidPrefix => write!(f, "invalid prefix"),
-            FromStrError::Hex(error) => write!(f, "decode from hex: {}", error),
-            FromStrError::Account(error) => write!(f, "account from string error: {:?}", error),
-            FromStrError::Hash(error) => write!(f, "hash from string error: {}", error),
+            FromStrError::Hex(error) => write!(f, "decode from hex: {error}",),
+            FromStrError::Account(error) => write!(f, "account from string error: {error:?}",),
+            FromStrError::Hash(error) => write!(f, "hash from string error: {error}",),
             FromStrError::AccountHash(error) => {
-                write!(f, "account hash from string error: {:?}", error)
+                write!(f, "account hash from string error: {error:?}",)
             }
-            FromStrError::URef(error) => write!(f, "uref from string error: {:?}", error),
+            FromStrError::URef(error) => write!(f, "uref from string error: {error:?}",),
         }
     }
 }
@@ -887,7 +887,7 @@ impl Serialize for ContractPackage {
         } else {
             let bytes = self
                 .to_bytes()
-                .map_err(|error| ser::Error::custom(format!("{:?}", error)))?;
+                .map_err(|error| ser::Error::custom(format!("{error:?}",)))?;
             ByteBuf::from(bytes).serialize(serializer)
         }
     }
@@ -901,7 +901,7 @@ impl<'de> Deserialize<'de> for ContractPackage {
         } else {
             let bytes = ByteBuf::deserialize(deserializer)?.into_vec();
             bytesrepr::deserialize::<ContractPackage>(bytes)
-                .map_err(|error| de::Error::custom(format!("{:?}", error)))
+                .map_err(|error| de::Error::custom(format!("{error:?}",)))
         }
     }
 }

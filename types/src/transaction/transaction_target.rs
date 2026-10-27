@@ -162,8 +162,7 @@ impl Display for TransactionRuntimeParams {
                 seed,
             } => write!(
                 formatter,
-                "vm-casper-v2 {{ transferred_value: {}, seed: {:?} }}",
-                transferred_value, seed
+                "vm-casper-v2 {{ transferred_value: {transferred_value}, seed: {seed:?} }}",
             ),
         }
     }
@@ -386,7 +385,7 @@ impl Display for TransactionTarget {
         match self {
             TransactionTarget::Native => write!(formatter, "native"),
             TransactionTarget::Stored { id, runtime } => {
-                write!(formatter, "stored({}, {})", id, runtime,)
+                write!(formatter, "stored({id}, {runtime})")
             }
             TransactionTarget::Session {
                 is_install_upgrade,

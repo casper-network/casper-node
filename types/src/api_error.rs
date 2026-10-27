@@ -791,7 +791,7 @@ impl Debug for ApiError {
                 "ApiError::HandlePayment({:?})",
                 handle_payment::Error::try_from(*value).map_err(|_err| fmt::Error)?
             )?,
-            ApiError::User(value) => write!(f, "ApiError::User({})", value)?,
+            ApiError::User(value) => write!(f, "ApiError::User({value})")?,
         }
         write!(f, " [{}]", u32::from(*self))
     }
@@ -800,10 +800,10 @@ impl Debug for ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ApiError::User(value) => write!(f, "User error: {}", value),
-            ApiError::ContractHeader(value) => write!(f, "Contract header error: {}", value),
-            ApiError::Mint(value) => write!(f, "Mint error: {}", value),
-            ApiError::HandlePayment(value) => write!(f, "Handle Payment error: {}", value),
+            ApiError::User(value) => write!(f, "User error: {value}"),
+            ApiError::ContractHeader(value) => write!(f, "Contract header error: {value}"),
+            ApiError::Mint(value) => write!(f, "Mint error: {value}"),
+            ApiError::HandlePayment(value) => write!(f, "Handle Payment error: {value}"),
             _ => <Self as Debug>::fmt(self, f),
         }
     }

@@ -170,10 +170,10 @@ impl TryFrom<u32> for SystemEntityType {
 impl Display for SystemEntityType {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match *self {
-            SystemEntityType::Mint => write!(f, "{}", MINT),
-            SystemEntityType::HandlePayment => write!(f, "{}", HANDLE_PAYMENT),
-            SystemEntityType::StandardPayment => write!(f, "{}", STANDARD_PAYMENT),
-            SystemEntityType::Auction => write!(f, "{}", AUCTION),
+            SystemEntityType::Mint => write!(f, "{MINT}"),
+            SystemEntityType::HandlePayment => write!(f, "{HANDLE_PAYMENT}"),
+            SystemEntityType::StandardPayment => write!(f, "{STANDARD_PAYMENT}"),
+            SystemEntityType::Auction => write!(f, "{AUCTION}"),
         }
     }
 }

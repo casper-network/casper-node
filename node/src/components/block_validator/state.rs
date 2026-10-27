@@ -82,6 +82,7 @@ impl ApprovalInfo {
 /// Tracks whether there are transactions still missing and who is interested in the final
 /// result.
 #[derive(DataSize, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum BlockValidationState {
     /// The validity is not yet decided.
     InProgress {

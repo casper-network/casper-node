@@ -153,7 +153,7 @@ impl Display for InitiatorAddr {
                 write!(formatter, "public key {}", public_key.to_hex())
             }
             InitiatorAddr::AccountHash(account_hash) => {
-                write!(formatter, "account hash {}", account_hash)
+                write!(formatter, "account hash {account_hash}",)
             }
         }
     }

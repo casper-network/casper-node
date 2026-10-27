@@ -345,10 +345,22 @@ where
     for<'de> P: Serialize + Deserialize<'de>,
     for<'de> Message<P>: Serialize + Deserialize<'de>,
 {
-    let (peer_id, transport) = match server_setup_tls(&context, stream).await {
-        Ok(value) => value,
-        Err(error) => {
+    let (peer_id, transport) = match tokio::time::timeout(
+        Duration::from_millis(context.handshake_timeout.millis()),
+        server_setup_tls(&context, stream),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
             return IncomingConnection::FailedEarly { peer_addr, error };
+        }
+        Err(_elapsed) => {
+            warn!("server setup timed out");
+            return IncomingConnection::FailedEarly {
+                peer_addr,
+                error: ConnectionError::DidNotSendHandshake,
+            };
         }
     };
 
@@ -714,13 +726,14 @@ where
         + From<PeerBehaviorAnnouncement>
         + Send,
 {
-    info!("FOO: Spawning reader for {}", peer_id);
+    debug!("Spawning reader for {}", peer_id);
     let demands_in_flight = Arc::new(Semaphore::new(context.max_in_flight_demands));
     let event_queue = context.event_queue.expect("component not initialized");
 
     let read_messages = async move {
         let mut last_received_timestamp = Instant::now();
         let mut invalid_message_count = 0;
+        let mut last_received_invalid_ping: Option<Instant> = None;
         while let Some(msg_result) = stream.next().await {
             match msg_result {
                 Ok(msg) => {
@@ -730,6 +743,15 @@ where
                         Message::Ping { .. } => {
                             if last_received_timestamp.elapsed() < config.health.ping_interval {
                                 invalid_message_count += 1;
+                                if let Some(last_received_invalid_ping) = last_received_invalid_ping
+                                {
+                                    if last_received_invalid_ping.elapsed()
+                                        >= config.health.ping_reset_duration
+                                    {
+                                        invalid_message_count = 0;
+                                    }
+                                }
+                                last_received_invalid_ping = Some(Instant::now())
                             }
 
                             if invalid_message_count >= config.health.pong_limit {
@@ -768,10 +790,7 @@ where
                                 //       never do. If this happens, there is a bug in the code;
                                 //       we exit with an error and close the connection.
                                 .map_err(|_| {
-                                    io::Error::new(
-                                        ErrorKind::Other,
-                                        "demand limiter semaphore closed unexpectedly",
-                                    )
+                                    io::Error::other("demand limiter semaphore closed unexpectedly")
                                 })?;
 
                             Metrics::record_trie_request_start(&context.net_metrics);

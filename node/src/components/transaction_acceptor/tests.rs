@@ -996,8 +996,8 @@ impl TestScenario {
                     | TestScenario::DeployWithDuplicatedPaymentArg
                     | TestScenario::WasmTransactionWithTooBigPayment
                     | TestScenario::WasmDeployWithTooBigPayment
-                    | TestScenario::RedelegateExceedingMaximumDelegation { .. }
-                    | TestScenario::DelegateExceedingMaximumDelegation { .. }
+                    | TestScenario::RedelegateExceedingMaximumDelegation
+                    | TestScenario::DelegateExceedingMaximumDelegation
                     | TestScenario::VmCasperV2ByPackageHash => false,
             TestScenario::V1ByPackage(hash_or_name, _, _, scenario, ..) => {
                 match hash_or_name {
@@ -1642,8 +1642,8 @@ async fn run_transaction_acceptor_without_timeout(
             | TestScenario::DeployWithDuplicatedPaymentArg
             | TestScenario::WasmTransactionWithTooBigPayment
             | TestScenario::WasmDeployWithTooBigPayment
-            | TestScenario::RedelegateExceedingMaximumDelegation { .. }
-            | TestScenario::DelegateExceedingMaximumDelegation { .. }
+            | TestScenario::RedelegateExceedingMaximumDelegation
+            | TestScenario::DelegateExceedingMaximumDelegation
             | TestScenario::VmCasperV2ByPackageHash => {
                 matches!(
                     event,
@@ -3267,7 +3267,7 @@ async fn should_reject_txn_with_system_public_key_as_initiator_from_peer() {
     assert!(matches!(
         result,
         Err(super::Error::Parameters {
-            failure: ParameterFailure::InvalidAssociatedKeys { .. },
+            failure: ParameterFailure::InvalidAssociatedKeys,
             ..
         })
     ))
@@ -3281,7 +3281,7 @@ async fn should_reject_txn_with_system_public_key_as_initiator_from_client() {
     assert!(matches!(
         result,
         Err(super::Error::Parameters {
-            failure: ParameterFailure::InvalidAssociatedKeys { .. },
+            failure: ParameterFailure::InvalidAssociatedKeys,
             ..
         })
     ))
@@ -3295,7 +3295,7 @@ async fn should_reject_txn_with_system_account_hash_as_initiator_from_peer() {
     assert!(matches!(
         result,
         Err(super::Error::Parameters {
-            failure: ParameterFailure::InvalidAssociatedKeys { .. },
+            failure: ParameterFailure::InvalidAssociatedKeys,
             ..
         })
     ))
@@ -3309,7 +3309,7 @@ async fn should_reject_txn_with_system_account_hash_as_initiator_from_client() {
     assert!(matches!(
         result,
         Err(super::Error::Parameters {
-            failure: ParameterFailure::InvalidAssociatedKeys { .. },
+            failure: ParameterFailure::InvalidAssociatedKeys,
             ..
         })
     ))

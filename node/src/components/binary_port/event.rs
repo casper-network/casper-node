@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use crate::effect::Responder;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     Initialize,
     AcceptConnection {

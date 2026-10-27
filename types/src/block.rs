@@ -106,7 +106,7 @@ impl Display for BlockValidationError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             BlockValidationError::Bytesrepr(error) => {
-                write!(formatter, "error validating block: {}", error)
+                write!(formatter, "error validating block: {error}",)
             }
             BlockValidationError::UnexpectedBlockHash {
                 block,
@@ -114,8 +114,7 @@ impl Display for BlockValidationError {
             } => {
                 write!(
                     formatter,
-                    "block has incorrect block hash - actual block hash: {:?}, block: {:?}",
-                    actual_block_hash, block
+                    "block has incorrect block hash - actual block hash: {actual_block_hash:?}, block: {block:?}",
                 )
             }
             BlockValidationError::UnexpectedBodyHash {
@@ -124,8 +123,7 @@ impl Display for BlockValidationError {
             } => {
                 write!(
                     formatter,
-                    "block header has incorrect body hash - actual body hash: {:?}, block: {:?}",
-                    actual_block_body_hash, block
+                    "block header has incorrect body hash - actual body hash: {actual_block_body_hash:?}, block: {block:?}",
                 )
             }
             BlockValidationError::IncompatibleVersions => {
@@ -519,7 +517,7 @@ impl Display for Block {
             self.protocol_version()
         )?;
         if let Some(era_end) = self.clone_era_end() {
-            write!(formatter, ", era_end: {}", era_end)?;
+            write!(formatter, ", era_end: {era_end}",)?;
         }
         Ok(())
     }

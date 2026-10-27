@@ -178,21 +178,19 @@ impl Display for InvalidDeploy {
             InvalidDeploy::InvalidChainName { expected, got } => {
                                 write!(
                                     formatter,
-                                    "invalid chain name: expected {}, got {}",
-                                    expected, got
+                                    "invalid chain name: expected {expected}, got {got}",
                                 )
                             }
             InvalidDeploy::DependenciesNoLongerSupported => {
                                 write!(formatter, "dependencies no longer supported",)
                             }
             InvalidDeploy::ExcessiveSize(error) => {
-                                write!(formatter, "deploy size too large: {}", error)
+                                write!(formatter, "deploy size too large: {error}")
                             }
             InvalidDeploy::ExcessiveTimeToLive { max_ttl, got } => {
                                 write!(
                                     formatter,
-                                    "time-to-live of {} exceeds limit of {}",
-                                    got, max_ttl
+                                    "time-to-live of {got} exceeds limit of {max_ttl}",
                                 )
                             }
             InvalidDeploy::TimestampInFuture {
@@ -202,8 +200,8 @@ impl Display for InvalidDeploy {
                             } => {
                                 write!(
                                     formatter,
-                                    "timestamp of {} is later than node's timestamp of {} plus leeway of {}",
-                                    got, validation_timestamp, timestamp_leeway
+                                    "timestamp of {got} is later than node's timestamp of {validation_timestamp} plus leeway of {timestamp_leeway}",
+
                                 )
                             }
             InvalidDeploy::InvalidBodyHash => {
@@ -224,22 +222,19 @@ impl Display for InvalidDeploy {
             InvalidDeploy::InvalidApproval { index, error } => {
                                 write!(
                                     formatter,
-                                    "the approval at index {} is invalid: {}",
-                                    index, error
+                                    "the approval at index {index} is invalid: {error}",
                                 )
                             }
             InvalidDeploy::ExcessiveSessionArgsLength { max_length, got } => {
                                 write!(
                                     formatter,
-                                    "serialized session code runtime args of {} exceeds limit of {}",
-                                    got, max_length
+                                    "serialized session code runtime args of {got} exceeds limit of {max_length}",
                                 )
                             }
             InvalidDeploy::ExcessivePaymentArgsLength { max_length, got } => {
                                 write!(
                                     formatter,
-                                    "serialized payment code runtime args of {} exceeds limit of {}",
-                                    got, max_length
+                                    "serialized payment code runtime args of {got} exceeds limit of {max_length}",
                                 )
                             }
             InvalidDeploy::MissingPaymentAmount => {
@@ -254,8 +249,7 @@ impl Display for InvalidDeploy {
                             } => {
                                 write!(
                                     formatter,
-                                    "payment amount of {} exceeds the block gas limit of {}",
-                                    got, block_gas_limit
+                                    "payment amount of {got} exceeds the block gas limit of {block_gas_limit}",
                                 )
                             }
             InvalidDeploy::MissingTransferAmount => {
@@ -267,8 +261,7 @@ impl Display for InvalidDeploy {
             InvalidDeploy::InsufficientTransferAmount { minimum, attempted } => {
                                 write!(
                                     formatter,
-                                    "insufficient transfer amount; minimum: {} attempted: {}",
-                                    minimum, attempted
+                                    "insufficient transfer amount; minimum: {minimum} attempted: {attempted}",
                                 )
                             }
             InvalidDeploy::ExcessiveApprovals {
@@ -277,8 +270,7 @@ impl Display for InvalidDeploy {
                             } => {
                                 write!(
                                     formatter,
-                                    "number of approvals {} exceeds the maximum number of associated keys {}",
-                                    got, max_associated_keys
+                                    "number of approvals {got} exceeds the maximum number of associated keys {max_associated_keys}",
                                 )
                             }
             InvalidDeploy::UnableToCalculateGasLimit => {
@@ -292,8 +284,8 @@ impl Display for InvalidDeploy {
                             }
             InvalidDeploy::GasPriceToleranceTooLow { min_gas_price_tolerance, provided_gas_price_tolerance } => write!(
                                 formatter,
-                                "received a deploy with gas price tolerance {} but this chain will only go as low as {}",
-                                provided_gas_price_tolerance, min_gas_price_tolerance
+                                "received a deploy with gas price tolerance {provided_gas_price_tolerance} but this chain will only go as low as {min_gas_price_tolerance}",
+
                             ),
             InvalidDeploy::InvalidRuntime => {
                                 write!(formatter, "invalid runtime",)
@@ -305,8 +297,7 @@ impl Display for InvalidDeploy {
                             } => {
                                 write!(
                                     formatter,
-                                    "payment amount of {} exceeds the largest wasm lane gas limit of {}",
-                                    got, wasm_lane_gas_limit
+                                    "payment amount of {got} exceeds the largest wasm lane gas limit of {wasm_lane_gas_limit}",
                                 )
                             }
             InvalidDeploy::InvalidPaymentAmount => write!(formatter, "invalid payment amount",),
@@ -331,7 +322,7 @@ impl StdError for InvalidDeploy {
         match self {
             InvalidDeploy::InvalidApproval { error, .. } => Some(error),
             InvalidDeploy::InvalidChainName { .. }
-            | InvalidDeploy::DependenciesNoLongerSupported { .. }
+            | InvalidDeploy::DependenciesNoLongerSupported
             | InvalidDeploy::ExcessiveSize(_)
             | InvalidDeploy::ExcessiveTimeToLive { .. }
             | InvalidDeploy::TimestampInFuture { .. }
@@ -416,10 +407,10 @@ impl Display for Error {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             Error::EncodeToJson(error) => {
-                write!(formatter, "encoding to json: {}", error)
+                write!(formatter, "encoding to json: {error}",)
             }
             Error::DecodeFromJson(error) => {
-                write!(formatter, "decoding from json: {}", error)
+                write!(formatter, "decoding from json: {error}",)
             }
             Error::InvalidPayment => {
                 write!(formatter, "invalid payment: missing 'amount' arg")
@@ -466,10 +457,10 @@ impl Display for DecodeFromJsonError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             DecodeFromJsonError::FromHex(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}")
             }
             DecodeFromJsonError::TryFromSlice(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}")
             }
         }
     }

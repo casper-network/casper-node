@@ -41,6 +41,7 @@ const STRICT_FINALITY_REQUIRED_VERSION: ProtocolVersion = ProtocolVersion::from_
 
 /// Event for the mock reactor.
 #[derive(Debug, From)]
+#[allow(clippy::large_enum_variant)]
 enum MockReactorEvent {
     MarkBlockCompletedRequest(#[allow(dead_code)] MarkBlockCompletedRequest),
     BlockFetcherRequest(FetcherRequest<Block>),
@@ -169,8 +170,7 @@ impl TestEnv {
         TestEnv {
             block: TestBlockBuilder::new().build(rng).into(),
             validator_keys,
-            peers: iter::repeat(())
-                .take(num_peers)
+            peers: iter::repeat_n((), num_peers)
                 .map(|_| NodeId::from(rng.gen::<KeyFingerprint>()))
                 .collect(),
         }

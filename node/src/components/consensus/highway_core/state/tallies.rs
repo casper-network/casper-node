@@ -198,6 +198,7 @@ impl<'a, C: Context> Tallies<'a, C> {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::{
         super::{tests::*, State},

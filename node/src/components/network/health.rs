@@ -49,6 +49,8 @@ pub(crate) struct HealthConfig {
     pub(crate) pong_limit: u32,
     /// The disconnection policy during housekeeping
     pub(crate) policy: DisconnectionPolicy,
+    /// The time window after which the invalid ping counter is reset to 0.
+    pub(crate) ping_reset_duration: Duration,
 }
 
 /// A timestamp with an associated nonce.
@@ -289,6 +291,7 @@ mod tests {
                 ping_retries: 3,
                 pong_limit: 6,
                 policy: DisconnectionPolicy::NoDisconnect,
+                ping_reset_duration: Duration::from_millis(20),
             }
         }
     }

@@ -207,7 +207,11 @@ impl<C: Context> FinalityDetector<C> {
     }
 }
 
-#[allow(unused_qualifications, clippy::arithmetic_side_effects)] // This is to suppress warnings originating in the test macros.
+#[allow(
+    unused_qualifications,
+    clippy::arithmetic_side_effects,
+    clippy::result_large_err
+)] // This is to suppress warnings originating in the test macros.
 #[cfg(test)]
 mod tests {
     use super::{

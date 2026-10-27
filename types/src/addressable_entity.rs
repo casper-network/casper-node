@@ -234,14 +234,14 @@ impl Display for FromStrError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             FromStrError::InvalidPrefix => write!(f, "invalid prefix"),
-            FromStrError::Hex(error) => write!(f, "decode from hex: {}", error),
-            FromStrError::Hash(error) => write!(f, "hash from string error: {}", error),
-            FromStrError::URef(error) => write!(f, "uref from string error: {:?}", error),
+            FromStrError::Hex(error) => write!(f, "decode from hex: {error}"),
+            FromStrError::Hash(error) => write!(f, "hash from string error: {error}"),
+            FromStrError::URef(error) => write!(f, "uref from string error: {error:?}"),
             FromStrError::Account(error) => {
-                write!(f, "account hash from string error: {:?}", error)
+                write!(f, "account hash from string error: {error:?}")
             }
             FromStrError::BytesRepr(error) => {
-                write!(f, "bytesrepr error: {:?}", error)
+                write!(f, "bytesrepr error: {error:?}")
             }
         }
     }
@@ -712,13 +712,13 @@ impl Display for EntityKind {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             EntityKind::System(system_entity) => {
-                write!(f, "system-entity-kind({})", system_entity)
+                write!(f, "system-entity-kind({system_entity})")
             }
             EntityKind::Account(account_hash) => {
-                write!(f, "account-entity-kind({})", account_hash)
+                write!(f, "account-entity-kind({account_hash})")
             }
             EntityKind::SmartContract(transaction_runtime) => {
-                write!(f, "smart-contract-entity-kind({})", transaction_runtime)
+                write!(f, "smart-contract-entity-kind({transaction_runtime})")
             }
         }
     }
@@ -1051,7 +1051,7 @@ impl NamedKeyAddr {
 
     /// Returns the formatted String representation of the [`NamedKeyAddr`].
     pub fn to_formatted_string(&self) -> String {
-        format!("{}", self)
+        format!("{self}")
     }
 
     /// Constructs a [`NamedKeyAddr`] from a formatted string.
