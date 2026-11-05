@@ -21,7 +21,7 @@ use std::{
     error::Error as StdError,
     fmt::Display,
     io,
-    io::{ErrorKind},
+    io::ErrorKind,
     net::SocketAddr,
     pin::Pin,
     sync::{
