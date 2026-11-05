@@ -291,7 +291,15 @@ max_concurrent_incoming_connections = 300
 # note: This behavior is only trigged when then node has reached its max concurrent count and cannot accept any new incoming connections.
 # note: Currently, the 'nodisconnect'  is the default setting and does not attempt any disconnections.
 disconnection_policy = 'nodisconnect'
+# Pings from each peer are counted and compared to a threshold to protect against spamming.
+# The count gets reset periodically, determined by the value of this setting
 ping_reset_duration = '120 seconds'
+# To protect against backpressure exhaustion, the node will drop connection if a peer
+# does not read a buffered message in an amount of time determined by this setting.
+send_timeout = '1 seconds'
+# As part of rate limiting, the node restricts outbound messages to the following number per connection,
+# and will drop the connection if the current count is exceeded
+max_message_limit = 100
 
 # Identity of a node
 #
