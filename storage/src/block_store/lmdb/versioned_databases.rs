@@ -1,6 +1,6 @@
 use datasize::DataSize;
 use lmdb::{
-    Cursor, Database, DatabaseFlags, Environment, RwCursor, RwTransaction,
+    Cursor, Database, DatabaseFlags, Environment, RoTransaction, RwTransaction,
     Transaction as LmdbTransaction,
 };
 use serde::de::DeserializeOwned;
@@ -248,50 +248,45 @@ where
         }
     }
 
-    /// Iterates every row in the current database, deserializing the value and calling `f` with the
-    /// cursor and the parsed value.
-    pub(super) fn for_each_value_in_current<'a, F>(
+    /// Iterates the rows of the current database whose key starts with `key_prefix`, deserializing
+    /// each value and calling `f` with it.
+    ///
+    /// Scanning every prefix visits every row exactly once, so separate threads can each scan
+    /// different prefixes under their own read-only transaction.
+    pub(super) fn for_each_value_in_current_with_key_prefix<F>(
         &self,
-        txn: &'a mut RwTransaction,
+        txn: &RoTransaction,
+        key_prefix: u8,
         f: &mut F,
     ) -> Result<(), BlockStoreError>
     where
-        F: FnMut(&mut RwCursor<'a>, V) -> Result<(), BlockStoreError>,
+        F: FnMut(V) -> Result<(), BlockStoreError>,
     {
-        let mut cursor = txn
-            .open_rw_cursor(self.current)
-            .map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
-        for row in cursor.iter() {
-            let (_, raw_val) =
-                row.map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
+        for_each_raw_value_with_key_prefix(txn, self.current, key_prefix, |raw_val| {
             let value: V = lmdb_ext::deserialize_bytesrepr(raw_val)
                 .map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
-            f(&mut cursor, value)?;
-        }
-        Ok(())
+            f(value)
+        })
     }
 
-    /// Iterates every row in the legacy database, deserializing the value and calling `f` with the
-    /// cursor and the parsed value.
-    pub(super) fn for_each_value_in_legacy<'a, F>(
+    /// Iterates the rows of the legacy database whose key starts with `key_prefix`, deserializing
+    /// each value and calling `f` with it.
+    ///
+    /// See [`Self::for_each_value_in_current_with_key_prefix`].
+    pub(super) fn for_each_value_in_legacy_with_key_prefix<F>(
         &self,
-        txn: &'a mut RwTransaction,
+        txn: &RoTransaction,
+        key_prefix: u8,
         f: &mut F,
     ) -> Result<(), BlockStoreError>
     where
-        F: FnMut(&mut RwCursor<'a>, V) -> Result<(), BlockStoreError>,
+        F: FnMut(V) -> Result<(), BlockStoreError>,
     {
-        let mut cursor = txn
-            .open_rw_cursor(self.legacy)
-            .map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
-        for row in cursor.iter() {
-            let (_, raw_val) =
-                row.map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
+        for_each_raw_value_with_key_prefix(txn, self.legacy, key_prefix, |raw_val| {
             let value: V::Legacy = lmdb_ext::deserialize(raw_val)
                 .map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
-            f(&mut cursor, value.into())?;
-        }
-        Ok(())
+            f(value.into())
+        })
     }
 
     /// Writes to the `legacy` database.
@@ -311,10 +306,32 @@ where
     }
 }
 
+/// Calls `f` with the raw value of every row in `db` whose key starts with `key_prefix`.
+fn for_each_raw_value_with_key_prefix<F>(
+    txn: &RoTransaction,
+    db: Database,
+    key_prefix: u8,
+    mut f: F,
+) -> Result<(), BlockStoreError>
+where
+    F: FnMut(&[u8]) -> Result<(), BlockStoreError>,
+{
+    let mut cursor = txn
+        .open_ro_cursor(db)
+        .map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
+    for row in cursor.iter_from([key_prefix]) {
+        let (key, raw_val) = row.map_err(|err| BlockStoreError::InternalStorage(Box::new(err)))?;
+        if key.first() != Some(&key_prefix) {
+            break;
+        }
+        f(raw_val)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::block_store::lmdb::lmdb_block_store::new_environment;
-    use lmdb::WriteFlags;
     use std::collections::HashMap;
 
     use tempfile::TempDir;
@@ -500,11 +517,28 @@ mod tests {
     }
 
     #[test]
-    fn should_iterate_current() {
+    fn should_visit_every_row_once_across_all_key_prefixes() {
         let fixture = Fixture::new();
 
-        // Store all random transactions.
+        // An empty database has nothing to visit, including at the first and last prefixes.
+        let txn = fixture.env.begin_ro_txn().unwrap();
+        for prefix in [u8::MIN, u8::MAX] {
+            let mut visitor = |_: Transaction| panic!("should never get called");
+            fixture
+                .dbs
+                .for_each_value_in_current_with_key_prefix(&txn, prefix, &mut visitor)
+                .unwrap();
+            fixture
+                .dbs
+                .for_each_value_in_legacy_with_key_prefix(&txn, prefix, &mut visitor)
+                .unwrap();
+        }
+        drop(txn);
+
         let mut txn = fixture.env.begin_rw_txn().unwrap();
+        for (deploy_hash, deploy) in fixture.legacy_transactions.iter() {
+            assert!(fixture.dbs.put_legacy(&mut txn, deploy_hash, deploy, true));
+        }
         for (transaction_hash, transaction) in fixture.random_transactions.iter() {
             assert!(fixture
                 .dbs
@@ -513,87 +547,45 @@ mod tests {
         }
         txn.commit().unwrap();
 
-        // Iterate `current`, deleting each cursor entry and gathering the visited values in a map.
-        let mut txn = fixture.env.begin_rw_txn().unwrap();
-        let mut visited = HashMap::new();
-        let mut visitor = |cursor: &mut RwCursor, transaction: Transaction| {
-            cursor.del(WriteFlags::empty()).unwrap();
-            let _ = visited.insert(transaction.hash(), transaction);
-            Ok(())
-        };
-        fixture
-            .dbs
-            .for_each_value_in_current(&mut txn, &mut visitor)
-            .unwrap();
-        txn.commit().unwrap();
-
-        // Ensure all values were visited and the DB doesn't contain them any more.
-        assert_eq!(visited, fixture.random_transactions);
         let txn = fixture.env.begin_ro_txn().unwrap();
-        for transaction_hash in fixture.random_transactions.keys() {
-            assert!(!fixture.dbs.exists(&txn, transaction_hash).unwrap());
+        let mut visited_current = vec![];
+        let mut visited_legacy = vec![];
+        for prefix in u8::MIN..=u8::MAX {
+            fixture
+                .dbs
+                .for_each_value_in_current_with_key_prefix(&txn, prefix, &mut |transaction| {
+                    visited_current.push(transaction);
+                    Ok(())
+                })
+                .unwrap();
+            fixture
+                .dbs
+                .for_each_value_in_legacy_with_key_prefix(&txn, prefix, &mut |transaction| {
+                    visited_legacy.push(transaction);
+                    Ok(())
+                })
+                .unwrap();
         }
 
-        // Ensure a second run is a no-op.
-        let mut visitor = |_cursor: &mut RwCursor, _transaction: Transaction| {
-            panic!("should never get called");
-        };
-        let mut txn = fixture.env.begin_rw_txn().unwrap();
-        fixture
-            .dbs
-            .for_each_value_in_current(&mut txn, &mut visitor)
-            .unwrap();
-    }
-
-    #[test]
-    fn should_iterate_legacy() {
-        let fixture = Fixture::new();
-
-        // Store all legacy transactions.
-        let mut txn = fixture.env.begin_rw_txn().unwrap();
-        for (deploy_hash, deploy) in fixture.legacy_transactions.iter() {
-            assert!(fixture.dbs.put_legacy(&mut txn, deploy_hash, deploy, true));
+        assert_eq!(visited_current.len(), fixture.random_transactions.len());
+        assert_eq!(visited_legacy.len(), fixture.legacy_transactions.len());
+        for transaction in visited_current {
+            assert_eq!(
+                fixture.random_transactions.get(&transaction.hash()),
+                Some(&transaction)
+            );
         }
-        txn.commit().unwrap();
-
-        // Iterate `legacy`, deleting each cursor entry and gathering the visited values in a map.
-        let mut txn = fixture.env.begin_rw_txn().unwrap();
-        let mut visited = HashMap::new();
-        let mut visitor = |cursor: &mut RwCursor, transaction: Transaction| {
-            cursor.del(WriteFlags::empty()).unwrap();
+        for transaction in visited_legacy {
             match transaction {
                 Transaction::Deploy(deploy) => {
-                    let _ = visited.insert(*deploy.hash(), deploy);
+                    assert_eq!(
+                        fixture.legacy_transactions.get(deploy.hash()),
+                        Some(&deploy)
+                    );
                 }
                 Transaction::V1(_) => unreachable!(),
             }
-            Ok(())
-        };
-        fixture
-            .dbs
-            .for_each_value_in_legacy(&mut txn, &mut visitor)
-            .unwrap();
-        txn.commit().unwrap();
-
-        // Ensure all values were visited and the DB doesn't contain them any more.
-        assert_eq!(visited, fixture.legacy_transactions);
-        let txn = fixture.env.begin_ro_txn().unwrap();
-        for deploy_hash in fixture.legacy_transactions.keys() {
-            assert!(!fixture
-                .dbs
-                .exists(&txn, &TransactionHash::from(*deploy_hash))
-                .unwrap());
         }
-
-        // Ensure a second run is a no-op.
-        let mut visitor = |_cursor: &mut RwCursor, _transaction: Transaction| {
-            panic!("should never get called");
-        };
-        let mut txn = fixture.env.begin_rw_txn().unwrap();
-        fixture
-            .dbs
-            .for_each_value_in_legacy(&mut txn, &mut visitor)
-            .unwrap();
     }
 
     #[test]
