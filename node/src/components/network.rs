@@ -123,7 +123,7 @@ use casper_types::{EraId, PublicKey, SecretKey};
 #[cfg(test)]
 use futures::{future::BoxFuture, FutureExt};
 use num_rational::Ratio;
-use tokio::sync::{mpsc::UnboundedSender, OwnedSemaphorePermit};
+use tokio::sync::{mpsc::Sender, OwnedSemaphorePermit};
 
 const COMPONENT_NAME: &str = "network";
 
@@ -156,7 +156,7 @@ const PING_RETRIES: u16 = 5;
 #[derive(Clone, DataSize, Debug)]
 pub(crate) struct OutgoingHandle<P> {
     #[data_size(skip)] // Unfortunately, there is no way to inspect an `UnboundedSender`.
-    sender: UnboundedSender<MessageQueueItem<P>>,
+    sender: Sender<MessageQueueItem<P>>,
     peer_addr: SocketAddr,
 }
 
@@ -514,7 +514,7 @@ where
                 error!(kind=%msg.classify(), node_id=%dest, "sending unsafe message to syncing node");
             }
 
-            if let Err(msg) = connection.sender.send((msg, opt_responder)) {
+            if let Err(msg) = connection.sender.try_send((msg, opt_responder)) {
                 // We lost the connection, but that fact has not reached us yet.
                 warn!(our_id=%self.context.our_id(), %dest, ?msg, "dropped outgoing message, lost connection");
             } else {
@@ -786,7 +786,7 @@ where
             } => {
                 info!("new outgoing connection established");
 
-                let (sender, receiver) = mpsc::unbounded_channel();
+                let (sender, receiver) = mpsc::channel(100);
                 let handle = OutgoingHandle { sender, peer_addr };
 
                 let request = self
