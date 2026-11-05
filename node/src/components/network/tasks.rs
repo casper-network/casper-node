@@ -21,7 +21,7 @@ use std::{
     error::Error as StdError,
     fmt::Display,
     io,
-    io::ErrorKind,
+    io::{ErrorKind},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -30,7 +30,6 @@ use std::{
     },
     time::Duration,
 };
-use std::io::Error;
 use tokio::{
     net::TcpStream,
     sync::{mpsc::Receiver, watch, OwnedSemaphorePermit, Semaphore},
@@ -893,6 +892,7 @@ pub(super) async fn message_sender<P>(
     mut sink: SplitSink<FullTransport<P>, Arc<Message<P>>>,
     limiter: LimiterHandle,
     counter: IntGauge,
+    send_timeout: Duration,
 ) where
     P: Payload,
 {
@@ -912,45 +912,24 @@ pub(super) async fn message_sender<P>(
         limiter.request_allowance(estimated_wire_size).await;
 
         let mut disconnect: Option<String> = None;
-        match tokio::time::timeout(Duration::from_secs(1), sink.send(message)).await {
-            Ok(Ok(())) => {},
+        match tokio::time::timeout(send_timeout, sink.send(message)).await {
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                disconnect = Some(
-                    format!("FOO {:?}", err)
-                );
-                // To ensure, metrics are up to date, we close the queue and drain it.
-                queue.close();
-                info!("FOO Draining");
-                while queue.recv().await.is_some() {
-                    counter.dec();
-                }
+                disconnect = Some(format!("{:?}", err));
             }
             Err(elapsed) => {
-                disconnect = Some(
-                    format!("FOO {:?}", elapsed)
-                );
-                // To ensure, metrics are up to date, we close the queue and drain it.
-                queue.close();
-                while queue.recv().await.is_some() {
-                    info!("FOO Draining");
-                    counter.dec();
-                }
+                disconnect = Some(format!("{:?}", elapsed));
             }
         }
         if let Some(auto_closing_responder) = opt_responder {
             // Since someone is interested in the message, flush the socket to ensure it was sent.
-            match tokio::time::timeout(Duration::from_secs(1), sink.flush()).await {
+            match tokio::time::timeout(send_timeout, sink.flush()).await {
                 Ok(Ok(_)) => {
                     auto_closing_responder.respond(()).await;
                 }
-                Ok(Err(flush_err)) => {
-                    disconnect = Some(format!("FOO {:?}", flush_err))
-                }
-                Err(elapsed) => {
-                    disconnect = Some(format!("FOO {:?}", elapsed))
-                }
+                Ok(Err(flush_err)) => disconnect = Some(format!("{:?}", flush_err)),
+                Err(elapsed) => disconnect = Some(format!("{:?}", elapsed)),
             }
-
         }
         // We simply error-out if the sink fails, it means that our connection broke.
         if let Some(err_msg) = disconnect {

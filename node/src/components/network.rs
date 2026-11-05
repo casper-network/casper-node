@@ -786,7 +786,7 @@ where
             } => {
                 info!("new outgoing connection established");
 
-                let (sender, receiver) = mpsc::channel(100);
+                let (sender, receiver) = mpsc::channel(self.cfg.max_message_limit);
                 let handle = OutgoingHandle { sender, peer_addr };
 
                 let request = self
@@ -810,6 +810,7 @@ where
                     self.connection_completed(peer_id);
                     self.update_syncing_nodes_set(peer_id, is_syncing);
                 }
+                let send_timeout = Duration::from_millis(self.cfg.send_timeout.millis());
                 effects.extend(
                     tasks::message_sender(
                         receiver,
@@ -817,6 +818,7 @@ where
                         self.outgoing_limiter
                             .create_handle(peer_id, peer_consensus_public_key),
                         self.net_metrics.queued_messages.clone(),
+                        send_timeout,
                     )
                     .instrument(span)
                     .event(move |_| Event::OutgoingDropped {

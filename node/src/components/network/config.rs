@@ -33,6 +33,10 @@ const DEFAULT_HANDSHAKE_TIMEOUT: TimeDiff = TimeDiff::from_seconds(20);
 
 const DEFAULT_PING_RESET_DURATION: TimeDiff = TimeDiff::from_millis(20);
 
+const DEFAULT_SEND_TIMEOUT: TimeDiff = TimeDiff::from_seconds(1);
+
+const DEFAULT_MAX_MESSAGE_LIMIT: usize = 100;
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -58,6 +62,8 @@ impl Default for Config {
             max_concurrent_incoming_connections: 300,
             disconnection_policy: DisconnectionPolicy::Disconnect,
             ping_reset_duration: DEFAULT_PING_RESET_DURATION,
+            send_timeout: DEFAULT_SEND_TIMEOUT,
+            max_message_limit: DEFAULT_MAX_MESSAGE_LIMIT,
         }
     }
 }
@@ -150,6 +156,12 @@ pub struct Config {
     /// an invalid ping. This is to prevent honest connections from accruing too many
     /// invalid pings over the lifetime of the connection.
     pub ping_reset_duration: TimeDiff,
+    /// The amount of time an outgoing connection will wait for the outbound message
+    /// to be read by the receiver of the network message.
+    pub send_timeout: TimeDiff,
+    /// The maximum amount of messages that can be enqueued on an outbound
+    /// connection
+    pub max_message_limit: usize,
 }
 
 #[cfg(test)]

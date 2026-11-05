@@ -291,7 +291,16 @@ max_concurrent_incoming_connections = 300
 # note: This behavior is only trigged when then node has reached its max concurrent count and cannot accept any new incoming connections.
 # note: Currently, the 'nodisconnect'  is the default setting and does not attempt any disconnections.
 disconnection_policy = 'nodisconnect'
+# The amount of time after which the invalid ping counter is reset upon receiving
+# an invalid ping. This is to prevent honest connections from accruing too many
+# invalid pings over the lifetime of the connection.
 ping_reset_duration = '120 seconds'
+# The amount of time an outgoing connection will wait for the outbound message
+# to be read by the receiver of the network message.
+send_timeout = '1 seconds'
+# The maximum amount of messages that can be enqueued on an outbound
+# connection
+max_message_limit = 100
 
 # Identity of a node
 #
