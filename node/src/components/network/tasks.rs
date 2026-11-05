@@ -755,7 +755,6 @@ where
                             }
 
                             if invalid_message_count >= config.health.pong_limit {
-                                info!("ping limit tripped");
                                 effect_builder
                                     .announce_block_peer_with_justification(
                                         peer_id,
