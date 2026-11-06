@@ -40,7 +40,8 @@ const INDEXING_WORKER_COUNT: usize = 8;
 /// The number of blocks a worker sends to the index-building thread at a time.
 const INDEXING_BATCH_SIZE: usize = 1024;
 
-/// The number of distinct first bytes of a block hash. Each one is a separate unit of scanning work.
+/// The number of distinct first bytes of a block hash. Each one is a separate unit of scanning
+/// work.
 const KEY_PREFIX_COUNT: usize = 256;
 
 const _: () = assert!(INDEXING_WORKER_COUNT as u32 <= MAX_TRANSACTIONS);
