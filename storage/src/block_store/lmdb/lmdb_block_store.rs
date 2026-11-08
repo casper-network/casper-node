@@ -34,9 +34,9 @@ use lmdb::{
 /// Filename for the LMDB database created by the Storage component.
 const STORAGE_DB_FILENAME: &str = "storage.lmdb";
 
-/// We can set this very low, as there is only a single reader/writer accessing the component at any
-/// one time.
-const MAX_TRANSACTIONS: u32 = 5;
+/// Maximum number of concurrent read-only transactions (LMDB reader slots). Sized to allow multiple
+/// threads to read the block store in parallel.
+pub(super) const MAX_TRANSACTIONS: u32 = 16;
 
 /// Maximum number of allowed dbs.
 const MAX_DB_COUNT: u32 = 17;
