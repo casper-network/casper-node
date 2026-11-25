@@ -65,6 +65,13 @@ pub fn validate_chainspec(chainspec: &Chainspec) -> bool {
         return false;
     }
 
+    if !validate_evm_transaction_ttl(
+        chainspec.evm_config.transaction_ttl,
+        chainspec.transaction_config.max_ttl,
+    ) {
+        return false;
+    }
+
     if chainspec.core_config.consensus_protocol == ConsensusProtocolName::Highway {
         if chainspec.core_config.minimum_block_time > chainspec.highway_config.maximum_round_length
         {
@@ -103,6 +110,26 @@ pub fn validate_chainspec(chainspec: &Chainspec) -> bool {
             &chainspec.evm_config,
             &chainspec.transaction_config.transaction_v1_config,
         )
+}
+
+/// Checks that the EVM transaction TTL is non-zero and doesn't exceed the maximum transaction TTL.
+pub(crate) fn validate_evm_transaction_ttl(
+    evm_transaction_ttl: TimeDiff,
+    max_ttl: TimeDiff,
+) -> bool {
+    if evm_transaction_ttl == TimeDiff::ZERO {
+        error!("EVM transaction TTL must be greater than zero");
+        return false;
+    }
+    if evm_transaction_ttl > max_ttl {
+        error!(
+            %evm_transaction_ttl,
+            %max_ttl,
+            "EVM transaction TTL must not exceed the maximum transaction TTL",
+        );
+        return false;
+    }
+    true
 }
 
 /// Checks that every preinstall address occurs once.
@@ -918,6 +945,23 @@ mod tests {
         fail_validation_with_lane_id(MINT_LANE_ID);
         fail_validation_with_lane_id(AUCTION_LANE_ID);
         fail_validation_with_lane_id(INSTALL_UPGRADE_LANE_ID);
+    }
+
+    #[test]
+    fn should_validate_evm_transaction_ttl_against_max_ttl() {
+        let (mut chainspec, _) = <(Chainspec, ChainspecRawBytes)>::from_resources("local");
+        let max_ttl = chainspec.transaction_config.max_ttl;
+        assert!(chainspec.evm_config.transaction_ttl <= max_ttl);
+        assert!(validate_chainspec(&chainspec));
+
+        chainspec.evm_config.transaction_ttl = max_ttl;
+        assert!(validate_chainspec(&chainspec));
+
+        chainspec.evm_config.transaction_ttl = max_ttl + TimeDiff::from_millis(1);
+        assert!(!validate_chainspec(&chainspec));
+
+        chainspec.evm_config.transaction_ttl = TimeDiff::ZERO;
+        assert!(!validate_chainspec(&chainspec));
     }
 
     #[test]

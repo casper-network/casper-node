@@ -334,6 +334,7 @@ pub(super) async fn exec_and_check_next<REv>(
     let BlockAndExecutionArtifacts {
         block,
         approvals_hashes,
+        block_extensions,
         execution_artifacts,
         step_outcome: maybe_step_outcome,
     } = match run_intensive_task(task).await {
@@ -419,7 +420,12 @@ pub(super) async fn exec_and_check_next<REv>(
             "Storing block after execution"
         );
         effect_builder
-            .put_executed_block_to_storage(Arc::clone(&block), approvals_hashes, artifacts_map)
+            .put_executed_block_to_storage(
+                Arc::clone(&block),
+                approvals_hashes,
+                block_extensions,
+                artifacts_map,
+            )
             .await;
     } else {
         debug!(
@@ -429,6 +435,9 @@ pub(super) async fn exec_and_check_next<REv>(
         );
         effect_builder
             .put_approvals_hashes_to_storage(approvals_hashes)
+            .await;
+        effect_builder
+            .put_block_extensions_to_storage(block_extensions)
             .await;
         effect_builder
             .put_execution_artifacts_to_storage(

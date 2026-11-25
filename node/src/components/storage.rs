@@ -43,7 +43,9 @@ mod utils;
 use casper_storage::block_store::{
     lmdb::{EraExecutionGap, LmdbBlockStore, SyncLeapLookup},
     types::{
-        ApprovalsHashes, BlockExecutionResults, BlockHashHeightAndEra, StateStore, StateStoreKey,
+        has_subjective_expiration, ApprovalsHashes, BlockExecutionResults, BlockExtensions,
+        BlockHashHeightAndEra, CanonicalExpirations, StateStore, StateStoreKey,
+        TransactionExtensions,
     },
 };
 
@@ -65,7 +67,7 @@ use casper_types::{
     execution::{ExecutionResult, ExecutionResultV1},
     Approval, ApprovalsHash, AvailableBlockRange, Block, BlockHash, BlockHeader, BlockSignatures,
     BlockSignaturesV1, BlockSignaturesV2, ChainNameDigest, DeployHash, EraId, EvmConfig,
-    FinalitySignature, ProtocolVersion, Transaction, TransactionConfig, TransactionHash,
+    FinalitySignature, ProtocolVersion, Timestamp, Transaction, TransactionConfig, TransactionHash,
     TransactionId, U512,
 };
 use datasize::DataSize;
@@ -87,9 +89,9 @@ use crate::{
     fatal,
     protocol::Message,
     types::{
-        BatchedTransaction, BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId,
-        BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap,
-        SyncLeapIdentifier, VariantMismatch,
+        subjective_ttl, BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId,
+        BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, Reservation,
+        SyncLeap, SyncLeapIdentifier, TransactionReservation, VariantMismatch,
     },
     utils::{display_error, WithDir},
 };
@@ -654,9 +656,12 @@ impl Storage {
                     fetch_response,
                 )?)
             }
-            NetRequest::BlockExecutionResults(ref serialized_id) => {
-                let item_id = decode_item_id::<BlockExecutionResultsOrChunk>(serialized_id)?;
-                let opt_item = self.read_block_execution_results_or_chunk(&item_id)?;
+            NetRequest::BlockExtensions(ref serialized_id) => {
+                let item_id = decode_item_id::<BlockExtensions>(serialized_id)?;
+                let opt_item = self
+                    .block_store
+                    .read_block_extensions(item_id)
+                    .map_err(FatalStorageError::from)?;
                 let fetch_response = FetchResponse::from_opt(item_id, opt_item);
 
                 Ok(self.update_pool_and_send(
@@ -666,10 +671,10 @@ impl Storage {
                     fetch_response,
                 )?)
             }
-            NetRequest::BatchedTransaction(ref serialized_id) => {
-                let id = decode_item_id::<BatchedTransaction>(serialized_id)?;
-                let opt_item = self.get_transaction_by_id(id)?.map(BatchedTransaction::new);
-                let fetch_response = FetchResponse::from_opt(id, opt_item);
+            NetRequest::BlockExecutionResults(ref serialized_id) => {
+                let item_id = decode_item_id::<BlockExecutionResultsOrChunk>(serialized_id)?;
+                let opt_item = self.read_block_execution_results_or_chunk(&item_id)?;
+                let fetch_response = FetchResponse::from_opt(item_id, opt_item);
 
                 Ok(self.update_pool_and_send(
                     effect_builder,
@@ -700,6 +705,43 @@ impl Storage {
             } => {
                 self.block_store.put_approvals_hashes(&approvals_hashes)?;
                 responder.respond(true).ignore()
+            }
+            StorageRequest::PutBlockExtensions {
+                block_extensions,
+                responder,
+            } => {
+                self.block_store.put_block_extensions(&block_extensions)?;
+                responder.respond(true).ignore()
+            }
+            StorageRequest::RecordSubjectiveExpirationIfUnknown {
+                transaction_hash,
+                timestamp,
+                responder,
+            } => {
+                let maybe_recorded =
+                    self.record_subjective_expiration_if_unknown(transaction_hash, timestamp)?;
+                responder
+                    .respond(maybe_recorded.map(|recorded| recorded.subjective_expiration_data()))
+                    .ignore()
+            }
+            StorageRequest::GetSubjectiveExpirationData {
+                transaction_hash,
+                responder,
+            } => {
+                let maybe_subjective_expiration_data = self
+                    .block_store
+                    .read_transaction_extensions(transaction_hash)?
+                    .map(|transaction_extensions| {
+                        transaction_extensions.subjective_expiration_data()
+                    });
+                responder.respond(maybe_subjective_expiration_data).ignore()
+            }
+            StorageRequest::GetBlockExtensions {
+                block_hash,
+                responder,
+            } => {
+                let maybe_item = self.block_store.read_block_extensions(block_hash)?;
+                responder.respond(maybe_item).ignore()
             }
             StorageRequest::GetBlock {
                 block_hash,
@@ -760,10 +802,25 @@ impl Storage {
                 .ignore(),
             StorageRequest::PutTransaction {
                 transaction,
+                record_receipt,
                 responder,
-            } => responder
-                .respond(self.block_store.put_transaction(&transaction)?)
-                .ignore(),
+            } => {
+                // A transaction fetched because a block refers to it is stored without a record,
+                // which the block's timestamp for it then provides; until then, receiving it
+                // records now.
+                let maybe_receipt = if record_receipt {
+                    subjective_ttl(&self.evm_config, &transaction.hash())
+                        .map(|ttl| TransactionExtensions::new(Timestamp::now(), ttl))
+                } else {
+                    None
+                };
+                responder
+                    .respond(
+                        self.block_store
+                            .put_transaction_with_receipt(&transaction, maybe_receipt)?,
+                    )
+                    .ignore()
+            }
             StorageRequest::GetTransactions {
                 transaction_hashes,
                 responder,
@@ -772,6 +829,12 @@ impl Storage {
                     self.block_store
                         .read_transactions_with_finalized_approvals(transaction_hashes)?,
                 )
+                .ignore(),
+            StorageRequest::GetTransactionReservations {
+                transaction_hashes,
+                responder,
+            } => responder
+                .respond(self.get_transaction_reservations(&transaction_hashes)?)
                 .ignore(),
             StorageRequest::GetLegacyDeploy {
                 deploy_hash,
@@ -787,15 +850,6 @@ impl Storage {
                 .respond(
                     self.block_store
                         .read_transaction_matching_id(transaction_id)?,
-                )
-                .ignore(),
-            StorageRequest::GetTransactionsById {
-                transaction_ids,
-                responder,
-            } => responder
-                .respond(
-                    self.block_store
-                        .read_transactions_matching_ids(transaction_ids)?,
                 )
                 .ignore(),
             StorageRequest::GetTransactionAndExecutionInfo {
@@ -959,6 +1013,7 @@ impl Storage {
             StorageRequest::PutExecutedBlock {
                 block,
                 approvals_hashes,
+                block_extensions,
                 execution_results,
                 responder,
             } => {
@@ -967,6 +1022,7 @@ impl Storage {
                     .respond(self.put_executed_block(
                         &block,
                         &approvals_hashes,
+                        &block_extensions,
                         execution_results,
                     )?)
                     .ignore()
@@ -1036,10 +1092,49 @@ impl Storage {
             .map_err(FatalStorageError::from)
     }
 
+    fn get_transaction_reservations(
+        &self,
+        transaction_hashes: &[TransactionHash],
+    ) -> Result<Vec<TransactionReservation>, FatalStorageError> {
+        let mut reservations = vec![];
+        for transaction_hash in transaction_hashes {
+            let Some(transaction) = self.block_store.read_transaction(*transaction_hash)? else {
+                continue;
+            };
+            if let Some(reservation) = Reservation::of_transaction(&transaction) {
+                reservations.push(TransactionReservation {
+                    transaction_hash: *transaction_hash,
+                    reservation,
+                });
+            }
+        }
+        Ok(reservations)
+    }
+
+    /// Records `timestamp` as when this node first learned about a transaction with a subjective
+    /// expiration, unless it already has a record of the transaction.
+    ///
+    /// Returns the record, or `None` if the transaction has no subjective expiration.
+    fn record_subjective_expiration_if_unknown(
+        &mut self,
+        transaction_hash: TransactionHash,
+        timestamp: Timestamp,
+    ) -> Result<Option<TransactionExtensions>, FatalStorageError> {
+        let Some(ttl) = subjective_ttl(&self.evm_config, &transaction_hash) else {
+            return Ok(None);
+        };
+        let recorded = self.block_store.record_transaction_extensions_if_unknown(
+            transaction_hash,
+            TransactionExtensions::new(timestamp, ttl),
+        )?;
+        Ok(Some(recorded))
+    }
+
     pub(crate) fn put_executed_block(
         &mut self,
         block: &Block,
         approvals_hashes: &ApprovalsHashes,
+        block_extensions: &BlockExtensions,
         execution_results: HashMap<TransactionHash, ExecutionResult>,
     ) -> Result<bool, FatalStorageError> {
         let era_id = block.era_id();
@@ -1050,8 +1145,12 @@ impl Storage {
             &execution_results,
         );
 
-        self.block_store
-            .put_executed_block(block, approvals_hashes, execution_results)?;
+        self.block_store.put_executed_block(
+            block,
+            approvals_hashes,
+            block_extensions,
+            execution_results,
+        )?;
 
         debug!("Utilization for block is {utilization}");
 
@@ -1141,7 +1240,7 @@ impl Storage {
         &self,
         block_hash: &BlockHash,
     ) -> Result<Option<ExecutableBlock>, FatalStorageError> {
-        let Some((block, transactions, approvals_hashes)) =
+        let Some((block, transactions, approvals_hashes, maybe_block_extensions)) =
             self.block_store.read_block_for_execution(*block_hash)?
         else {
             error!(%block_hash, "unable to make executable block");
@@ -1177,7 +1276,27 @@ impl Storage {
             }
         }
 
-        let executable_block = ExecutableBlock::from_block_and_transactions(block, transactions);
+        // The block's transactions with a subjective expiration are executed with the timestamps
+        // and TTLs they were included with, recorded in its extensions.
+        let has_subjective_expirations = transactions
+            .iter()
+            .any(|transaction| has_subjective_expiration(&transaction.hash()));
+        let canonical_expirations = match maybe_block_extensions {
+            Some(block_extensions) => block_extensions.canonical_expirations().clone(),
+            None if has_subjective_expirations => {
+                error!(
+                    %block_hash,
+                    "Storage: missing block extensions of block with canonical expirations"
+                );
+                return Ok(None);
+            }
+            None => CanonicalExpirations::new(),
+        };
+        let executable_block = ExecutableBlock::from_block_and_transactions(
+            block,
+            transactions,
+            canonical_expirations,
+        );
         info!(%block_hash, "Storage: created {}", executable_block);
         Ok(Some(executable_block))
     }
@@ -1694,6 +1813,52 @@ impl Storage {
     ) -> Option<Transaction> {
         self.block_store
             .read_transaction(transaction_hash)
+            .expect("could not retrieve value from storage")
+    }
+
+    /// Returns the block which includes the given transaction, if stored.
+    #[cfg(test)]
+    pub(crate) fn read_block_including_transaction(
+        &self,
+        transaction_hash: TransactionHash,
+    ) -> Option<Block> {
+        let execution_info = self
+            .block_store
+            .read_execution_info(transaction_hash)
+            .expect("could not retrieve value from storage")?;
+        self.read_block_by_hash(execution_info.block_hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_approvals_hashes_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Option<ApprovalsHashes> {
+        self.block_store
+            .read_approvals_hashes_by_hash(block_hash)
+            .expect("could not retrieve value from storage")
+    }
+
+    /// Returns the timestamp and TTL this node records for the given transaction with a subjective
+    /// expiration.
+    #[cfg(test)]
+    pub(crate) fn read_subjective_expiration_data(
+        &self,
+        transaction_hash: TransactionHash,
+    ) -> Option<(Timestamp, casper_types::TimeDiff)> {
+        self.block_store
+            .read_transaction_extensions(transaction_hash)
+            .expect("could not retrieve value from storage")
+            .map(|transaction_extensions| transaction_extensions.subjective_expiration_data())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_block_extensions_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Option<BlockExtensions> {
+        self.block_store
+            .read_block_extensions(block_hash)
             .expect("could not retrieve value from storage")
     }
 

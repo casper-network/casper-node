@@ -13,7 +13,9 @@ use derive_more::From;
 use num_rational::Ratio;
 use rand::{seq::IteratorRandom, Rng};
 
-use casper_storage::data_access_layer::ExecutionResultsChecksumResult;
+use casper_storage::{
+    block_store::types::BlockExtensions, data_access_layer::ExecutionResultsChecksumResult,
+};
 use casper_types::{
     global_state::TrieMerkleProof, testing::TestRng, AccessRights, BlockV2, CLValue,
     ChainNameDigest, Chainspec, Deploy, Digest, EraId, FinalitySignatureV2, Key,
@@ -53,6 +55,7 @@ enum MockReactorEvent {
     BlockExecutionResultsOrChunkFetcherRequest(FetcherRequest<BlockExecutionResultsOrChunk>),
     SyncLeapFetcherRequest(#[allow(dead_code)] FetcherRequest<SyncLeap>),
     ApprovalsHashesFetcherRequest(FetcherRequest<ApprovalsHashes>),
+    BlockExtensionsFetcherRequest(FetcherRequest<BlockExtensions>),
     NetworkInfoRequest(NetworkInfoRequest),
     BlockAccumulatorRequest(BlockAccumulatorRequest),
     PeerBehaviorAnnouncement(#[allow(dead_code)] PeerBehaviorAnnouncement),
@@ -1724,6 +1727,148 @@ async fn fwd_registering_approvals_hashes_triggers_fetch_for_deploys() {
     }
 }
 
+/// An EVM transaction with a random input, so that each call yields a distinct hash.
+fn random_evm_transaction(rng: &mut TestRng) -> Transaction {
+    Transaction::Evm(Box::new(casper_types::EvmTransaction::new_unsigned_call(
+        1,
+        casper_types::evm::Address::new([1; 20]),
+        Some(casper_types::evm::Address::new([2; 20])),
+        casper_types::U256::zero(),
+        rng.gen::<[u8; 8]>().to_vec(),
+        21_000,
+        1,
+    )))
+}
+
+#[tokio::test]
+async fn fwd_fetches_block_extensions_before_approvals_hashes_for_evm_transactions() {
+    let mut rng = TestRng::new();
+    let mock_reactor = MockReactor::new();
+    let evm_transaction = random_evm_transaction(&mut rng);
+    let subjective_expiration_data = (Timestamp::from(1_000), TimeDiff::from_seconds(17));
+    let txns = [Transaction::random(&mut rng), evm_transaction.clone()];
+    let test_env = TestEnv::random(&mut rng).with_block(
+        TestBlockBuilder::new()
+            .era(1)
+            .transactions(txns.iter())
+            .build(&mut rng)
+            .into(),
+    );
+    let peers = test_env.peers();
+    let block = test_env.block();
+    let validator_matrix = test_env.gen_validator_matrix();
+    let chain_name_hash = validator_matrix.chain_name_hash();
+    let validators_secret_keys = test_env.validator_keys();
+    let mut block_synchronizer =
+        BlockSynchronizer::new_initialized(&mut rng, validator_matrix, Config::default());
+
+    assert!(block_synchronizer.register_block_by_hash(*block.hash(), false));
+    block_synchronizer.register_peers(*block.hash(), peers.clone());
+    let fwd_builder = block_synchronizer
+        .forward
+        .as_mut()
+        .expect("Forward builder should have been initialized");
+    assert!(fwd_builder
+        .register_block_header(block.clone_header(), None)
+        .is_ok());
+    fwd_builder.register_era_validator_weights(&block_synchronizer.validator_matrix);
+    register_multiple_signatures(
+        fwd_builder,
+        block,
+        validators_secret_keys
+            .iter()
+            .take(weak_finality_threshold(validators_secret_keys.len())),
+        chain_name_hash,
+    );
+    assert!(fwd_builder.register_block(block.clone(), None).is_ok());
+    assert!(fwd_builder.waiting_for_block_extensions());
+
+    // The canonical expirations of the EVM transactions are needed before their ids can be
+    // formed.
+    let effects = block_synchronizer.need_next(mock_reactor.effect_builder(), &mut rng);
+    assert_eq!(effects.len(), MAX_SIMULTANEOUS_PEERS as usize);
+    for event in mock_reactor.process_effects(effects).await {
+        assert_matches!(
+            event,
+            MockReactorEvent::BlockExtensionsFetcherRequest(FetcherRequest { id, peer, .. })
+                if peers.contains(&peer) && id == *block.hash()
+        );
+    }
+
+    let block_extensions = BlockExtensions::new(
+        *block.hash(),
+        iter::once((evm_transaction.hash(), subjective_expiration_data)).collect(),
+        dummy_merkle_proof(),
+    );
+    let effects = block_synchronizer.handle_event(
+        mock_reactor.effect_builder(),
+        &mut rng,
+        Event::BlockExtensionsFetched(Ok(FetchedData::FromPeer {
+            item: Box::new(block_extensions),
+            peer: peers[0],
+        })),
+    );
+    assert_eq!(effects.len(), MAX_SIMULTANEOUS_PEERS as usize);
+    for event in mock_reactor.process_effects(effects).await {
+        assert_matches!(
+            event,
+            MockReactorEvent::ApprovalsHashesFetcherRequest(FetcherRequest { id, peer, .. })
+                if peers.contains(&peer) && id == *block.hash()
+        );
+    }
+
+    let block_v2 = match block {
+        Block::V2(block_v2) => block_v2,
+        Block::V1(_) => unreachable!(),
+    };
+    let approvals_hashes = ApprovalsHashes::new(
+        *block.hash(),
+        block_v2
+            .all_transactions()
+            .map(|hash| {
+                txns.iter()
+                    .find(|txn| txn.hash() == *hash)
+                    .unwrap()
+                    .compute_approvals_hash()
+                    .unwrap()
+            })
+            .collect(),
+        dummy_merkle_proof(),
+    );
+    let effects = block_synchronizer.handle_event(
+        mock_reactor.effect_builder(),
+        &mut rng,
+        Event::ApprovalsHashesFetched(Ok(FetchedData::FromPeer {
+            item: Box::new(approvals_hashes),
+            peer: peers[0],
+        })),
+    );
+    assert_eq!(effects.len(), MAX_SIMULTANEOUS_PEERS as usize);
+    let first_needed = block_v2.all_transactions().next().unwrap();
+    let expected_id = txns
+        .iter()
+        .find(|txn| txn.hash() == *first_needed)
+        .unwrap()
+        .compute_id();
+    for event in mock_reactor.process_effects(effects).await {
+        assert_matches!(
+            event,
+            MockReactorEvent::TransactionFetcherRequest(FetcherRequest { id, peer, .. }) => {
+                assert!(peers.contains(&peer));
+                assert_eq!(id, expected_id);
+            }
+        );
+    }
+    // The block extensions have been applied, so the EVM transaction can be fetched.
+    let fwd_builder = block_synchronizer.forward.as_ref().unwrap();
+    assert_matches!(
+        fwd_builder.block_acquisition_state(),
+        BlockAcquisitionState::HaveApprovalsHashes(_, _, transactions) => {
+            assert!(!transactions.needs_block_extensions());
+        }
+    );
+}
+
 #[tokio::test]
 async fn fwd_have_block_body_without_deploys_and_strict_finality_transitions_state_machine() {
     let mut rng = TestRng::new();
@@ -1930,6 +2075,7 @@ async fn fwd_have_strict_finality_requests_enqueue_when_finalized_block_is_creat
         result: Some(ExecutableBlock::from_block_and_transactions(
             block.clone().try_into().expect("Expected a V2 block."),
             Vec::new(),
+            Default::default(),
         )),
     };
     let effects = block_synchronizer.handle_event(mock_reactor.effect_builder(), &mut rng, event);
@@ -2019,6 +2165,7 @@ async fn fwd_builder_status_is_executing_when_block_is_enqueued_for_execution() 
     fwd_builder.register_made_executable_block(ExecutableBlock::from_block_and_transactions(
         block.clone().try_into().expect("Expected a V2 block."),
         Vec::new(),
+        Default::default(),
     ));
     assert_matches!(
         fwd_builder.block_acquisition_state(),
@@ -2091,6 +2238,7 @@ async fn fwd_sync_is_finished_when_block_is_marked_as_executed() {
     fwd_builder.register_made_executable_block(ExecutableBlock::from_block_and_transactions(
         block.clone().try_into().expect("Expected a V2 block."),
         Vec::new(),
+        Default::default(),
     ));
     fwd_builder.register_block_execution_enqueued();
 

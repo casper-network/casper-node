@@ -120,7 +120,7 @@ use casper_binary_port::{
 use casper_storage::{
     block_store::{
         lmdb::{ExecutionResultWithTransactionHeader, TransactionWithApprovals},
-        types::ApprovalsHashes,
+        types::{has_subjective_expiration, ApprovalsHashes, BlockExtensions},
     },
     data_access_layer::{
         prefixed_values::{PrefixedValuesRequest, PrefixedValuesResult},
@@ -162,26 +162,26 @@ use crate::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, FinalizedBlock,
         InvalidProposalError, LegacyDeploy, MetaBlock, MetaBlockState, NodeId,
+        ProposedReservations, TransactionReservation,
     },
     utils::{fmt_limit::FmtLimit, SharedFlag, Source},
 };
 use announcements::{
     BlockAccumulatorAnnouncement, ConsensusAnnouncement, ContractRuntimeAnnouncement,
-    ControlAnnouncement, EvmTransactionBatcherAnnouncement, FatalAnnouncement,
-    FetchedNewBlockAnnouncement, FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement,
-    MetaBlockAnnouncement, PeerBehaviorAnnouncement, QueueDumpFormat,
-    TransactionAcceptorAnnouncement, TransactionBufferAnnouncement, UnexecutedBlockAnnouncement,
-    UpgradeWatcherAnnouncement,
+    ControlAnnouncement, FatalAnnouncement, FetchedNewBlockAnnouncement,
+    FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement, MetaBlockAnnouncement,
+    PeerBehaviorAnnouncement, QueueDumpFormat, TransactionAcceptorAnnouncement,
+    TransactionBufferAnnouncement, UnexecutedBlockAnnouncement, UpgradeWatcherAnnouncement,
 };
 use casper_storage::data_access_layer::EntryPointExistsResult;
 use diagnostics_port::DumpConsensusStateRequest;
 use requests::{
     AcceptTransactionRequest, BeginGossipRequest, BlockAccumulatorRequest,
-    BlockSynchronizerRequest, BlockValidationRequest, ChainspecRawBytesRequest, ConsensusRequest,
-    ContractRuntimeRequest, FetcherRequest, MakeBlockExecutableRequest, MarkBlockCompletedRequest,
-    MetricsRequest, NetworkInfoRequest, NetworkRequest, ReactorInfoRequest, SetNodeStopRequest,
-    StorageRequest, SyncGlobalStateRequest, TransactionBufferRequest, TrieAccumulatorRequest,
-    UpgradeWatcherRequest,
+    BlockSynchronizerRequest, BlockValidationRequest, BlockValidationResult,
+    ChainspecRawBytesRequest, ConsensusRequest, ContractRuntimeRequest, FetcherRequest,
+    MakeBlockExecutableRequest, MarkBlockCompletedRequest, MetricsRequest, NetworkInfoRequest,
+    NetworkRequest, ReactorInfoRequest, SetNodeStopRequest, StorageRequest, SyncGlobalStateRequest,
+    TransactionBufferRequest, TrieAccumulatorRequest, UpgradeWatcherRequest,
 };
 
 /// A resource that will never be available, thus trying to acquire it will wait forever.
@@ -740,16 +740,6 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
-    /// Announces a transaction or EVM transaction batch which is ready to be gossiped.
-    pub(crate) async fn announce_evm_gossip(self, announcement: EvmTransactionBatcherAnnouncement)
-    where
-        REv: From<EvmTransactionBatcherAnnouncement>,
-    {
-        self.event_queue
-            .schedule(announcement, QueueKind::Gossip)
-            .await;
-    }
-
     /// Announces which transactions have expired.
     pub(crate) async fn announce_expired_transactions(self, hashes: Vec<TransactionHash>)
     where
@@ -877,34 +867,9 @@ impl<REv> EffectBuilder<REv> {
         self.make_request(
             |responder| AcceptTransactionRequest {
                 transaction,
-                source: Source::Client,
                 responder,
             },
             QueueKind::Api,
-        )
-        .await
-        .map_err(Box::new)
-    }
-
-    /// Tries to accept a transaction which `sender` gossiped as part of an EVM transaction batch.
-    ///
-    /// Unlike the gossiper's own hand-off, this reports the outcome, including for a transaction
-    /// which was already stored.
-    pub(crate) async fn try_accept_batched_transaction(
-        self,
-        transaction: Transaction,
-        sender: NodeId,
-    ) -> Result<(), Box<transaction_acceptor::Error>>
-    where
-        REv: From<AcceptTransactionRequest>,
-    {
-        self.make_request(
-            |responder| AcceptTransactionRequest {
-                transaction,
-                source: Source::PeerBatched(sender),
-                responder,
-            },
-            QueueKind::Gossip,
         )
         .await
         .map_err(Box::new)
@@ -1095,11 +1060,30 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
-    /// Puts the given block and approvals hashes into the linear block store.
+    /// Puts the given block extensions into storage.
+    pub(crate) async fn put_block_extensions_to_storage(
+        self,
+        block_extensions: Box<BlockExtensions>,
+    ) -> bool
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::PutBlockExtensions {
+                block_extensions,
+                responder,
+            },
+            QueueKind::ToStorage,
+        )
+        .await
+    }
+
+    /// Puts the given block, its approvals hashes and its extensions into the linear block store.
     pub(crate) async fn put_executed_block_to_storage(
         self,
         block: Arc<BlockV2>,
         approvals_hashes: Box<ApprovalsHashes>,
+        block_extensions: Box<BlockExtensions>,
         execution_results: HashMap<TransactionHash, ExecutionResult>,
     ) -> bool
     where
@@ -1109,6 +1093,7 @@ impl<REv> EffectBuilder<REv> {
             |responder| StorageRequest::PutExecutedBlock {
                 block,
                 approvals_hashes,
+                block_extensions,
                 execution_results,
                 responder,
             },
@@ -1159,6 +1144,24 @@ impl<REv> EffectBuilder<REv> {
     {
         self.make_request(
             |responder| StorageRequest::IsBlockStored {
+                block_hash,
+                responder,
+            },
+            QueueKind::FromStorage,
+        )
+        .await
+    }
+
+    /// Gets the extensions of the given block from storage, if it has any.
+    pub(crate) async fn get_block_extensions_from_storage(
+        self,
+        block_hash: BlockHash,
+    ) -> Option<BlockExtensions>
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::GetBlockExtensions {
                 block_hash,
                 responder,
             },
@@ -1558,6 +1561,7 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
+    /// Stores a transaction the node received, recording for an EVM transaction when it did.
     pub(crate) async fn put_transaction_to_storage(self, transaction: Transaction) -> bool
     where
         REv: From<StorageRequest>,
@@ -1565,6 +1569,28 @@ impl<REv> EffectBuilder<REv> {
         self.make_request(
             |responder| StorageRequest::PutTransaction {
                 transaction: Arc::new(transaction),
+                record_receipt: true,
+                responder,
+            },
+            QueueKind::ToStorage,
+        )
+        .await
+    }
+
+    /// Stores a transaction fetched because a block includes it.
+    ///
+    /// Doesn't record now as when this node first learned about a transaction with a subjective
+    /// expiration: it is recorded with the block's timestamp for it instead, by
+    /// `record_subjective_expiration_if_unknown` for a proposed block, or as canonical for an
+    /// executed one.
+    pub(crate) async fn put_fetched_transaction_to_storage(self, transaction: Transaction) -> bool
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::PutTransaction {
+                transaction: Arc::new(transaction),
+                record_receipt: false,
                 responder,
             },
             QueueKind::ToStorage,
@@ -1585,6 +1611,25 @@ impl<REv> EffectBuilder<REv> {
     {
         self.make_request(
             |responder| StorageRequest::GetTransactions {
+                transaction_hashes,
+                responder,
+            },
+            QueueKind::FromStorage,
+        )
+        .await
+    }
+
+    /// Gets the resources the stored transactions with the given hashes reserve, without loading
+    /// the transactions themselves into the event.
+    pub(crate) async fn get_transaction_reservations_from_storage(
+        self,
+        transaction_hashes: Vec<TransactionHash>,
+    ) -> Vec<TransactionReservation>
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::GetTransactionReservations {
                 transaction_hashes,
                 responder,
             },
@@ -1648,26 +1693,6 @@ impl<REv> EffectBuilder<REv> {
         self.make_request(
             |responder| StorageRequest::GetTransaction {
                 transaction_id,
-                responder,
-            },
-            QueueKind::FromStorage,
-        )
-        .await
-    }
-
-    /// Gets the requested transactions from storage by TransactionId in a single read.
-    ///
-    /// The result is in the same order as `transaction_ids`; see `get_stored_transaction`.
-    pub(crate) async fn get_stored_transactions(
-        self,
-        transaction_ids: Vec<TransactionId>,
-    ) -> Vec<Option<Transaction>>
-    where
-        REv: From<StorageRequest>,
-    {
-        self.make_request(
-            |responder| StorageRequest::GetTransactionsById {
-                transaction_ids,
                 responder,
             },
             QueueKind::FromStorage,
@@ -1820,6 +1845,32 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
+    /// Puts the accounts of a proposed block's EVM transactions on hold, then checks the
+    /// transactions against their accounts' nonces in the state of the highest executed block.
+    ///
+    /// Fails without putting anything on hold if any of the accounts already is, or if the nonces
+    /// don't match.
+    pub(crate) async fn check_proposed_evm_nonces(
+        self,
+        proposed_block: ProposedBlock<ClContext>,
+        proposed_block_height: u64,
+        reservations: ProposedReservations,
+    ) -> Result<(), Box<InvalidProposalError>>
+    where
+        REv: From<TransactionBufferRequest>,
+    {
+        self.make_request(
+            |responder| TransactionBufferRequest::CheckEvmNonces {
+                proposed_block,
+                proposed_block_height,
+                reservations,
+                responder,
+            },
+            QueueKind::Consensus,
+        )
+        .await
+    }
+
     /// Passes the timestamp of a future block for which transactions are to be proposed.
     pub(crate) async fn request_appendable_block(
         self,
@@ -1882,7 +1933,7 @@ impl<REv> EffectBuilder<REv> {
         sender: NodeId,
         proposed_block_height: u64,
         block: ProposedBlock<ClContext>,
-    ) -> Result<(), Box<InvalidProposalError>>
+    ) -> BlockValidationResult
     where
         REv: From<BlockValidationRequest>,
     {
@@ -2362,6 +2413,57 @@ impl<REv> EffectBuilder<REv> {
             |responder| StorageRequest::StoreFinalizedApprovals {
                 transaction_hash,
                 finalized_approvals,
+                responder,
+            },
+            QueueKind::ToStorage,
+        )
+        .await
+    }
+
+    /// Gets the timestamp and TTL this node records for a transaction with a subjective
+    /// expiration: from when it first learned about it, or, once a block including it has been
+    /// executed or synchronized, the ones it was included in the block with.
+    ///
+    /// Returns `None` for other transactions, which carry their own timestamp and TTL in their
+    /// signed payload, or if there is no record.
+    pub(crate) async fn get_subjective_expiration_data(
+        self,
+        transaction_hash: TransactionHash,
+    ) -> Option<(Timestamp, TimeDiff)>
+    where
+        REv: From<StorageRequest>,
+    {
+        if !has_subjective_expiration(&transaction_hash) {
+            return None;
+        }
+        self.make_request(
+            |responder| StorageRequest::GetSubjectiveExpirationData {
+                transaction_hash,
+                responder,
+            },
+            QueueKind::FromStorage,
+        )
+        .await
+    }
+
+    /// Records `timestamp` as when this node first learned about a transaction with a subjective
+    /// expiration, with the chainspec's TTL for its kind of transaction, unless this node already
+    /// has a record of the transaction.
+    ///
+    /// Returns the timestamp and TTL recorded, or `None` if the transaction has no subjective
+    /// expiration, in which case nothing is recorded.
+    pub(crate) async fn record_subjective_expiration_if_unknown(
+        self,
+        transaction_hash: TransactionHash,
+        timestamp: Timestamp,
+    ) -> Option<(Timestamp, TimeDiff)>
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::RecordSubjectiveExpirationIfUnknown {
+                transaction_hash,
+                timestamp,
                 responder,
             },
             QueueKind::ToStorage,

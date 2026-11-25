@@ -11,6 +11,7 @@ use itertools::Itertools;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
 use rand::Rng;
 
+use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
     bytesrepr::Bytes, runtime_args, system::standard_payment::ARG_AMOUNT, testing::TestRng, Block,
     BlockSignatures, BlockSignaturesV2, Chainspec, ChainspecRawBytes, Deploy, EvmTransaction,
@@ -27,7 +28,9 @@ use crate::{
     effect::requests::StorageRequest,
     reactor::{EventQueueHandle, QueueKind, Scheduler},
     testing::LARGE_WASM_LANE_ID,
-    types::{BlockPayload, ValidatorMatrix},
+    types::{
+        subjective_ttl, BlockPayload, NonceUse, ProposedReservation, Reservation, ValidatorMatrix,
+    },
     utils::{self, Loadable},
 };
 
@@ -103,6 +106,19 @@ impl MockReactor {
                             }))
                             .await;
                     }
+                }
+                ReactorEvent::Storage(StorageRequest::RecordSubjectiveExpirationIfUnknown {
+                    transaction_hash,
+                    timestamp,
+                    responder,
+                }) => {
+                    let recorded = subjective_ttl(&context.chainspec.evm_config, &transaction_hash)
+                        .map(|ttl| {
+                            context
+                                .own_subjective_expiration_data(transaction_hash)
+                                .unwrap_or((timestamp, ttl))
+                        });
+                    responder.respond(recorded).await;
                 }
                 ReactorEvent::Storage(StorageRequest::GetBlockAndMetadataByHeight {
                     block_height,
@@ -285,12 +301,7 @@ pub(super) fn new_standard(rng: &mut TestRng, timestamp: Timestamp, ttl: TimeDif
     }
 }
 
-fn signed_evm_legacy_transaction(
-    chain_id: u64,
-    timestamp: Timestamp,
-    gas_price: u128,
-    value: AlloyU256,
-) -> Transaction {
+fn signed_evm_legacy_transaction(chain_id: u64, gas_price: u128, value: AlloyU256) -> Transaction {
     let transaction = TxLegacy {
         chain_id: Some(chain_id),
         nonce: 0,
@@ -307,12 +318,8 @@ fn signed_evm_legacy_transaction(
         .expect("test EVM transaction signing should succeed");
     let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
     Transaction::from(
-        EvmTransaction::from_signed_rlp(
-            TxEnvelope::from(signed).encoded_2718(),
-            timestamp,
-            TimeDiff::from_seconds(60),
-        )
-        .expect("test EVM transaction should decode"),
+        EvmTransaction::from_signed_rlp(TxEnvelope::from(signed).encoded_2718())
+            .expect("test EVM transaction should decode"),
     )
 }
 
@@ -341,6 +348,11 @@ struct ValidationContext {
     delayed_blocks: HashMap<u64, Block>,
     transactions: HashMap<TransactionId, Transaction>,
     transfers: HashMap<TransactionId, Transaction>,
+    /// The timestamps and TTLs the proposal includes EVM transactions with.
+    proposed_canonical_expirations: HashMap<TransactionHash, (Timestamp, TimeDiff)>,
+    /// The timestamps and TTLs this node records for EVM transactions, where they differ from the
+    /// proposed ones.
+    own_subjective_expirations: HashMap<TransactionHash, (Timestamp, TimeDiff)>,
     // map of block height → signatures for the block
     signatures: HashMap<u64, HashMap<PublicKey, FinalitySignatureV2>>,
     // map of signatures that aren't stored, but are fetchable
@@ -363,6 +375,8 @@ impl ValidationContext {
             delayed_blocks: HashMap::new(),
             transactions: HashMap::new(),
             transfers: HashMap::new(),
+            proposed_canonical_expirations: HashMap::new(),
+            own_subjective_expirations: HashMap::new(),
             fetchable_signatures: HashMap::new(),
             signatures: HashMap::new(),
             transactions_to_include: vec![],
@@ -529,7 +543,35 @@ impl ValidationContext {
         self
     }
 
+    /// Records a default subjective expiration, as if received at time zero, for each transaction
+    /// which has a subjective expiration but no record of it yet.
+    fn record_subjective_expirations<'a>(
+        &mut self,
+        transactions: impl Iterator<Item = &'a Transaction>,
+    ) {
+        let ttl = self.chainspec.evm_config.transaction_ttl;
+        for transaction in transactions {
+            let transaction_hash = transaction.hash();
+            if has_subjective_expiration(&transaction_hash) {
+                self.proposed_canonical_expirations
+                    .entry(transaction_hash)
+                    .or_insert((Timestamp::zero(), ttl));
+            }
+        }
+    }
+
+    fn own_subjective_expiration_data(
+        &self,
+        transaction_hash: TransactionHash,
+    ) -> Option<(Timestamp, TimeDiff)> {
+        self.own_subjective_expirations
+            .get(&transaction_hash)
+            .or_else(|| self.proposed_canonical_expirations.get(&transaction_hash))
+            .copied()
+    }
+
     fn with_transactions(mut self, transactions: Vec<Transaction>) -> Self {
+        self.record_subjective_expirations(transactions.iter());
         self.transactions.extend(
             transactions
                 .into_iter()
@@ -539,6 +581,7 @@ impl ValidationContext {
     }
 
     fn with_transfers(mut self, transfers: Vec<Transaction>) -> Self {
+        self.record_subjective_expirations(transfers.iter());
         self.transfers.extend(
             transfers
                 .into_iter()
@@ -635,13 +678,33 @@ impl ValidationContext {
                 )
             })
             .unwrap_or_default();
-        new_proposed_block_with_cited_signatures(
+        let proposed_block = new_proposed_block_with_cited_signatures(
             timestamp,
             self.transfers_to_include.to_vec(),
             vec![],
             vec![],
             self.transactions_to_include.to_vec(),
             rewarded_signatures,
+        );
+        // Include each transaction with a subjective expiration with its proposed one.
+        let canonical_expirations = self
+            .transactions_to_include
+            .iter()
+            .chain(self.transfers_to_include.iter())
+            .filter(|(hash, _)| has_subjective_expiration(hash))
+            .filter_map(|(hash, _)| {
+                self.proposed_canonical_expirations
+                    .get(hash)
+                    .map(|subjective_expiration_data| (*hash, *subjective_expiration_data))
+            })
+            .collect();
+        ProposedBlock::new(
+            Arc::new(
+                (**proposed_block.value())
+                    .clone()
+                    .with_canonical_expirations(canonical_expirations),
+            ),
+            proposed_block.context().clone(),
         )
     }
 
@@ -654,9 +717,18 @@ impl ValidationContext {
         &mut self,
         rng: &mut TestRng,
         timestamp: Timestamp,
-    ) -> Result<(), Box<InvalidProposalError>> {
+    ) -> BlockValidationResult {
         let proposed_block = self.proposed_block(timestamp);
+        self.validate_given_proposed_block(rng, proposed_block)
+            .await
+    }
 
+    /// Validates the given block using a `BlockValidator` component, and returns the result.
+    async fn validate_given_proposed_block(
+        &mut self,
+        rng: &mut TestRng,
+        proposed_block: ProposedBlock<ClContext>,
+    ) -> BlockValidationResult {
         // Create the reactor and component.
         let our_secret_key = self
             .secret_keys
@@ -860,6 +932,391 @@ async fn assert_peer_fetched_evm_transaction_is_rejected(
     }
 }
 
+fn evm_validation_context(rng: &mut TestRng) -> ValidationContext {
+    let mut context = ValidationContext::new().with_num_validators(rng, 1);
+    context.chainspec.evm_config.enabled = true;
+    context
+}
+
+fn valid_evm_transaction(chainspec: &Chainspec) -> Transaction {
+    signed_evm_legacy_transaction(
+        chainspec.evm_config.chain_id,
+        chainspec.evm_config.base_fee_wei(),
+        AlloyU256::ZERO,
+    )
+}
+
+fn evm_hash_of(transaction: &Transaction) -> TransactionHash {
+    let transaction_hash = transaction.hash();
+    assert!(
+        matches!(transaction_hash, TransactionHash::Evm(_)),
+        "should be an EVM transaction"
+    );
+    transaction_hash
+}
+
+/// Validates a proposal including `transaction` with the given canonical expirations, `context`
+/// holding `transaction`.
+async fn validate_evm_proposal_with_canonical_expirations(
+    rng: &mut TestRng,
+    context: ValidationContext,
+    timestamp: Timestamp,
+    transaction: Transaction,
+    canonical_expirations: BTreeMap<TransactionHash, (Timestamp, TimeDiff)>,
+) -> BlockValidationResult {
+    let proposed_block = new_proposed_block(
+        timestamp,
+        vec![],
+        vec![],
+        vec![],
+        vec![(transaction.hash(), transaction.approvals())],
+    );
+    let proposed_block = ProposedBlock::new(
+        Arc::new(
+            (**proposed_block.value())
+                .clone()
+                .with_canonical_expirations(canonical_expirations),
+        ),
+        proposed_block.context().clone(),
+    );
+    let mut context = context
+        .with_transactions(vec![transaction])
+        .include_all_transactions();
+    context
+        .validate_given_proposed_block(rng, proposed_block)
+        .await
+}
+
+#[tokio::test]
+async fn should_reject_evm_transaction_proposed_without_subjective_expiration() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(1_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let error = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction,
+        BTreeMap::new(),
+    )
+    .await
+    .expect_err("an EVM transaction must be proposed with a subjective expiration");
+    assert!(
+        matches!(
+            *error,
+            InvalidProposalError::MissingCanonicalExpiration { .. }
+        ),
+        "unexpected error {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_reject_subjective_expiration_data_for_transaction_not_in_proposal() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(1_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let subjective_expiration_data = (
+        Timestamp::zero(),
+        context.chainspec.evm_config.transaction_ttl,
+    );
+    let canonical_expirations = BTreeMap::from([
+        (evm_hash_of(&transaction), subjective_expiration_data),
+        (
+            TransactionHash::Evm(casper_types::EvmTransactionHash::random(&mut rng)),
+            subjective_expiration_data,
+        ),
+    ]);
+    let error = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction,
+        canonical_expirations,
+    )
+    .await
+    .expect_err(
+        "a proposal must not have canonical expirations for transactions it does not include",
+    );
+    assert!(
+        matches!(*error, InvalidProposalError::UnexpectedCanonicalExpirations),
+        "unexpected error {error:?}"
+    );
+}
+
+/// The proposer's subjective expiration is validated objectively: an EVM transaction expired by it is invalid
+/// whatever this node records.
+#[tokio::test]
+async fn should_reject_evm_transaction_expired_by_proposed_subjective_expiration_data() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(100_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let error = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction,
+        BTreeMap::from([(
+            evm_hash,
+            (Timestamp::from(1_000), TimeDiff::from_seconds(60)),
+        )]),
+    )
+    .await
+    .expect_err(
+        "an EVM transaction expired by its proposed subjective expiration should be rejected",
+    );
+    assert!(
+        matches!(*error, InvalidProposalError::Appendable(_)),
+        "unexpected error {error:?}"
+    );
+}
+
+/// The proposed TTL of an EVM transaction must not exceed the chainspec's EVM transaction TTL.
+#[tokio::test]
+async fn should_reject_evm_transaction_proposed_with_excessive_ttl() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(1_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let excessive_ttl = context
+        .chainspec
+        .evm_config
+        .transaction_ttl
+        .saturating_add(1);
+    let error = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction,
+        BTreeMap::from([(evm_hash, (Timestamp::zero(), excessive_ttl))]),
+    )
+    .await
+    .expect_err("an EVM transaction with a TTL above the chainspec's should be rejected");
+    assert!(
+        matches!(*error, InvalidProposalError::Appendable(_)),
+        "unexpected error {error:?}"
+    );
+}
+
+/// An EVM transaction live by its proposed subjective expiration, but expired by the timestamp and TTL this
+/// node recorded for it, is rejected with an error which is subjective, so the sender is not
+/// blocklisted for it.
+#[tokio::test]
+async fn should_reject_evm_transaction_subjectively_expired() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(100_000);
+    let mut context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let own_subjective_expiration_data = (Timestamp::from(1_000), TimeDiff::from_seconds(60));
+    context
+        .own_subjective_expirations
+        .insert(evm_hash, own_subjective_expiration_data);
+    let error = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction.clone(),
+        BTreeMap::from([(
+            evm_hash,
+            (Timestamp::from(90_000), TimeDiff::from_seconds(60)),
+        )]),
+    )
+    .await
+    .expect_err("an EVM transaction expired by this node's record should be rejected");
+    match *error {
+        InvalidProposalError::SubjectivelyExpiredTransaction {
+            transaction_hash,
+            expired_at,
+        } => {
+            assert_eq!(transaction_hash, transaction.hash());
+            assert_eq!(
+                expired_at,
+                own_subjective_expiration_data
+                    .0
+                    .saturating_add(own_subjective_expiration_data.1)
+            );
+        }
+        ref other => panic!("unexpected error {other:?}"),
+    }
+    assert!(error.is_subjective());
+}
+
+/// Validates a proposal at `overdue` after the EVM transaction in it expired by this node's record.
+async fn validate_evm_proposal_overdue_by(
+    rng: &mut TestRng,
+    overdue: TimeDiff,
+) -> BlockValidationResult {
+    let mut context = evm_validation_context(rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let (own_timestamp, own_ttl) = (Timestamp::from(1_000), TimeDiff::from_seconds(60));
+    context
+        .own_subjective_expirations
+        .insert(evm_hash, (own_timestamp, own_ttl));
+    let timestamp = own_timestamp
+        .saturating_add(own_ttl)
+        .saturating_add(overdue);
+    validate_evm_proposal_with_canonical_expirations(
+        rng,
+        context,
+        timestamp,
+        transaction,
+        BTreeMap::from([(evm_hash, (timestamp, TimeDiff::from_seconds(60)))]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn should_only_ban_for_evm_transaction_expired_beyond_grace_period() {
+    let mut rng = TestRng::new();
+    let grace = state::SUBJECTIVE_EXPIRY_GRACE_PERIOD;
+    let millisecond = TimeDiff::from_millis(1);
+    validate_evm_proposal_overdue_by(&mut rng, TimeDiff::from_millis(0))
+        .await
+        .expect("a transaction expiring at the block's timestamp is valid");
+    for overdue in [millisecond, grace] {
+        let error = validate_evm_proposal_overdue_by(&mut rng, overdue)
+            .await
+            .expect_err("should be expired");
+        assert!(
+            matches!(
+                *error,
+                InvalidProposalError::SubjectivelyExpiredTransaction { .. }
+            ) && error.is_subjective(),
+            "unexpected error {error:?}"
+        );
+    }
+    let error = validate_evm_proposal_overdue_by(&mut rng, grace.saturating_add(1))
+        .await
+        .expect_err("should be expired");
+    assert!(
+        matches!(
+            *error,
+            InvalidProposalError::ExpiredTransactionBeyondGracePeriod { .. }
+        ) && !error.is_subjective(),
+        "unexpected error {error:?}"
+    );
+}
+
+/// An EVM transaction is accepted when live both by its proposed subjective expiration and by this node's
+/// record, even when they differ.
+#[tokio::test]
+async fn should_accept_evm_transaction_live_by_both_subjective_expirations() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(100_000);
+    let mut context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    context.own_subjective_expirations.insert(
+        evm_hash,
+        (Timestamp::from(50_000), TimeDiff::from_seconds(60)),
+    );
+    validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction,
+        BTreeMap::from([(
+            evm_hash,
+            (Timestamp::from(90_000), TimeDiff::from_seconds(60)),
+        )]),
+    )
+    .await
+    .expect("the EVM transaction should be accepted");
+}
+
+/// A valid proposal's EVM transaction is returned with the account it reserves and the nonce it
+/// consumes, for checking against the transactions in flight and the accounts' nonces.
+#[tokio::test]
+async fn should_return_reservations_of_valid_evm_proposal() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(100_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let evm_transaction = transaction.as_evm().expect("should be an EVM transaction");
+    let expected = vec![ProposedReservation {
+        transaction_hash: evm_hash,
+        reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+        nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
+    }];
+    let reservations = validate_evm_proposal_with_canonical_expirations(
+        &mut rng,
+        context,
+        timestamp,
+        transaction.clone(),
+        BTreeMap::from([(
+            evm_hash,
+            (Timestamp::from(90_000), TimeDiff::from_seconds(60)),
+        )]),
+    )
+    .await
+    .expect("the EVM transaction should be accepted");
+    assert_eq!(reservations, expected);
+}
+
+/// An EVM transaction is fetched by its `TransactionId`, which doesn't depend on the timestamp and
+/// TTL the proposal includes it with.
+#[test]
+fn should_fetch_evm_transaction_by_transaction_id() {
+    let mut rng = TestRng::new();
+    let timestamp = Timestamp::from(100_000);
+    let context = evm_validation_context(&mut rng);
+    let transaction = valid_evm_transaction(&context.chainspec);
+    let evm_hash = evm_hash_of(&transaction);
+    let proposed_subjective_expiration_data = (Timestamp::from(95_000), TimeDiff::from_seconds(60));
+    let proposed_block = new_proposed_block(
+        timestamp,
+        vec![],
+        vec![],
+        vec![],
+        vec![(transaction.hash(), transaction.approvals())],
+    );
+    let proposed_block = ProposedBlock::new(
+        Arc::new(
+            (**proposed_block.value())
+                .clone()
+                .with_canonical_expirations(BTreeMap::from([(
+                    evm_hash,
+                    proposed_subjective_expiration_data,
+                )])),
+        ),
+        proposed_block.context().clone(),
+    );
+    let (sender, _receiver) = futures::channel::oneshot::channel();
+    let (mut state, maybe_responder) = BlockValidationState::new(
+        &proposed_block,
+        HashSet::new(),
+        NodeId::random(&mut rng),
+        Responder::without_shutdown(sender),
+        1,
+        &context.chainspec,
+    );
+    assert!(
+        maybe_responder.is_none(),
+        "validation should be in progress"
+    );
+    let MaybeStartFetching::Start {
+        missing_transactions,
+        ..
+    } = state.start_fetching()
+    else {
+        panic!("should start fetching");
+    };
+    assert_eq!(
+        missing_transactions.get(&transaction.hash()),
+        Some(&MissingTransaction {
+            transaction_id: transaction.fetch_id(),
+            subjective_expiration_data: Some(proposed_subjective_expiration_data),
+        })
+    );
+}
+
 #[tokio::test]
 async fn should_reject_peer_fetched_evm_transaction_with_fractional_mote_value() {
     let mut rng = TestRng::new();
@@ -870,7 +1327,6 @@ async fn should_reject_peer_fetched_evm_transaction_with_fractional_mote_value()
         |chainspec| {
             signed_evm_legacy_transaction(
                 chainspec.evm_config.chain_id,
-                timestamp,
                 chainspec.evm_config.base_fee_wei(),
                 AlloyU256::ONE,
             )
@@ -890,7 +1346,6 @@ async fn should_reject_peer_fetched_evm_transaction_with_positive_effective_prio
         |chainspec| {
             signed_evm_legacy_transaction(
                 chainspec.evm_config.chain_id,
-                timestamp,
                 chainspec.evm_config.base_fee_wei() + 1,
                 AlloyU256::ZERO,
             )

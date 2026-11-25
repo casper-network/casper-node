@@ -2,8 +2,8 @@ use std::fmt::{self, Display, Formatter};
 
 use casper_types::{
     bytesrepr::ToBytes, Approval, Chainspec, Digest, EvmConfig, EvmTransaction,
-    EvmTransactionError, EvmTransactionKind, Gas, InitiatorAddr, InvalidTransaction, TimeDiff,
-    Timestamp, TransactionHash,
+    EvmTransactionError, EvmTransactionKind, Gas, InitiatorAddr, InvalidTransaction,
+    TransactionHash,
 };
 use serde::Serialize;
 
@@ -48,14 +48,6 @@ impl MetaEvmTransaction {
 
     pub(crate) fn hash(&self) -> TransactionHash {
         TransactionHash::from(self.transaction.hash())
-    }
-
-    pub(crate) fn timestamp(&self) -> Timestamp {
-        self.transaction.timestamp()
-    }
-
-    pub(crate) fn ttl(&self) -> TimeDiff {
-        self.transaction.ttl()
     }
 
     pub(crate) fn approval(&self) -> Option<&Approval> {
@@ -265,12 +257,7 @@ mod tests {
             .into_signed(signature)
             .into(),
         };
-        EvmTransaction::from_signed_rlp(
-            envelope.encoded_2718(),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        )
-        .unwrap()
+        EvmTransaction::from_signed_rlp(envelope.encoded_2718()).unwrap()
     }
 
     #[test]
@@ -295,8 +282,11 @@ mod tests {
                 ] {
                     let tx = transaction(kind, gas_limit);
                     let meta = MetaEvmTransaction::from_evm_transaction(&tx, &chainspec.evm_config);
-                    let footprint =
-                        TransactionFootprint::new(&chainspec, &Transaction::Evm(Box::new(tx)));
+                    let footprint = TransactionFootprint::new(
+                        &chainspec,
+                        &Transaction::Evm(Box::new(tx)),
+                        None,
+                    );
                     if gas_limit <= EVM_TRANSACTION_GAS_LIMIT {
                         let admission = meta.unwrap().is_config_compliant(&chainspec);
                         assert_eq!(admission, Ok(()), "resource {resource}, kind {kind}");
@@ -334,7 +324,7 @@ mod tests {
                     ))
                 ));
                 assert!(matches!(
-                    TransactionFootprint::new(&lower, &Transaction::Evm(Box::new(tx))),
+                    TransactionFootprint::new(&lower, &Transaction::Evm(Box::new(tx)), None),
                     Err(InvalidTransaction::Evm(
                         EvmTransactionError::GasLimitExceedsBlockGasLimit { .. }
                     ))

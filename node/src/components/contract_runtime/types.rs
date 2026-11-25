@@ -9,7 +9,7 @@ use casper_execution_engine::engine_state::{
     Error, InvalidRequest as InvalidWasmV1Request, WasmV1Result,
 };
 use casper_storage::{
-    block_store::types::ApprovalsHashes,
+    block_store::types::{ApprovalsHashes, BlockExtensions},
     data_access_layer::{
         auction::AuctionMethodError, mint::BurnResult, BalanceHoldResult, BalanceResult,
         BiddingResult, EraValidatorsRequest, HandleFeeResult, HandleRefundResult, TransferResult,
@@ -19,7 +19,8 @@ use casper_types::{
     contract_messages::Messages,
     execution::{Effects, EvmExecutionResult, ExecutionResult, ExecutionResultV2},
     BlockHash, BlockHeaderV2, BlockV2, Digest, EraId, Gas, InvalidDeploy, InvalidTransaction,
-    InvalidTransactionV1, ProtocolVersion, PublicKey, Transaction, TransactionHash, U512,
+    InvalidTransactionV1, ProtocolVersion, PublicKey, TimeDiff, Timestamp, Transaction,
+    TransactionHash, U512,
 };
 
 use self::wasm_v2_request::{WasmV2Error, WasmV2Result};
@@ -89,6 +90,7 @@ pub(crate) struct ExecutionArtifactBuilder {
 impl ExecutionArtifactBuilder {
     pub fn new(
         transaction: &Transaction,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
         limit: Gas,
         current_price: u8,
         initial_cost: U512,
@@ -97,7 +99,7 @@ impl ExecutionArtifactBuilder {
         ExecutionArtifactBuilder {
             effects: Effects::new(),
             hash: transaction.hash(),
-            header: transaction.into(),
+            header: TransactionHeader::new(transaction, subjective_expiration_data),
             error_message: None,
             transfers: vec![],
             messages: Default::default(),
@@ -116,13 +118,14 @@ impl ExecutionArtifactBuilder {
 
     pub fn pre_condition_failure(
         transaction: &Transaction,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
         current_price: u8,
         invalid_transaction: InvalidTransaction,
     ) -> Self {
         ExecutionArtifactBuilder {
             effects: Effects::new(),
             hash: transaction.hash(),
-            header: transaction.into(),
+            header: TransactionHeader::new(transaction, subjective_expiration_data),
             error_message: Some(format!("{}", invalid_transaction)),
             transfers: vec![],
             messages: Default::default(),
@@ -601,6 +604,8 @@ pub struct BlockAndExecutionArtifacts {
     pub(crate) block: Arc<BlockV2>,
     /// The [`ApprovalsHashes`] for the transactions in this block.
     pub(crate) approvals_hashes: Box<ApprovalsHashes>,
+    /// The [`BlockExtensions`] of this block.
+    pub(crate) block_extensions: Box<BlockExtensions>,
     /// The results from executing the transactions in the block.
     pub(crate) execution_artifacts: Vec<ExecutionArtifact>,
     /// The [`Effects`] and the upcoming validator sets determined by the `step`

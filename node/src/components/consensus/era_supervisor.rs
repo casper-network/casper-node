@@ -31,7 +31,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::{debug, error, info, trace, warn};
 
 use casper_binary_port::{ConsensusStatus, ConsensusValidatorChanges};
-
+use casper_storage::block_store::types::CanonicalExpirations;
 use casper_types::{
     Approval, AsymmetricType, BlockHash, BlockHeader, Chainspec, ConsensusProtocolName, Digest,
     DisplayIter, EraId, PublicKey, RewardedSignatures, Timestamp, Transaction, TransactionHash,
@@ -55,7 +55,10 @@ use crate::{
     },
     effect::{
         announcements::FatalAnnouncement,
-        requests::{BlockValidationRequest, ContractRuntimeRequest, StorageRequest},
+        requests::{
+            BlockValidationRequest, ContractRuntimeRequest, StorageRequest,
+            TransactionBufferRequest,
+        },
         AutoClosingResponder, EffectBuilder, EffectExt, Effects, Responder,
     },
     failpoints::Failpoint,
@@ -918,15 +921,22 @@ impl EraSupervisor {
         let mut effects = Effects::new();
         let valid = maybe_error.is_none();
         if let Some(error) = maybe_error {
-            debug!(%era_id, %sender, ?error, "announcing block peer due to invalid proposal");
-            effects.extend({
-                effect_builder
-                    .announce_block_peer_with_justification(
-                        sender,
-                        BlocklistJustification::SentInvalidProposal { era: era_id, error },
-                    )
-                    .ignore()
-            });
+            if error.is_subjective() {
+                // The proposal is invalid only by this node's own view, e.g. of when an EVM
+                // transaction expires, which honest nodes can disagree on. Reject it, but don't
+                // treat the sender as misbehaving.
+                info!(%era_id, %sender, ?error, "rejecting proposal invalid by this node's own view");
+            } else {
+                debug!(%era_id, %sender, ?error, "announcing block peer due to invalid proposal");
+                effects.extend({
+                    effect_builder
+                        .announce_block_peer_with_justification(
+                            sender,
+                            BlocklistJustification::SentInvalidProposal { era: era_id, error },
+                        )
+                        .ignore()
+                });
+            }
         }
         if self
             .open_eras
@@ -1165,6 +1175,8 @@ impl EraSupervisor {
                 let proposed_block = Arc::try_unwrap(value).unwrap_or_else(|arc| (*arc).clone());
                 let finalized_approvals: HashMap<_, _> =
                     proposed_block.all_transactions().cloned().collect();
+                let finalized_canonical_expirations =
+                    proposed_block.canonical_expirations().clone();
                 if let Some(era_report) = report.as_ref() {
                     info!(
                         inactive = %DisplayIter::new(&era_report.inactive_validators),
@@ -1195,8 +1207,13 @@ impl EraSupervisor {
                 self.next_block_height = self.next_block_height.max(finalized_block.height + 1);
                 // Request execution of the finalized block.
                 effects.extend(
-                    execute_finalized_block(effect_builder, finalized_approvals, finalized_block)
-                        .ignore(),
+                    execute_finalized_block(
+                        effect_builder,
+                        finalized_approvals,
+                        finalized_canonical_expirations,
+                        finalized_block,
+                    )
+                    .ignore(),
                 );
                 let effects_from_updating_pause =
                     self.update_consensus_pause(effect_builder, rng, era_id);
@@ -1427,6 +1444,7 @@ where
 async fn execute_finalized_block<REv>(
     effect_builder: EffectBuilder<REv>,
     finalized_approvals: HashMap<TransactionHash, BTreeSet<Approval>>,
+    finalized_canonical_expirations: CanonicalExpirations,
     finalized_block: FinalizedBlock,
 ) where
     REv: From<StorageRequest> + From<FatalAnnouncement> + From<ContractRuntimeRequest>,
@@ -1442,9 +1460,14 @@ async fn execute_finalized_block<REv>(
         finalized_block.all_transactions().copied().collect(),
     )
     .await;
-
-    let executable_block =
-        ExecutableBlock::from_finalized_block_and_transactions(finalized_block, transactions);
+    // Transactions with a subjective expiration carry no timestamp or TTL in their signed payload:
+    // execute them with the ones the proposer included them with. Once the block is executed,
+    // these are the canonical ones.
+    let executable_block = ExecutableBlock::from_finalized_block_and_transactions(
+        finalized_block,
+        transactions,
+        finalized_canonical_expirations,
+    );
     effect_builder
         .enqueue_block_for_execution(executable_block, MetaBlockState::new())
         .await
@@ -1470,7 +1493,7 @@ async fn check_txns_for_replay_in_previous_eras_and_validate_block<REv>(
     proposed_block: ProposedBlock<ClContext>,
 ) -> Event
 where
-    REv: From<BlockValidationRequest> + From<StorageRequest>,
+    REv: From<BlockValidationRequest> + From<StorageRequest> + From<TransactionBufferRequest>,
 {
     let txns_era_ids = effect_builder
         .get_transactions_era_ids(
@@ -1506,14 +1529,25 @@ where
     }
 
     let sender_for_validate_block: NodeId = sender;
-    let maybe_error = effect_builder
+    let validation_result = effect_builder
         .validate_block(
             sender_for_validate_block,
             proposed_block_height,
             proposed_block.clone(),
         )
-        .await
-        .err();
+        .await;
+
+    // EVM transactions carry no replay protection but their nonces. Once the block is otherwise
+    // valid, put the accounts of its EVM transactions on hold, provided none of them already is,
+    // and check that the transactions consume their accounts' next nonces.
+    let maybe_error = match validation_result {
+        Ok(reservations) if !reservations.is_empty() => effect_builder
+            .check_proposed_evm_nonces(proposed_block.clone(), proposed_block_height, reservations)
+            .await
+            .err(),
+        Ok(_) => None,
+        Err(error) => Some(error),
+    };
 
     Event::ResolveValidity(ResolveValidity {
         era_id: proposed_block_era_id,

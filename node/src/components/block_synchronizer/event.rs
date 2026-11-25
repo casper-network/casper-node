@@ -5,7 +5,8 @@ use either::Either;
 use serde::Serialize;
 
 use casper_storage::{
-    block_store::types::ApprovalsHashes, data_access_layer::ExecutionResultsChecksumResult,
+    block_store::types::{ApprovalsHashes, BlockExtensions},
+    data_access_layer::ExecutionResultsChecksumResult,
 };
 use casper_types::{Block, BlockHash, BlockHeader, FinalitySignature, Transaction};
 
@@ -42,6 +43,8 @@ pub(crate) enum Event {
     BlockFetched(FetchResult<Block>),
     #[from]
     ApprovalsHashesFetched(FetchResult<ApprovalsHashes>),
+    #[from]
+    BlockExtensionsFetched(FetchResult<BlockExtensions>),
     #[from]
     FinalitySignatureFetched(FetchResult<FinalitySignature>),
     #[from]
@@ -113,6 +116,12 @@ impl Display for Event {
                 write!(f, "{}", fetched_item)
             }
             Event::ApprovalsHashesFetched(Err(fetcher_error)) => {
+                write!(f, "{}", fetcher_error)
+            }
+            Event::BlockExtensionsFetched(Ok(fetched_item)) => {
+                write!(f, "{}", fetched_item)
+            }
+            Event::BlockExtensionsFetched(Err(fetcher_error)) => {
                 write!(f, "{}", fetcher_error)
             }
             Event::FinalitySignatureFetched(Ok(fetched_item)) => {

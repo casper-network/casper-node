@@ -21,10 +21,11 @@ use std::{
 use datasize::DataSize;
 use tracing::{debug, error, trace, warn};
 
+use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
-    Approval, ApprovalsHash, Chainspec, EraId, FinalitySignature, FinalitySignatureId, PublicKey,
-    RewardedSignatures, SingleBlockRewardedSignatures, Timestamp, Transaction, TransactionHash,
-    TransactionId,
+    Approval, Chainspec, EraId, FinalitySignature, FinalitySignatureId, PublicKey,
+    RewardedSignatures, SingleBlockRewardedSignatures, TimeDiff, Timestamp, Transaction,
+    TransactionHash,
 };
 
 use crate::{
@@ -35,18 +36,19 @@ use crate::{
     },
     effect::{
         announcements::FatalAnnouncement,
-        requests::{BlockValidationRequest, FetcherRequest, StorageRequest},
+        requests::{BlockValidationRequest, BlockValidationResult, FetcherRequest, StorageRequest},
         EffectBuilder, EffectExt, Effects, Responder,
     },
     fatal,
     types::{
-        BlockWithMetadata, InvalidProposalError, NodeId, TransactionFootprint, ValidatorMatrix,
+        BlockWithMetadata, InvalidProposalError, NodeId, ProposedReservations,
+        TransactionFootprint, ValidatorMatrix,
     },
     NodeRng,
 };
 pub use config::Config;
 pub(crate) use event::Event;
-use state::{AddResponderResult, BlockValidationState, MaybeStartFetching};
+use state::{AddResponderResult, BlockValidationState, MaybeStartFetching, MissingTransaction};
 
 const COMPONENT_NAME: &str = "block_validator";
 
@@ -122,6 +124,7 @@ impl BlockValidator {
         REv: From<Event>
             + From<FetcherRequest<Transaction>>
             + From<FetcherRequest<FinalitySignature>>
+            + From<StorageRequest>
             + Send,
     {
         if let Some(state) = self.validation_states.get_mut(&request.block) {
@@ -340,6 +343,7 @@ impl BlockValidator {
             + From<FetcherRequest<Transaction>>
             + From<FetcherRequest<FinalitySignature>>
             + From<FatalAnnouncement>
+            + From<StorageRequest>
             + Send,
     {
         let rewarded_signatures = request.block.value().rewarded_signatures();
@@ -452,6 +456,7 @@ impl BlockValidator {
         REv: From<Event>
             + From<FetcherRequest<Transaction>>
             + From<FetcherRequest<FinalitySignature>>
+            + From<StorageRequest>
             + From<FatalAnnouncement>
             + Send,
     {
@@ -500,14 +505,21 @@ impl BlockValidator {
             MaybeStartFetching::ValidationSucceeded => {
                 debug!("no transactions - block validation complete");
                 debug_assert!(maybe_responder.is_some());
-                respond_valid(maybe_responder)
+                // A proposal is only valid as soon as validation starts if it has no
+                // transactions, so it reserves nothing.
+                respond_valid(&ProposedReservations::new(), maybe_responder)
             }
             MaybeStartFetching::ValidationFailed => {
                 debug_assert!(maybe_responder.is_some());
-                respond_invalid(
-                    Box::new(InvalidProposalError::FailedFetcherValidation),
-                    maybe_responder,
-                )
+                // Report why the proposal is invalid, if known.
+                let error = match &state {
+                    BlockValidationState::Invalid { error, .. } => error.clone(),
+                    BlockValidationState::InProgress { .. }
+                    | BlockValidationState::Valid { .. } => {
+                        Box::new(InvalidProposalError::FailedFetcherValidation)
+                    }
+                };
+                respond_invalid(error, maybe_responder)
             }
             MaybeStartFetching::Ongoing | MaybeStartFetching::Unable => {
                 // This `MaybeStartFetching` variant should never be returned here.
@@ -564,11 +576,13 @@ impl BlockValidator {
         effect_builder: EffectBuilder<REv>,
         transaction_hash: TransactionHash,
         result: FetchResult<Transaction>,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
     ) -> Effects<Event>
     where
         REv: From<Event>
             + From<FetcherRequest<Transaction>>
             + From<FetcherRequest<FinalitySignature>>
+            + From<StorageRequest>
             + Send,
     {
         match &result {
@@ -598,8 +612,11 @@ impl BlockValidator {
                         responders,
                     );
                 }
-                let transaction_footprint = match TransactionFootprint::new(&self.chainspec, &item)
-                {
+                let transaction_footprint = match TransactionFootprint::new(
+                    &self.chainspec,
+                    &item,
+                    subjective_expiration_data,
+                ) {
                     Ok(footprint) => footprint,
                     Err(invalid_transaction_error) => {
                         warn!(
@@ -631,7 +648,9 @@ impl BlockValidator {
                             BlockValidationState::Invalid { error, .. } => {
                                 respond_invalid(error.clone(), responders)
                             }
-                            BlockValidationState::Valid(_) => respond_valid(responders),
+                            BlockValidationState::Valid { reservations, .. } => {
+                                respond_valid(reservations, responders)
+                            }
                         };
                         effects.extend(ret);
                     }
@@ -713,6 +732,7 @@ impl BlockValidator {
         REv: From<Event>
             + From<FetcherRequest<Transaction>>
             + From<FetcherRequest<FinalitySignature>>
+            + From<StorageRequest>
             + Send,
     {
         match &result {
@@ -745,7 +765,9 @@ impl BlockValidator {
                             BlockValidationState::Invalid { error, .. } => {
                                 respond_invalid(error.clone(), responders)
                             }
-                            BlockValidationState::Valid(_) => respond_valid(responders),
+                            BlockValidationState::Valid { reservations, .. } => {
+                                respond_valid(reservations, responders)
+                            }
                         };
                         effects.extend(ret);
                     }
@@ -817,31 +839,52 @@ impl BlockValidator {
 fn fetch_transactions_and_signatures<REv>(
     effect_builder: EffectBuilder<REv>,
     holder: NodeId,
-    missing_transactions: HashMap<TransactionHash, ApprovalsHash>,
+    missing_transactions: HashMap<TransactionHash, MissingTransaction>,
     missing_signatures: HashSet<FinalitySignatureId>,
 ) -> Effects<Event>
 where
     REv: From<Event>
         + From<FetcherRequest<Transaction>>
         + From<FetcherRequest<FinalitySignature>>
+        + From<StorageRequest>
         + Send,
 {
     let mut effects: Effects<Event> = Effects::new();
-    for (transaction_hash, approvals_hash) in missing_transactions {
-        let transaction_id = match transaction_hash {
-            TransactionHash::Deploy(deploy_hash) => {
-                TransactionId::new(deploy_hash.into(), approvals_hash)
-            }
-            TransactionHash::V1(v1_hash) => TransactionId::new(v1_hash.into(), approvals_hash),
-            TransactionHash::Evm(evm_hash) => TransactionId::new(evm_hash.into(), approvals_hash),
-        };
+    for (transaction_hash, missing_transaction) in missing_transactions {
+        let MissingTransaction {
+            transaction_id,
+            subjective_expiration_data: proposed_subjective_expiration_data,
+        } = missing_transaction;
         effects.extend(
-            effect_builder
-                .fetch::<Transaction>(transaction_id, holder, Box::new(EmptyValidationMetadata))
-                .event(move |result| Event::TransactionFetched {
+            async move {
+                let result = effect_builder
+                    .fetch::<Transaction>(transaction_id, holder, Box::new(EmptyValidationMetadata))
+                    .await;
+                let subjective_expiration_data = match (
+                    &result,
+                    has_subjective_expiration(&transaction_hash),
+                    proposed_subjective_expiration_data,
+                ) {
+                    // If this node learns about the transaction from the proposal, the proposer's
+                    // timestamp for it, already checked to be valid, becomes its own: it is no
+                    // later than when the network learned about it, unlike now, so this node never
+                    // proposes the transaction with an expiration others consider long past.
+                    (Ok(_), true, Some((timestamp, _))) => {
+                        effect_builder
+                            .record_subjective_expiration_if_unknown(transaction_hash, timestamp)
+                            .await
+                    }
+                    _ => None,
+                };
+                (result, subjective_expiration_data)
+            }
+            .event(move |(result, subjective_expiration_data)| {
+                Event::TransactionFetched {
                     transaction_hash,
                     result,
-                }),
+                    subjective_expiration_data,
+                }
+            }),
         );
     }
 
@@ -864,17 +907,18 @@ where
 }
 
 fn respond_valid(
-    responders: impl IntoIterator<Item = Responder<Result<(), Box<InvalidProposalError>>>>,
+    reservations: &ProposedReservations,
+    responders: impl IntoIterator<Item = Responder<BlockValidationResult>>,
 ) -> Effects<Event> {
     responders
         .into_iter()
-        .flat_map(|responder| responder.respond(Ok(())).ignore())
+        .flat_map(|responder| responder.respond(Ok(reservations.clone())).ignore())
         .collect()
 }
 
 fn respond_invalid(
     error: Box<InvalidProposalError>,
-    responders: impl IntoIterator<Item = Responder<Result<(), Box<InvalidProposalError>>>>,
+    responders: impl IntoIterator<Item = Responder<BlockValidationResult>>,
 ) -> Effects<Event> {
     responders
         .into_iter()
@@ -928,7 +972,13 @@ where
             Event::TransactionFetched {
                 transaction_hash,
                 result,
-            } => self.handle_transaction_fetched(effect_builder, transaction_hash, result),
+                subjective_expiration_data,
+            } => self.handle_transaction_fetched(
+                effect_builder,
+                transaction_hash,
+                result,
+                subjective_expiration_data,
+            ),
             Event::FinalitySignatureFetched {
                 finality_signature_id,
                 result,

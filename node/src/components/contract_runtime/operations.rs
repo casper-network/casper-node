@@ -4,7 +4,12 @@ use casper_executor_wasm::ExecutorV2;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use std::{
-    cell::RefCell, collections::BTreeMap, convert::TryInto, rc::Rc, sync::Arc, time::Instant,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    convert::TryInto,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
 };
 use tracing::{debug, error, info, trace, warn};
 use wasm_v2_request::{WasmV2Request, WasmV2Result};
@@ -19,7 +24,13 @@ use casper_executor_evm::{
     ExecutionStatus as EvmExecutionStatus,
 };
 use casper_storage::{
-    block_store::{lmdb::LmdbBlockStore, types::ApprovalsHashes},
+    block_store::{
+        lmdb::LmdbBlockStore,
+        types::{
+            compute_canonical_expirations_checksum, has_subjective_expiration, ApprovalsHashes,
+            BlockExtensions, CANONICAL_EXPIRATIONS_CHECKSUM_NAME,
+        },
+    },
     data_access_layer::{
         balance::BalanceHandling,
         mint::{BalanceIdentifierTransferArgs, BurnRequest},
@@ -57,7 +68,7 @@ use casper_types::{
     EntityAddr, EraEndV2, EraId, EvmTransactionError as CasperEvmTransactionError, FeeHandling,
     Gas, InvalidTransaction, InvalidTransactionV1, Key, Phase, ProtocolVersion, PublicKey,
     RefundHandling, StoredValue, TimeDiff, Timestamp, Transaction, TransactionEntryPoint,
-    AUCTION_LANE_ID, MINT_LANE_ID, U512,
+    TransactionHash, TransactionId, AUCTION_LANE_ID, MINT_LANE_ID, U512,
 };
 
 use super::{
@@ -67,7 +78,6 @@ use super::{
     APPROVALS_CHECKSUM_NAME, EXECUTION_RESULTS_CHECKSUM_NAME,
 };
 use crate::{
-    components::fetcher::FetchItem,
     contract_runtime::types::ExecutionArtifactBuilder,
     types::{self, Chunkable, ExecutableBlock, InternalEraReport, MetaTransaction},
 };
@@ -462,6 +472,39 @@ where
     }
 }
 
+/// Raises `transaction`'s sender nonce past the transaction's nonce, if it isn't already, and
+/// commits the write.
+///
+/// An included transaction must consume its nonce whatever the outcome, or it could be included
+/// and executed again in a later block. revm consumes it when it runs, but not when the
+/// transaction fails before reaching revm.
+///
+/// Returns the new state root hash and the nonce write, which is empty if the nonce was already
+/// consumed.
+fn consume_evm_sender_nonce(
+    scratch_state: &ScratchGlobalState,
+    state_root_hash: Digest,
+    transaction: &casper_types::EvmTransaction,
+) -> Result<(Digest, Effects), BlockExecutionError> {
+    let mut tracking_copy = scratch_state
+        .tracking_copy(state_root_hash)?
+        .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+    let mut effects = Effects::new();
+    let sender = transaction.from();
+    let floor = transaction.nonce().saturating_add(1);
+    let current = read_evm_nonce(&mut tracking_copy, sender)?.unwrap_or(0);
+    if current >= floor {
+        return Ok((state_root_hash, effects));
+    }
+    let value = CLValue::from_t(floor).map_err(BlockExecutionError::EvmNonceToCLValue)?;
+    effects.push(TransformV2::new(
+        Key::Evm(casper_types::EvmAddr::Nonce(sender)),
+        TransformKindV2::Write(StoredValue::CLValue(value)),
+    ));
+    let post_state_hash = scratch_state.commit_effects(state_root_hash, effects.clone())?;
+    Ok((post_state_hash, effects))
+}
+
 fn evm_account_has_nonce<R>(
     tracking_copy: &mut TrackingCopy<R>,
     address: EvmAddress,
@@ -683,8 +726,26 @@ pub fn execute_finalized_block(
     let transaction_ids = executable_block
         .transactions
         .iter()
-        .map(Transaction::fetch_id)
+        .map(Transaction::compute_id)
         .collect_vec();
+
+    // A transaction with a subjective expiration has no timestamp or TTL in its signed payload, so
+    // the block records the expiration it was included with. The block must (timestamp, ttl) for every such
+    // transaction and for no others (V1, Deploy have timestamp, ttl baked into their signed bodies so this mechanism shouldn't apply).
+    let canonical_expirations = executable_block.canonical_expirations.clone();
+    {
+        let hashes_with_subjective_expiration: BTreeSet<TransactionHash> = transaction_ids
+            .iter()
+            .map(|id| id.transaction_hash())
+            .filter(has_subjective_expiration)
+            .collect();
+        if !hashes_with_subjective_expiration
+            .iter()
+            .eq(canonical_expirations.keys())
+        {
+            return Err(BlockExecutionError::CanonicalExpirationsMismatch);
+        }
+    }
 
     // transaction processing starts now
     let txn_processing_start = Instant::now();
@@ -752,6 +813,9 @@ pub fn execute_finalized_block(
     for stored_transaction in executable_block.transactions {
         let evm_transaction = stored_transaction.as_evm();
         let is_evm = evm_transaction.is_some();
+        let canonical_expiration = canonical_expirations
+            .get(&stored_transaction.hash())
+            .copied();
         let transaction = MetaTransaction::from_transaction(
             &stored_transaction,
             chainspec.core_config.pricing_handling,
@@ -799,6 +863,7 @@ pub fn execute_finalized_block(
                         artifacts.push(
                             ExecutionArtifactBuilder::pre_condition_failure(
                                 &stored_transaction,
+                                canonical_expiration,
                                 current_gas_price,
                                 ite,
                             )
@@ -830,6 +895,7 @@ pub fn execute_finalized_block(
                         artifacts.push(
                             ExecutionArtifactBuilder::pre_condition_failure(
                                 &stored_transaction,
+                                canonical_expiration,
                                 current_gas_price,
                                 ite,
                             )
@@ -844,6 +910,7 @@ pub fn execute_finalized_block(
             let min_cost = execution_min_cost(is_evm, gas_limit, cost, baseline_motes_amount);
             ExecutionArtifactBuilder::new(
                 &stored_transaction,
+                canonical_expiration,
                 gas_limit,
                 current_gas_price,
                 cost,
@@ -851,12 +918,13 @@ pub fn execute_finalized_block(
             )
         };
 
-        // EVM transactions only execute when their nonce is exactly the sender's next nonce.
-        // The acceptor admits future nonces (up to `evm.max_nonce_gap`) and proposers are
-        // trusted, not required, to order a sender's transactions by nonce. Execution follows
-        // block order as-is, so a transaction that arrives here out of sequence (a gap, a
-        // duplicate, or a misordered proposal) is failed without being charged or touching
-        // state, instead of reaching revm's nonce check.
+        // EVM transactions only execute when their nonce is exactly the sender's next nonce. Block
+        // validation requires each EVM transaction's nonce to be its sender's next one (an account
+        // with no recorded nonce is at 0), but execution of an earlier transaction can still move
+        // the sender's nonce unexpectedly (e.g. a delegated account's code creating a contract). A
+        // transaction which arrives here out of sequence is failed without being charged and
+        // without reaching revm's nonce check, but it still consumes its nonce, so that it can
+        // never be included again.
         if let Some(evm_transaction) = evm_transaction {
             let expected = {
                 let mut tracking_copy = scratch_state
@@ -874,10 +942,13 @@ pub fn execute_finalized_block(
                 );
                 let effective_gas_price =
                     evm_transaction.effective_gas_price(chainspec.evm_config.base_fee_wei());
+                let (post_state_hash, nonce_effects) =
+                    consume_evm_sender_nonce(&scratch_state, state_root_hash, evm_transaction)?;
+                state_root_hash = post_state_hash;
                 artifact_builder.with_zero_cost().with_evm_receipt(
                     evm_precondition_receipt(effective_gas_price),
                     U512::zero(),
-                    Effects::new(),
+                    nonce_effects,
                 );
                 artifacts.push(artifact_builder.build());
                 continue;
@@ -956,18 +1027,22 @@ pub fn execute_finalized_block(
                 trace!(%transaction_hash, "insufficient initial balance");
                 debug!(%transaction_hash, ?initial_balance_result, %baseline_motes_amount, "insufficient initial balance");
                 if let Some(evm_transaction) = evm_transaction {
+                    // An included EVM transaction consumes its nonce even when it can't pay.
+                    let (post_state_hash, nonce_effects) =
+                        consume_evm_sender_nonce(&scratch_state, state_root_hash, evm_transaction)?;
+                    state_root_hash = post_state_hash;
                     artifact_builder.with_zero_cost().with_evm_receipt(
                         evm_precondition_receipt(
                             evm_transaction
                                 .effective_gas_price(chainspec.evm_config.base_fee_wei()),
                         ),
                         U512::zero(),
-                        Effects::new(),
+                        nonce_effects,
                     );
                 }
                 artifacts.push(artifact_builder.build());
-                // only reads have happened so far, and we can't charge due
-                // to insufficient balance, so move on with no effects committed
+                // only reads have happened so far (apart from consuming an EVM transaction's
+                // nonces), and we can't charge due to insufficient balance, so move on
                 continue;
             }
         }
@@ -1507,13 +1582,18 @@ pub fn execute_finalized_block(
         }
 
         if is_evm && !allow_execution {
-            let effective_gas_price = evm_transaction
-                .expect("EVM transaction should exist")
-                .effective_gas_price(chainspec.evm_config.base_fee_wei());
+            let evm_transaction = evm_transaction.expect("EVM transaction should exist");
+            let effective_gas_price =
+                evm_transaction.effective_gas_price(chainspec.evm_config.base_fee_wei());
+            // An included EVM transaction consumes its nonce even when it fails its
+            // preconditions.
+            let (post_state_hash, nonce_effects) =
+                consume_evm_sender_nonce(&scratch_state, state_root_hash, evm_transaction)?;
+            state_root_hash = post_state_hash;
             artifact_builder.with_zero_cost().with_evm_receipt(
                 evm_precondition_receipt(effective_gas_price),
                 U512::zero(),
-                Effects::new(),
+                nonce_effects,
             );
             artifacts.push(artifact_builder.build());
             continue;
@@ -1777,6 +1857,14 @@ pub fn execute_finalized_block(
                 .commit_effects(state_root_hash, handle_refund_result.effects().clone())?;
         }
 
+        if let Some(evm_transaction) = evm_transaction {
+            // revm normally consumed the sender's nonce already; make sure it did.
+            let (post_state_hash, nonce_effects) =
+                consume_evm_sender_nonce(&scratch_state, state_root_hash, evm_transaction)?;
+            state_root_hash = post_state_hash;
+            artifact_builder.with_appended_effects(nonce_effects);
+        }
+
         artifacts.push(artifact_builder.build());
     }
 
@@ -1795,6 +1883,10 @@ pub fn execute_finalized_block(
     // can be verified if necessary for a given block. the block synchronizer in particular
     // depends on the existence of such checksums.
     let transaction_approvals_hashes = {
+        // The approvals checksum covers each transaction's hash and approvals hash. The block's
+        // canonical expirations, the timestamps and TTLs its transactions with a subjective
+        // expiration were included with, get a checksum of their own. Like the approvals checksum,
+        // it is always present, over an empty map for a block without such transactions.
         let approvals_checksum = types::compute_approvals_checksum(transaction_ids.clone())
             .map_err(BlockExecutionError::FailedToComputeApprovalsChecksum)?;
         let execution_results_checksum = compute_execution_results_checksum(
@@ -1803,6 +1895,13 @@ pub fn execute_finalized_block(
         let mut checksum_registry = ChecksumRegistry::new();
         checksum_registry.insert(APPROVALS_CHECKSUM_NAME, approvals_checksum);
         checksum_registry.insert(EXECUTION_RESULTS_CHECKSUM_NAME, execution_results_checksum);
+        let canonical_expirations_checksum =
+            compute_canonical_expirations_checksum(&canonical_expirations)
+                .map_err(BlockExecutionError::FailedToComputeCanonicalExpirationsChecksum)?;
+        checksum_registry.insert(
+            CANONICAL_EXPIRATIONS_CHECKSUM_NAME,
+            canonical_expirations_checksum,
+        );
 
         let mut effects = Effects::new();
         effects.push(TransformV2::new(
@@ -1815,9 +1914,9 @@ pub fn execute_finalized_block(
         ));
         scratch_state.commit_effects(state_root_hash, effects)?;
         transaction_ids
-            .into_iter()
-            .map(|id| id.approvals_hash())
-            .collect()
+            .iter()
+            .map(TransactionId::approvals_hash)
+            .collect::<Vec<_>>()
     };
 
     if let Some(metrics) = metrics.as_ref() {
@@ -2125,6 +2224,11 @@ pub fn execute_finalized_block(
         None => return Err(BlockExecutionError::RootNotFound(state_root_hash)),
     };
 
+    let block_extensions = Box::new(BlockExtensions::new(
+        *block.hash(),
+        canonical_expirations,
+        proof_of_checksum_registry.clone(),
+    ));
     let approvals_hashes = Box::new(ApprovalsHashes::new(
         *block.hash(),
         transaction_approvals_hashes,
@@ -2144,6 +2248,7 @@ pub fn execute_finalized_block(
     Ok(BlockAndExecutionArtifacts {
         block,
         approvals_hashes,
+        block_extensions,
         execution_artifacts: artifacts,
         step_outcome,
     })
@@ -2174,9 +2279,11 @@ where
         return SpeculativeExecutionResult::invalid_transaction(error);
     }
     let transaction = maybe_transaction.unwrap();
-    if let Err(error) =
-        transaction.is_config_compliant(chainspec, TimeDiff::ZERO, transaction.timestamp())
-    {
+    if let Err(error) = transaction.is_config_compliant(
+        chainspec,
+        TimeDiff::ZERO,
+        transaction.timestamp().unwrap_or_else(Timestamp::now),
+    ) {
         return SpeculativeExecutionResult::invalid_transaction(error);
     }
     let state_root_hash = block_header.state_root_hash();
@@ -2614,9 +2721,7 @@ mod tests {
         use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
         use alloy_eips::eip2718::Encodable2718;
         use alloy_primitives::{Address, Signature, TxKind};
-        use casper_types::{
-            EvmTransaction, EvmTransactionError, TimeDiff, EVM_TRANSACTION_GAS_LIMIT,
-        };
+        use casper_types::{EvmTransaction, EvmTransactionError, EVM_TRANSACTION_GAS_LIMIT};
         let (state, _, _temp) =
             casper_storage::global_state::state::lmdb::make_temporary_global_state([]);
         let dal = DataAccessLayer {
@@ -2645,12 +2750,7 @@ mod tests {
         }
         .into_signed(Signature::test_signature())
         .into();
-        let signed = EvmTransaction::from_signed_rlp(
-            envelope.encoded_2718(),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        )
-        .unwrap();
+        let signed = EvmTransaction::from_signed_rlp(envelope.encoded_2718()).unwrap();
         assert!(matches!(
             speculatively_execute_evm(&dal, &chainspec, header.clone(), &signed),
             SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
@@ -2658,8 +2758,6 @@ mod tests {
             ))
         ));
         let large_call = EvmTransaction::new_unsigned_call(
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
             7,
             casper_types::evm::Address::ZERO,
             Some(casper_types::evm::Address::new([0x44; 20])),
@@ -2700,7 +2798,7 @@ mod tests {
                 block_gas_limit: 30_000_000,
                 base_fee: 3,
                 wei_per_mote: DEFAULT_WEI_PER_MOTE,
-                max_nonce_gap: 0,
+                transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
                 transaction_lanes: Vec::new(),
                 preinstalls: Default::default(),
             },

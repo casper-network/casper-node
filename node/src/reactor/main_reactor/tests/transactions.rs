@@ -6,14 +6,23 @@ use crate::{
     types::{transaction::calculate_transaction_lane_for_transaction, MetaTransaction},
     utils::Loadable,
 };
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
-use alloy_eips::Encodable2718;
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope, TxLegacy};
+use alloy_eips::{
+    eip7702::{
+        Authorization as AlloyAuthorization, SignedAuthorization as AlloySignedAuthorization,
+    },
+    Encodable2718,
+};
 use alloy_primitives::{
     keccak256, Address as AlloyAddress, Bytes as AlloyBytes, Signature as AlloySignature, TxKind,
     U256,
 };
 use casper_executor_evm::EMPTY_CODE_HASH;
 use casper_storage::{
+    block_store::types::{
+        compute_canonical_expirations_checksum, has_subjective_expiration, CanonicalExpirations,
+        CANONICAL_EXPIRATIONS_CHECKSUM_NAME,
+    },
     data_access_layer::{
         AddressableEntityRequest, BalanceIdentifier, BalanceIdentifierPurseRequest,
         BalanceIdentifierPurseResult, ProofHandling, QueryRequest, QueryResult,
@@ -1086,28 +1095,28 @@ fn signed_evm_eip1559_value_transfer_transaction(
         .sign_prehash(transaction.signature_hash().as_ref())
         .expect("test EVM transaction signing should succeed");
     let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
-    EvmTransaction::from_signed_rlp(
-        TxEnvelope::from(signed).encoded_2718(),
-        Timestamp::now(),
-        TimeDiff::from_seconds(60),
-    )
-    .expect("test EIP-1559 transaction should decode")
+    EvmTransaction::from_signed_rlp(TxEnvelope::from(signed).encoded_2718())
+        .expect("test EIP-1559 transaction should decode")
 }
 
+/// Signs `transaction`.
 fn signed_evm_legacy_transaction(transaction: TxLegacy) -> EvmTransaction {
-    let signing_key =
-        SigningKey::from_slice(&[0x11; 32]).expect("test EVM private key should be valid");
+    signed_evm_legacy_transaction_with_key(&[0x11; 32], transaction)
+}
+
+/// Signs `transaction` with the EVM private key `secret`.
+fn signed_evm_legacy_transaction_with_key(
+    secret: &[u8; 32],
+    transaction: TxLegacy,
+) -> EvmTransaction {
+    let signing_key = SigningKey::from_slice(secret).expect("test EVM private key should be valid");
     let (signature, recovery_id) = signing_key
         .sign_prehash(transaction.signature_hash().as_ref())
         .expect("test EVM transaction signing should succeed");
     let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
     let envelope = TxEnvelope::from(signed);
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::now(),
-        TimeDiff::from_seconds(60),
-    )
-    .expect("test EVM transaction should decode")
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718())
+        .expect("test EVM transaction should decode")
 }
 
 fn seed_evm_account(fixture: &mut TestFixture, address: evm::Address, balance: U512) {
@@ -1340,7 +1349,7 @@ fn evm_test_config(chain_id: u64) -> EvmConfig {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -1415,6 +1424,31 @@ async fn evm_transactions_at_and_above_osaka_gas_cap() {
     }
 }
 
+/// Asserts that a failed EVM transaction's only effect is consuming its sender's nonce, which is
+/// `expected_nonce` after the block at `block_height`.
+fn assert_only_nonce_consumed(
+    fixture: &mut TestFixture,
+    execution_result: &casper_types::execution::EvmExecutionResult,
+    sender: evm::Address,
+    block_height: u64,
+    expected_nonce: u64,
+) {
+    let nonce_key = Key::Evm(EvmAddr::Nonce(sender));
+    assert!(
+        execution_result
+            .effects
+            .transforms()
+            .iter()
+            .all(|transform| *transform.key() == nonce_key),
+        "a failed EVM transaction should only consume its nonce: {:?}",
+        execution_result.effects
+    );
+    assert_eq!(
+        evm_account_at(fixture, block_height, sender).nonce(),
+        expected_nonce
+    );
+}
+
 async fn assert_evm_transaction_validation_failure_is_not_fatal(
     transaction: TxLegacy,
     account_nonce: u64,
@@ -1474,11 +1508,22 @@ async fn assert_evm_transaction_validation_failure_is_not_fatal(
     assert_eq!(failure.cost, U512::zero());
     assert_eq!(failure.receipt.gas_used, 0);
     assert_eq!(failure.refund, U512::zero());
-    assert!(failure.effects.is_empty());
     assert!(failure.receipt.logs.is_empty());
+    // An included EVM transaction consumes its sender's nonce even when it fails, so that it can
+    // never be included again; that is its only effect.
+    let nonce_key = Key::Evm(EvmAddr::Nonce(sender));
+    assert!(
+        failure
+            .effects
+            .transforms()
+            .iter()
+            .all(|transform| *transform.key() == nonce_key),
+        "unexpected effects {:?}",
+        failure.effects
+    );
     assert_eq!(
         evm_account_at(&mut test.fixture, block_height, sender).nonce(),
-        account_nonce
+        account_nonce + 1
     );
     assert_eq!(
         evm_balance(&mut test.fixture, sender, block_height),
@@ -1638,7 +1683,8 @@ async fn should_not_fatally_exit_for_evm_transaction_with_oversized_initcode() {
 }
 
 #[tokio::test]
-async fn should_not_fatally_exit_for_evm_transaction_with_nonce_overflow() {
+async fn should_not_include_evm_transaction_with_nonce_overflow() {
+    // Executing it could not consume its nonce, so it is never included.
     let transaction = TxLegacy {
         chain_id: Some(0x4353_50FF),
         nonce: u64::MAX,
@@ -1648,13 +1694,7 @@ async fn should_not_fatally_exit_for_evm_transaction_with_nonce_overflow() {
         value: U256::ZERO,
         input: AlloyBytes::new(),
     };
-    assert_evm_transaction_validation_failure_is_not_fatal(
-        transaction,
-        u64::MAX,
-        None,
-        "nonce overflow in transaction",
-    )
-    .await;
+    assert_evm_transaction_is_rejected_before_execution(transaction).await;
 }
 
 #[tokio::test]
@@ -1677,8 +1717,213 @@ async fn should_not_fatally_exit_for_evm_transaction_from_sender_with_code() {
     .await;
 }
 
+/// The EVM private key of the authority in [`signed_evm_eip7702_transaction`]'s authorization.
+const EVM_AUTHORITY_SECRET: [u8; 32] = [0x33; 32];
+
+fn evm_address_of_secret(secret: &[u8; 32]) -> evm::Address {
+    alloy_address_to_evm_address(AlloyAddress::from_private_key(
+        &SigningKey::from_slice(secret).expect("test EVM private key should be valid"),
+    ))
+}
+
+/// An EIP-7702 transaction with nonce `nonce` from the account of the `[0x11; 32]` key, calling
+/// `to` and carrying one authorization, signed by [`EVM_AUTHORITY_SECRET`] with nonce
+/// `authorization_nonce`, delegating to `delegate`.
+fn signed_evm_eip7702_transaction(
+    evm_config: &EvmConfig,
+    nonce: u64,
+    to: evm::Address,
+    delegate: evm::Address,
+    authorization_nonce: u64,
+) -> EvmTransaction {
+    let authorization = AlloyAuthorization {
+        chain_id: U256::from(evm_config.chain_id),
+        address: AlloyAddress::from(delegate.value()),
+        nonce: authorization_nonce,
+    };
+    let authority_key = SigningKey::from_slice(&EVM_AUTHORITY_SECRET)
+        .expect("test EVM authority key should be valid");
+    let (signature, recovery_id) = authority_key
+        .sign_prehash(authorization.signature_hash().as_ref())
+        .expect("test EVM authorization signing should succeed");
+    let authorization: AlloySignedAuthorization =
+        authorization.into_signed(AlloySignature::from((signature, recovery_id)));
+    let transaction = TxEip7702 {
+        chain_id: evm_config.chain_id,
+        nonce,
+        gas_limit: EVM_TEST_GAS_LIMIT,
+        max_fee_per_gas: evm_config.base_fee_wei(),
+        max_priority_fee_per_gas: 0,
+        to: AlloyAddress::from(to.value()),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        authorization_list: vec![authorization],
+        input: AlloyBytes::new(),
+    };
+    let signing_key =
+        SigningKey::from_slice(&[0x11; 32]).expect("test EVM private key should be valid");
+    let (signature, recovery_id) = signing_key
+        .sign_prehash(transaction.signature_hash().as_ref())
+        .expect("test EVM transaction signing should succeed");
+    let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
+    EvmTransaction::from_signed_rlp(TxEnvelope::from(signed).encoded_2718())
+        .expect("test EIP-7702 transaction should decode")
+}
+
+/// Proves that an account which only exists because an EIP-7702 authorization created it can
+/// then send its own transactions, here a value transfer to an address with no records at all.
 #[tokio::test]
-async fn should_not_fatally_exit_for_competing_evm_transactions_with_the_same_nonce() {
+async fn should_let_eip7702_created_authority_send_its_own_transactions() {
+    const FUNDING_MOTES: u64 = 100_000_000;
+    const TRANSFER_MOTES: u64 = 1_000;
+
+    let evm_config = evm_test_config(0x4353_50FF);
+    let config = SingleTransactionTestCase::default_test_config()
+        .with_evm_config(evm_config.clone())
+        .with_refund_handling(RefundHandling::NoRefund)
+        .with_fee_handling(FeeHandling::Burn);
+    let mut test = SingleTransactionTestCase::new(
+        Arc::clone(&ALICE_SECRET_KEY),
+        Arc::clone(&BOB_SECRET_KEY),
+        Arc::clone(&CHARLIE_SECRET_KEY),
+        Some(config),
+    )
+    .await;
+    test.fixture
+        .run_until_consensus_in_era(ERA_ONE, ONE_MIN)
+        .await;
+
+    let authority = evm_address_of_secret(&EVM_AUTHORITY_SECRET);
+    let recipient = evm::Address::new([0x44; evm::ADDRESS_LENGTH]);
+    let delegate = evm::Address::new([0x55; evm::ADDRESS_LENGTH]);
+    seed_evm_account_with_nonce_and_code(
+        &mut test.fixture,
+        delegate,
+        U512::zero(),
+        0,
+        Some(vec![opcode::STOP]),
+    );
+
+    // A sponsor submits the authority's authorization, creating the authority's account.
+    let authorization_transaction =
+        signed_evm_eip7702_transaction(&evm_config, 0, authority, delegate, 0);
+    let sponsor = authorization_transaction.from();
+    assert_ne!(sponsor, authority);
+    seed_evm_account(&mut test.fixture, sponsor, U512::from(EVM_INITIAL_BALANCE));
+    let state_root_hash = *test.fixture.highest_complete_block().state_root_hash();
+    for address in [authority, recipient] {
+        assert!(
+            query_global_state(
+                &mut test.fixture,
+                state_root_hash,
+                Key::Evm(EvmAddr::Account(address))
+            )
+            .is_none(),
+            "{address:?} should not exist yet"
+        );
+    }
+    let (_hash, block_height, execution_result) = test
+        .send_transaction(Transaction::from(authorization_transaction))
+        .await;
+    assert!(
+        exec_result_is_success(&execution_result),
+        "authorization transaction should succeed: {execution_result:?}"
+    );
+    assert_eq!(
+        evm_identity_at(&mut test.fixture, block_height, authority),
+        Key::URef(evm::deterministic_purse(authority))
+    );
+    assert_eq!(
+        evm_account_at(&mut test.fixture, block_height, authority).nonce(),
+        1
+    );
+    assert_ne!(
+        evm_code_hash_at(&mut test.fixture, block_height, authority),
+        EMPTY_CODE_HASH
+    );
+
+    // The sponsor funds the authority.
+    let (_hash, block_height, execution_result) = test
+        .send_transaction(Transaction::from(
+            signed_evm_value_transfer_transaction_with_nonce(
+                evm_config.chain_id,
+                1,
+                authority,
+                100_000,
+                FUNDING_MOTES,
+            ),
+        ))
+        .await;
+    assert!(
+        exec_result_is_success(&execution_result),
+        "funding transaction should succeed: {execution_result:?}"
+    );
+    assert_eq!(
+        evm_balance(&mut test.fixture, authority, block_height),
+        U512::from(FUNDING_MOTES)
+    );
+
+    // The authority signs and sends its own transaction, with its next nonce, 1.
+    let own_transaction = signed_evm_legacy_transaction_with_key(
+        &EVM_AUTHORITY_SECRET,
+        TxLegacy {
+            chain_id: Some(evm_config.chain_id),
+            nonce: 1,
+            gas_price: EVM_TEST_GAS_PRICE,
+            gas_limit: 21_000,
+            to: TxKind::Call(AlloyAddress::from(recipient.value())),
+            value: U256::from(TRANSFER_MOTES) * U256::from(DEFAULT_WEI_PER_MOTE),
+            input: AlloyBytes::new(),
+        },
+    );
+    assert_eq!(own_transaction.from(), authority);
+    let max_fee_amount = own_transaction
+        .max_fee_amount(&evm_config.fee_config())
+        .expect("max EVM fee should fit");
+    let (_hash, block_height, execution_result) = test
+        .send_transaction(Transaction::from(own_transaction))
+        .await;
+    let ExecutionResult::Evm(execution_result) = execution_result else {
+        panic!("expected EVM execution result");
+    };
+    assert_eq!(execution_result.initiator, authority);
+    assert_eq!(execution_result.receipt.status, evm::ReceiptStatus::Success);
+    assert_eq!(execution_result.cost, max_fee_amount);
+
+    assert_eq!(
+        evm_account_at(&mut test.fixture, block_height, authority).nonce(),
+        2
+    );
+    assert_eq!(
+        evm_balance(&mut test.fixture, authority, block_height),
+        U512::from(FUNDING_MOTES - TRANSFER_MOTES) - max_fee_amount
+    );
+    // Sending its own transaction leaves the authority's delegation in place.
+    assert_ne!(
+        evm_code_hash_at(&mut test.fixture, block_height, authority),
+        EMPTY_CODE_HASH
+    );
+    // The recipient is created as an EVM-native account holding the transferred value.
+    assert_eq!(
+        evm_identity_at(&mut test.fixture, block_height, recipient),
+        Key::URef(evm::deterministic_purse(recipient))
+    );
+    assert_eq!(
+        evm_balance(&mut test.fixture, recipient, block_height),
+        U512::from(TRANSFER_MOTES)
+    );
+    assert_eq!(
+        evm_account_at(&mut test.fixture, block_height, recipient).nonce(),
+        0
+    );
+    assert_eq!(
+        evm_code_hash_at(&mut test.fixture, block_height, recipient),
+        EMPTY_CODE_HASH
+    );
+}
+
+#[tokio::test]
+async fn should_include_only_one_of_competing_evm_transactions_with_the_same_nonce() {
     const NONCE: u64 = 104;
 
     let evm_config = evm_test_config(0x4353_50FF);
@@ -1733,99 +1978,66 @@ async fn should_not_fatally_exit_for_competing_evm_transactions_with_the_same_no
         .inject_transaction(Transaction::from(second))
         .await;
 
+    // Only one of them can be included: a block may only include an EVM transaction consuming its
+    // sender's next nonce.
     test.fixture
         .run_until(
             move |nodes| {
                 nodes.values().all(|runner| {
                     let storage = runner.main_reactor().storage();
                     storage.read_execution_result(&first_hash).is_some()
-                        && storage.read_execution_result(&second_hash).is_some()
+                        || storage.read_execution_result(&second_hash).is_some()
                 })
             },
             Duration::from_secs(30),
         )
         .await;
-
-    let (first_execution_info, second_execution_info) = {
+    let (included_hash, excluded_hash) = {
         let (_node_id, runner) = test.fixture.network.nodes().iter().next().unwrap();
-        let storage = runner.main_reactor().storage();
-        (
-            storage
-                .read_execution_info(first_hash)
-                .expect("first competing EVM transaction should be included"),
-            storage
-                .read_execution_info(second_hash)
-                .expect("second competing EVM transaction should be included"),
-        )
+        if runner
+            .main_reactor()
+            .storage()
+            .read_execution_info(first_hash)
+            .is_some()
+        {
+            (first_hash, second_hash)
+        } else {
+            (second_hash, first_hash)
+        }
     };
-    assert_eq!(
-        first_execution_info.block_height,
-        second_execution_info.block_height
-    );
-    let block_height = first_execution_info.block_height;
+    let execution_info = {
+        let (_node_id, runner) = test.fixture.network.nodes().iter().next().unwrap();
+        runner
+            .main_reactor()
+            .storage()
+            .read_execution_info(included_hash)
+            .expect("one competing EVM transaction should be included")
+    };
+    let block_height = execution_info.block_height;
+    // The other one is never included afterwards.
     test.fixture
-        .run_until(
-            move |nodes| {
-                nodes.values().all(|runner| {
-                    runner
-                        .main_reactor()
-                        .storage()
-                        .read_block_header_by_height(block_height, true)
-                        .is_ok_and(|header| header.is_some())
-                })
-            },
-            Duration::from_secs(30),
-        )
+        .run_until_block_height(block_height + 2, ONE_MIN)
         .await;
-    let first_execution_result = first_execution_info
+    for runner in test.fixture.network.nodes().values() {
+        assert!(
+            runner
+                .main_reactor()
+                .storage()
+                .read_execution_info(excluded_hash)
+                .is_none(),
+            "an EVM transaction whose nonce was consumed must not be included"
+        );
+    }
+
+    let ExecutionResult::Evm(result) = execution_info
         .execution_result
-        .expect("first competing EVM transaction should have an execution result");
-    let second_execution_result = second_execution_info
-        .execution_result
-        .expect("second competing EVM transaction should have an execution result");
-
-    // Execution fails the out of sequence transaction before it reaches revm, with no cost.
-    let expected_error = evm::HaltReason::Unknown.message().to_string();
-    let first_error = first_execution_result.error_message();
-    let second_error = second_execution_result.error_message();
-    assert!(
-        matches!(
-            (first_error.as_deref(), second_error.as_deref()),
-            (Some(actual), None) | (None, Some(actual)) if actual == expected_error
-        ),
-        "expected one successful result and one {expected_error:?} failure, got \
-         {first_error:?} and {second_error:?}"
-    );
-
-    // A failed precondition must not change the result variant: otherwise one rejected EVM
-    // transaction prevents sidecar from projecting receipts for every EVM transaction in the block.
-    let (first_result, second_result) = match (first_execution_result, second_execution_result) {
-        (ExecutionResult::Evm(first), ExecutionResult::Evm(second)) => (first, second),
-        results => panic!("expected both EVM transactions to have EVM results: {results:?}"),
+        .expect("included EVM transaction should have an execution result")
+    else {
+        panic!("expected an EVM execution result");
     };
-    let (successful_result, invalid_nonce_result) = match (
-        first_result.receipt.status.is_success(),
-        second_result.receipt.status.is_success(),
-    ) {
-        (true, false) => (first_result, second_result),
-        (false, true) => (second_result, first_result),
-        statuses => panic!("expected one successful and one failed EVM receipt: {statuses:?}"),
-    };
-
-    assert_eq!(
-        successful_result.receipt.status,
-        evm::ReceiptStatus::Success
-    );
-    assert_eq!(successful_result.cost, max_fee_amount);
-    assert_eq!(successful_result.refund, U512::zero());
-
-    assert!(!invalid_nonce_result.receipt.status.is_success());
-    assert_eq!(invalid_nonce_result.cost, U512::zero());
-    assert_eq!(invalid_nonce_result.receipt.gas_used, 0);
-    assert_eq!(invalid_nonce_result.refund, U512::zero());
-    assert!(invalid_nonce_result.effects.is_empty());
-    assert!(invalid_nonce_result.receipt.logs.is_empty());
-
+    assert_eq!(result.receipt.status, evm::ReceiptStatus::Success);
+    assert_eq!(result.cost, max_fee_amount);
+    assert_eq!(result.refund, U512::zero());
     assert_eq!(
         evm_account_at(&mut test.fixture, block_height, sender).nonce(),
         NONCE + 1
@@ -1919,7 +2131,7 @@ async fn should_execute_evm_transaction_and_store_receipt() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2046,7 +2258,7 @@ async fn should_assign_evm_transactions_to_correctly_sized_lanes() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![
             TransactionLaneDefinition::new(
                 SMALL_LANE_ID,
@@ -2112,11 +2324,10 @@ async fn should_assign_evm_transactions_to_correctly_sized_lanes() {
         .await;
 }
 
-/// Proves that a proposer packs a sender's consecutive EVM transactions into one block in nonce
-/// order regardless of the order in which it received them, and that a transaction leaving a
-/// nonce gap fails without being charged or advancing the sender's nonce.
+/// Proves that a sender's consecutive EVM transactions are proposed in nonce order regardless of the
+/// order in which they were received, and that a transaction leaving a nonce gap is held back.
 #[tokio::test]
-async fn should_propose_evm_transactions_in_nonce_order_and_fail_nonce_gaps() {
+async fn should_propose_evm_transactions_in_nonce_order_and_hold_back_nonce_gaps() {
     let evm_config = EvmConfig {
         enabled: true,
         chain_id: 0x4353_50FF,
@@ -2124,7 +2335,7 @@ async fn should_propose_evm_transactions_in_nonce_order_and_fail_nonce_gaps() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 16,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2176,7 +2387,7 @@ async fn should_propose_evm_transactions_in_nonce_order_and_fail_nonce_gaps() {
     for transaction in &submitted {
         test.fixture.inject_transaction(transaction.clone()).await;
     }
-    for transaction in &submitted {
+    for transaction in &consecutive {
         test.fixture
             .run_until_executed_transaction(&transaction.hash(), Duration::from_secs(30))
             .await;
@@ -2197,41 +2408,59 @@ async fn should_propose_evm_transactions_in_nonce_order_and_fail_nonce_gaps() {
             evm::ReceiptStatus::Success
         );
     }
-    let (_node_id, runner) = test.fixture.network.nodes().iter().next().unwrap();
-    let consecutive_block_heights: BTreeSet<u64> = consecutive
+    let block_height_of = |test: &SingleTransactionTestCase, transaction: &Transaction| {
+        let (_node_id, runner) = test.fixture.network.nodes().iter().next().unwrap();
+        runner
+            .main_reactor()
+            .storage()
+            .read_execution_info(transaction.hash())
+            .map(|execution_info| execution_info.block_height)
+    };
+    // An account may only be referred to by one transaction in flight, so each transaction needs its
+    // own block, in nonce order.
+    let consecutive_block_heights: Vec<u64> = consecutive
         .iter()
         .map(|transaction| {
-            runner
-                .main_reactor()
-                .storage()
-                .read_execution_info(transaction.hash())
-                .expect("transaction should have been executed")
-                .block_height
+            block_height_of(&test, transaction).expect("transaction should have been executed")
         })
         .collect();
-    assert_eq!(
-        consecutive_block_heights.len(),
-        1,
-        "consecutive transactions held by the proposer should share a block"
+    assert!(
+        consecutive_block_heights
+            .windows(2)
+            .all(|heights| heights[0] < heights[1]),
+        "should execute in nonce order: {consecutive_block_heights:?}"
     );
-    let gapped_result = evm_result(&test, &gapped);
-    assert_eq!(
-        gapped_result.receipt.status,
-        evm::ReceiptStatus::Halt(evm::HaltReason::Unknown)
-    );
-    assert_eq!(gapped_result.receipt.gas_used, 0);
-    assert_eq!(gapped_result.cost, U512::zero());
+
+    // The transaction after the gap can't be included while the gap is there.
+    let consecutive_height = *consecutive_block_heights.last().unwrap();
+    test.fixture
+        .run_until_block_height(consecutive_height + 2, ONE_MIN)
+        .await;
+    assert_eq!(block_height_of(&test, &gapped), None);
+
+    // Filling the gap lets both be proposed in nonce order.
+    let filler = transaction_with_nonce(3);
+    test.fixture.inject_transaction(filler.clone()).await;
+    for transaction in [&filler, &gapped] {
+        test.fixture
+            .run_until_executed_transaction(&transaction.hash(), Duration::from_secs(30))
+            .await;
+        assert_eq!(
+            evm_result(&test, transaction).receipt.status,
+            evm::ReceiptStatus::Success
+        );
+    }
 
     let highest_block_height = test.fixture.highest_complete_block().height();
     let account = evm_account_at(&mut test.fixture, highest_block_height, sender);
-    assert_eq!(account.nonce(), 3);
+    assert_eq!(account.nonce(), 5);
 }
 
-/// Proves that a sender's consecutive EVM transactions submitted by a client to one node reach
-/// the other node as one EVM transaction batch, whose transactions it fetches one at a time, and
-/// are proposed in one block.
+/// Proves that a client can replace a pending EVM transaction: two valid transactions with the same
+/// sender and nonce are both accepted while neither has been proposed, the one received later is
+/// proposed and executed, and the replaced one is never included in a block.
 #[tokio::test]
-async fn should_gossip_client_evm_transactions_as_a_batch() {
+async fn should_replace_pending_evm_transaction_with_later_one_for_the_same_nonce() {
     let evm_config = EvmConfig {
         enabled: true,
         chain_id: 0x4353_50FF,
@@ -2239,7 +2468,162 @@ async fn should_gossip_client_evm_transactions_as_a_batch() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 16,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
+        transaction_lanes: vec![TransactionLaneDefinition::new(
+            100,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            100,
+        )],
+        preinstalls: Vec::new(),
+    };
+    let config = SingleTransactionTestCase::default_test_config()
+        .with_evm_config(evm_config.clone())
+        .with_refund_handling(RefundHandling::NoRefund)
+        .with_fee_handling(FeeHandling::Burn);
+    let mut test = SingleTransactionTestCase::new(
+        Arc::clone(&ALICE_SECRET_KEY),
+        Arc::clone(&BOB_SECRET_KEY),
+        Arc::clone(&CHARLIE_SECRET_KEY),
+        Some(config),
+    )
+    .await;
+    test.fixture
+        .run_until_consensus_in_era(ERA_ONE, ONE_MIN)
+        .await;
+
+    let original_recipient = evm::Address::new([0x22; evm::ADDRESS_LENGTH]);
+    let replacement_recipient = evm::Address::new([0x33; evm::ADDRESS_LENGTH]);
+    let transfer_to = |recipient: evm::Address| {
+        Transaction::from(signed_evm_legacy_transaction(TxLegacy {
+            chain_id: Some(evm_config.chain_id),
+            nonce: 0,
+            gas_price: EVM_TEST_GAS_PRICE,
+            gas_limit: 21_000,
+            to: TxKind::Call(AlloyAddress::from(recipient.value())),
+            value: U256::from(DEFAULT_WEI_PER_MOTE),
+            input: AlloyBytes::new(),
+        }))
+    };
+    let original = transfer_to(original_recipient);
+    let replacement = transfer_to(replacement_recipient);
+    let original_hash = original.hash();
+    let replacement_hash = replacement.hash();
+    assert_ne!(original_hash, replacement_hash);
+
+    let sender = original
+        .as_evm()
+        .expect("should be an EVM transaction")
+        .from();
+    assert_eq!(
+        replacement
+            .as_evm()
+            .expect("should be an EVM transaction")
+            .from(),
+        sender
+    );
+    seed_evm_account(&mut test.fixture, sender, U512::from(EVM_INITIAL_BALANCE));
+    // The acceptor reads the latest block's state, so let the seeded account land in a block.
+    let next_height = test.fixture.highest_complete_block().height() + 1;
+    test.fixture
+        .run_until_block_height(next_height, ONE_MIN)
+        .await;
+
+    // Submit both through the acceptor of every node before cranking the network again, so both
+    // reach the transaction buffers before the next proposal is made. Each node records when it
+    // received an EVM transaction, so the replacement is submitted strictly later.
+    for (index, transaction) in [original.clone(), replacement.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for runner in test.fixture.network.runners_mut() {
+            let transaction = transaction.clone();
+            runner
+                .process_injected_effects(|effect_builder| {
+                    effect_builder.try_accept_transaction(transaction).ignore()
+                })
+                .await;
+        }
+    }
+
+    test.fixture
+        .run_until_executed_transaction(&replacement_hash, Duration::from_secs(60))
+        .await;
+
+    // Both transactions passed the acceptor, which stores a transaction only once it is accepted.
+    for runner in test.fixture.network.nodes().values() {
+        let storage = runner.main_reactor().storage();
+        for transaction_hash in [original_hash, replacement_hash] {
+            assert!(
+                storage.get_transaction_by_hash(transaction_hash).is_some(),
+                "both transactions should have been accepted"
+            );
+        }
+    }
+
+    let ExecutionResult::Evm(replacement_result) =
+        test.fixture.transaction_execution_result(&replacement_hash)
+    else {
+        panic!("expected EVM execution result");
+    };
+    assert_eq!(
+        replacement_result.receipt.status,
+        evm::ReceiptStatus::Success
+    );
+    let replacement_block_height = {
+        let (_node_id, runner) = test.fixture.network.nodes().iter().next().unwrap();
+        runner
+            .main_reactor()
+            .storage()
+            .read_execution_info(replacement_hash)
+            .expect("replacement should have been executed")
+            .block_height
+    };
+
+    // Give the network a few more blocks to (wrongly) include the replaced transaction.
+    let final_block_height = replacement_block_height + 3;
+    test.fixture
+        .run_until_block_height(final_block_height, ONE_MIN)
+        .await;
+    for runner in test.fixture.network.nodes().values() {
+        assert!(
+            runner
+                .main_reactor()
+                .storage()
+                .read_execution_info(original_hash)
+                .is_none(),
+            "the replaced transaction should never be included in a block"
+        );
+    }
+
+    assert_eq!(
+        evm_account_at(&mut test.fixture, final_block_height, sender).nonce(),
+        1
+    );
+    assert_eq!(
+        evm_balance(&mut test.fixture, replacement_recipient, final_block_height),
+        U512::one()
+    );
+}
+
+/// An EVM transaction carries no timestamp or TTL: each node records its own, from when it first
+/// received the transaction, so the records of different nodes differ. A block includes the
+/// transaction with its proposer's record, which the block's extensions prove, and once the block
+/// is executed every node aligns its own record with it.
+#[tokio::test]
+async fn should_align_recorded_subjective_expiration_of_evm_transaction_with_executed_block() {
+    let evm_config = EvmConfig {
+        enabled: true,
+        chain_id: 0x4353_50FF,
+        spec: EvmSpec::Osaka,
+        block_gas_limit: 30_000_000,
+        base_fee: 1,
+        wei_per_mote: DEFAULT_WEI_PER_MOTE,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2265,95 +2649,124 @@ async fn should_gossip_client_evm_transactions_as_a_batch() {
         .await;
 
     let recipient = evm::Address::new([0x22; evm::ADDRESS_LENGTH]);
-    let transactions: Vec<_> = (0..3)
-        .map(|nonce| {
-            Transaction::from(signed_evm_value_transfer_transaction_with_nonce(
-                evm_config.chain_id,
-                nonce,
-                recipient,
-                21_000,
-                0,
-            ))
-        })
-        .collect();
-    let sender = transactions[0]
+    let transaction = Transaction::from(signed_evm_legacy_transaction(TxLegacy {
+        chain_id: Some(evm_config.chain_id),
+        nonce: 0,
+        gas_price: EVM_TEST_GAS_PRICE,
+        gas_limit: 21_000,
+        to: TxKind::Call(AlloyAddress::from(recipient.value())),
+        value: U256::from(DEFAULT_WEI_PER_MOTE),
+        input: AlloyBytes::new(),
+    }));
+    let transaction_hash = transaction.hash();
+    assert!(
+        has_subjective_expiration(&transaction_hash),
+        "an EVM transaction should have a subjective expiration"
+    );
+    let sender = transaction
         .as_evm()
         .expect("should be an EVM transaction")
         .from();
     seed_evm_account(&mut test.fixture, sender, U512::from(EVM_INITIAL_BALANCE));
-    // The acceptor reads the latest block's state, so let the seeded account land in a block.
     let next_height = test.fixture.highest_complete_block().height() + 1;
     test.fixture
         .run_until_block_height(next_height, ONE_MIN)
         .await;
 
-    // Submit the whole run, in nonce order, to one node only.
-    let origin = *test
+    // Each node receives the transaction from a client, at a different time.
+    let node_ids: Vec<NodeId> = test.fixture.network.nodes().keys().copied().collect();
+    for node_id in &node_ids {
+        let runner = test
+            .fixture
+            .network
+            .nodes_mut()
+            .get_mut(node_id)
+            .expect("node should exist");
+        let stored = transaction.clone();
+        runner
+            .process_injected_effects(|effect_builder| {
+                effect_builder.put_transaction_to_storage(stored).ignore()
+            })
+            .await;
+        let announced = Arc::new(transaction.clone());
+        runner
+            .process_injected_effects(|effect_builder| {
+                effect_builder
+                    .announce_new_transaction_accepted(announced, crate::utils::Source::Client)
+                    .ignore()
+            })
+            .await;
+        let node_id = *node_id;
+        test.fixture
+            .run_until(
+                move |nodes| {
+                    nodes[&node_id]
+                        .main_reactor()
+                        .storage()
+                        .read_subjective_expiration_data(transaction_hash)
+                        .is_some()
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let recorded: BTreeMap<NodeId, (Timestamp, TimeDiff)> = test
         .fixture
         .network
         .nodes()
-        .keys()
-        .next()
-        .expect("should have a node");
-    for transaction in &transactions {
-        let transaction = transaction.clone();
-        test.fixture
-            .network
-            .nodes_mut()
-            .get_mut(&origin)
-            .expect("origin node should exist")
-            .process_injected_effects(|effect_builder| {
-                effect_builder.try_accept_transaction(transaction).ignore()
-            })
-            .await;
-    }
-    for transaction in &transactions {
-        test.fixture
-            .run_until_executed_transaction(&transaction.hash(), Duration::from_secs(60))
-            .await;
-    }
+        .iter()
+        .map(|(node_id, runner)| {
+            let subjective_expiration_data = runner
+                .main_reactor()
+                .storage()
+                .read_subjective_expiration_data(transaction_hash)
+                .expect("each node should record when it received the transaction");
+            assert_eq!(subjective_expiration_data.1, evm_config.transaction_ttl);
+            (*node_id, subjective_expiration_data)
+        })
+        .collect();
+    assert_eq!(
+        recorded.values().collect::<BTreeSet<_>>().len(),
+        recorded.len(),
+        "each node should have its own record"
+    );
 
-    for (node_id, runner) in test.fixture.network.nodes() {
+    test.fixture
+        .run_until_executed_transaction(&transaction_hash, Duration::from_secs(60))
+        .await;
+    let ExecutionResult::Evm(result) = test.fixture.transaction_execution_result(&transaction_hash)
+    else {
+        panic!("expected EVM execution result");
+    };
+    assert_eq!(result.receipt.status, evm::ReceiptStatus::Success);
+
+    for runner in test.fixture.network.nodes().values() {
         let storage = runner.main_reactor().storage();
-        let block_heights: BTreeSet<u64> = transactions
-            .iter()
-            .map(|transaction| {
-                let execution_info = storage
-                    .read_execution_info(transaction.hash())
-                    .expect("transaction should have been executed");
-                let ExecutionResult::Evm(result) = execution_info
-                    .execution_result
-                    .expect("execution result should be stored")
-                else {
-                    panic!("expected EVM execution result");
-                };
-                assert_eq!(result.receipt.status, evm::ReceiptStatus::Success);
-                execution_info.block_height
-            })
-            .collect();
+        let block = storage
+            .read_block_including_transaction(transaction_hash)
+            .expect("each node should store the block");
+        let block_extensions = storage
+            .read_block_extensions_by_hash(*block.hash())
+            .expect("a block with an EVM transaction should have extensions");
+        block_extensions
+            .verify(&block)
+            .expect("block extensions should verify against the block");
+        let canonical = block_extensions
+            .canonical_expiration(&transaction_hash)
+            .expect("the block extensions should hold the transaction's canonical expiration");
+        // The block includes the transaction with its proposer's record.
+        assert!(recorded.values().any(|recorded| *recorded == canonical));
         assert_eq!(
-            block_heights.len(),
-            1,
-            "the run should be proposed in one block"
+            storage.read_subjective_expiration_data(transaction_hash),
+            Some(canonical),
+            "each node should align its record with the executed block"
         );
-        if *node_id != origin {
-            assert!(
-                runner
-                    .main_reactor()
-                    .evm_transaction_batch_gossiper
-                    .items_received()
-                    > 0,
-                "the other node should have received the run as a batch"
-            );
-            assert_eq!(
-                runner
-                    .main_reactor()
-                    .evm_transaction_batcher
-                    .fetched_batches(),
-                1,
-                "the other node should have fetched all of the batch's transactions"
-            );
-        }
+        storage
+            .read_approvals_hashes_by_hash(*block.hash())
+            .expect("each node should store the approvals hashes")
+            .verify(&block)
+            .expect("approvals hashes should verify against the block");
     }
 }
 
@@ -2366,7 +2779,7 @@ async fn should_reduce_total_supply_for_evm_burns_and_rounding_without_debiting_
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2495,7 +2908,7 @@ async fn should_prelink_ed25519_proposer_coinbase_for_evm_execution() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2595,7 +3008,7 @@ async fn should_apply_casper_fee_and_refund_handling_to_evm_transaction() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2666,7 +3079,7 @@ async fn should_apply_no_refund_to_eip1559_max_fee_headroom() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2733,7 +3146,7 @@ async fn should_require_balance_for_eip1559_signed_maximum() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2802,7 +3215,13 @@ async fn should_require_balance_for_eip1559_signed_maximum() {
     assert_eq!(execution_result.receipt.gas_used, 0);
     assert_eq!(execution_result.cost, U512::zero());
     assert_eq!(execution_result.refund, U512::zero());
-    assert!(execution_result.effects.is_empty());
+    assert_only_nonce_consumed(
+        &mut test.fixture,
+        &execution_result,
+        sender,
+        block_height,
+        1,
+    );
     assert_eq!(
         evm_balance(&mut test.fixture, sender, block_height),
         base_fee_amount
@@ -2818,7 +3237,7 @@ async fn should_apply_refund_policy_to_evm_revert_and_halt() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2936,7 +3355,7 @@ async fn should_reject_evm_transaction_when_value_and_fee_exceed_balance() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -2987,7 +3406,13 @@ async fn should_reject_evm_transaction_when_value_and_fee_exceed_balance() {
     assert_eq!(execution_result.receipt.gas_used, 0);
     assert_eq!(execution_result.cost, U512::zero());
     assert_eq!(execution_result.refund, U512::zero());
-    assert!(execution_result.effects.is_empty());
+    assert_only_nonce_consumed(
+        &mut test.fixture,
+        &execution_result,
+        sender,
+        block_height,
+        1,
+    );
 
     let final_balance = evm_balance(&mut test.fixture, sender, block_height);
     assert_eq!(final_balance, U512::from(EVM_INITIAL_BALANCE));
@@ -3016,7 +3441,7 @@ async fn should_not_seed_evm_accounts_at_genesis() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -3069,6 +3494,131 @@ async fn should_not_seed_evm_accounts_at_genesis() {
 }
 
 #[tokio::test]
+async fn should_commit_to_empty_canonical_expirations_of_block_without_evm_transactions() {
+    let config = SingleTransactionTestCase::default_test_config()
+        .with_evm_config(evm_test_config(0x4353_50FF));
+    let mut test = SingleTransactionTestCase::new(
+        Arc::clone(&ALICE_SECRET_KEY),
+        Arc::clone(&BOB_SECRET_KEY),
+        Arc::clone(&CHARLIE_SECRET_KEY),
+        Some(config),
+    )
+    .await;
+    test.fixture
+        .run_until_consensus_in_era(ERA_ONE, ONE_MIN)
+        .await;
+
+    let block = test.fixture.highest_complete_block();
+    assert_eq!(
+        block
+            .all_transaction_hashes()
+            .filter(has_subjective_expiration)
+            .count(),
+        0
+    );
+    let registry = query_global_state(
+        &mut test.fixture,
+        *block.state_root_hash(),
+        Key::ChecksumRegistry,
+    )
+    .expect("should have a checksum registry");
+    let StoredValue::CLValue(cl_value) = *registry else {
+        panic!("checksum registry should be a CLValue");
+    };
+    let registry: BTreeMap<String, Digest> =
+        cl_value.into_t().expect("checksum registry should decode");
+    // Like the approvals checksum, the entry is present even when there is nothing to cover.
+    assert_eq!(
+        registry.get(CANONICAL_EXPIRATIONS_CHECKSUM_NAME),
+        Some(
+            &compute_canonical_expirations_checksum(&CanonicalExpirations::new())
+                .expect("should compute checksum")
+        )
+    );
+}
+
+#[tokio::test]
+async fn should_reject_evm_transaction_from_unknown_sender_submitted_by_client() {
+    let evm_config = evm_test_config(0x4353_50FF);
+    let config = SingleTransactionTestCase::default_test_config().with_evm_config(evm_config);
+    let mut test = SingleTransactionTestCase::new(
+        Arc::clone(&ALICE_SECRET_KEY),
+        Arc::clone(&BOB_SECRET_KEY),
+        Arc::clone(&CHARLIE_SECRET_KEY),
+        Some(config),
+    )
+    .await;
+    test.fixture
+        .run_until_consensus_in_era(ERA_ONE, ONE_MIN)
+        .await;
+
+    // A sender nothing was ever sent to: it has no EVM records, no Casper account and no purse.
+    let transaction = TxLegacy {
+        chain_id: Some(0x4353_50FF),
+        nonce: 0,
+        gas_price: EVM_TEST_GAS_PRICE,
+        gas_limit: 21_000,
+        to: TxKind::Call(AlloyAddress::from([0x22; evm::ADDRESS_LENGTH])),
+        value: U256::ZERO,
+        input: AlloyBytes::new(),
+    };
+    let evm_transaction = signed_evm_legacy_transaction_with_key(&[0x77; 32], transaction);
+    let transaction_hash = TransactionHash::from(evm_transaction.hash());
+    let sender = evm_transaction.from();
+    let transaction = Transaction::from(evm_transaction);
+
+    let results = Arc::new(std::sync::Mutex::new(vec![]));
+    for runner in test.fixture.network.runners_mut() {
+        let transaction = transaction.clone();
+        let results = Arc::clone(&results);
+        runner
+            .process_injected_effects(|effect_builder| {
+                async move {
+                    let result = effect_builder.try_accept_transaction(transaction).await;
+                    results.lock().unwrap().push(result);
+                }
+                .ignore()
+            })
+            .await;
+    }
+    let final_block_height = test.fixture.highest_complete_block().height() + 2;
+    test.fixture
+        .run_until_block_height(final_block_height, ONE_MIN)
+        .await;
+
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), test.fixture.network.nodes().len());
+    for result in results.iter() {
+        assert!(
+            matches!(
+                result.as_ref().map_err(|error| &**error),
+                Err(crate::components::transaction_acceptor::Error::Parameters {
+                    failure:
+                        crate::components::transaction_acceptor::ParameterFailure::UnknownBalance { .. },
+                    ..
+                })
+            ),
+            "expected the unknown balance to be rejected, got {result:?}"
+        );
+    }
+    for runner in test.fixture.network.nodes().values() {
+        let storage = runner.main_reactor().storage();
+        assert!(storage.get_transaction_by_hash(transaction_hash).is_none());
+        assert!(storage.read_execution_info(transaction_hash).is_none());
+    }
+    let state_root_hash = *test.fixture.highest_complete_block().state_root_hash();
+    for key in [
+        Key::Evm(EvmAddr::Account(sender)),
+        Key::Evm(EvmAddr::Nonce(sender)),
+    ] {
+        assert!(
+            query_global_state(&mut test.fixture, state_root_hash, key).is_none(),
+            "nothing should be recorded for the sender under {key}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn should_transfer_to_evm_address_with_native_transfer() {
     let evm_config = EvmConfig {
         enabled: true,
@@ -3077,7 +3627,7 @@ async fn should_transfer_to_evm_address_with_native_transfer() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,
@@ -3159,7 +3709,7 @@ async fn should_reject_native_transfer_to_evm_contract_address() {
         block_gas_limit: 30_000_000,
         base_fee: 1,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: vec![TransactionLaneDefinition::new(
             100,
             u64::MAX,

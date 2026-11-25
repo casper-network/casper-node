@@ -408,6 +408,7 @@ impl MainReactor {
                 ExecutableBlock::from_finalized_block_and_transactions(
                     genesis_switch_block,
                     vec![],
+                    Default::default(),
                 ),
                 MetaBlockState::new_not_to_be_gossiped(),
             )
@@ -473,7 +474,11 @@ impl MainReactor {
         Some(
             effect_builder
                 .enqueue_block_for_execution(
-                    ExecutableBlock::from_finalized_block_and_transactions(finalized_block, vec![]),
+                    ExecutableBlock::from_finalized_block_and_transactions(
+                        finalized_block,
+                        vec![],
+                        Default::default(),
+                    ),
                     MetaBlockState::new_not_to_be_gossiped(),
                 )
                 .ignore(),

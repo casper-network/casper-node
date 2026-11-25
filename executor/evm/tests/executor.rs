@@ -123,7 +123,7 @@ fn executor_with_base_fee(spec: EvmSpec, base_fee: u64) -> EvmExecutor {
         block_gas_limit: 30_000_000,
         base_fee,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: Vec::new(),
         preinstalls: Default::default(),
     })
@@ -645,12 +645,28 @@ fn legacy_transaction_to(
     };
     let tx = tx.into_signed(Signature::test_signature().with_parity(true));
     let envelope: TxEnvelope = tx.into();
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode")
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
+}
+
+fn signed_legacy_transfer(
+    secret: [u8; 32],
+    nonce: u64,
+    to: evm::Address,
+    value_motes: u64,
+) -> EvmTransaction {
+    let tx = TxLegacy {
+        chain_id: Some(7),
+        nonce,
+        gas_price: 1,
+        gas_limit: 100_000,
+        to: TxKind::Call(to_alloy_address(to)),
+        value: U256::from(value_motes) * U256::from(DEFAULT_WEI_PER_MOTE),
+        input: Default::default(),
+    };
+    let signature = secp256k1::sign_message(B256::from(secret), tx.signature_hash())
+        .expect("transaction signing should succeed");
+    let envelope: TxEnvelope = tx.into_signed(signature).into();
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
 }
 
 fn signed_create_transaction(value_motes: u64, init_code: Vec<u8>) -> EvmTransaction {
@@ -666,12 +682,7 @@ fn signed_create_transaction(value_motes: u64, init_code: Vec<u8>) -> EvmTransac
     let signature = secp256k1::sign_message(B256::from(SIGNING_SECRET), tx.signature_hash())
         .expect("transaction signing should succeed");
     let envelope: TxEnvelope = tx.into_signed(signature).into();
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode")
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
 }
 
 fn eip7702_transaction(
@@ -720,12 +731,8 @@ fn eip7702_transaction_with_access_list(
     let signature = secp256k1::sign_message(B256::from(SIGNING_SECRET), tx.signature_hash())
         .expect("transaction signing should succeed");
     let envelope: TxEnvelope = tx.into_signed(signature).into();
-    let transaction = EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode");
+    let transaction = EvmTransaction::from_signed_rlp(envelope.encoded_2718())
+        .expect("transaction should decode");
     (transaction, authority)
 }
 
@@ -743,12 +750,7 @@ fn eip2930_transaction(access_list: AccessList, nonce: u64) -> EvmTransaction {
     let signature = secp256k1::sign_message(B256::from(SIGNING_SECRET), tx.signature_hash())
         .expect("transaction signing should succeed");
     let envelope: TxEnvelope = tx.into_signed(signature).into();
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode")
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
 }
 
 fn eip1559_transaction_with_access_list(
@@ -771,12 +773,7 @@ fn eip1559_transaction_with_access_list(
     let signature = secp256k1::sign_message(B256::from(SIGNING_SECRET), tx.signature_hash())
         .expect("transaction signing should succeed");
     let envelope: TxEnvelope = tx.into_signed(signature).into();
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode")
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
 }
 
 fn signed_authorization(delegate: evm::Address, nonce: u64) -> AlloySignedAuthorization {
@@ -1683,6 +1680,126 @@ fn eip7702_access_list_prepays_intrinsic_gas() {
 }
 
 #[test]
+fn eip7702_authorization_creates_missing_authority_account() {
+    let executor = executor(EvmSpec::Osaka);
+    let deployer = evm::Address::new([1; 20]);
+    let authority = authorization_authority();
+    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
+    let delegate = deploy_code(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        deployer,
+        return_word_contract_init_code(42),
+    );
+    let (transaction, _) = eip7702_transaction(authority, delegate, 0, 0, Vec::new());
+    seed_evm_balance(
+        &mut tracking_copy,
+        transaction.from(),
+        U512::from(1_000_000_000u64),
+    );
+    // The authority has no records at all.
+    assert!(tracking_copy
+        .read(&Key::Evm(EvmAddr::Account(authority)))
+        .unwrap()
+        .is_none());
+
+    let outcome = execute_transaction(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        transaction,
+    );
+
+    assert_eq!(outcome.status, ExecutionStatus::Success);
+    assert_eq!(decode_word(&outcome.output), 42);
+    assert_eq!(read_evm_nonce(&mut tracking_copy, authority), 1);
+    let code_hash = read_code_hash(&mut tracking_copy, authority);
+    assert_eq!(
+        read_code(&mut tracking_copy, code_hash),
+        Some(delegation_code(delegate))
+    );
+    // The account is created as an EVM-native one, backed by its deterministic purse.
+    assert_eq!(
+        tracking_copy
+            .read(&Key::Evm(EvmAddr::Account(authority)))
+            .unwrap(),
+        Some(StoredValue::CLValue(
+            CLValue::from_t(Key::URef(evm::deterministic_purse(authority))).unwrap()
+        ))
+    );
+}
+
+#[test]
+fn eip7702_created_authority_account_can_send_its_own_transactions() {
+    let executor = executor(EvmSpec::Osaka);
+    let deployer = evm::Address::new([1; 20]);
+    let authority = authorization_authority();
+    let recipient = evm::Address::new([0xb2; 20]);
+    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
+    let delegate = deploy_code(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        deployer,
+        return_word_contract_init_code(42),
+    );
+
+    // A sponsor submits the authorization, creating the authority account.
+    let (authorization_tx, _) = eip7702_transaction(authority, delegate, 0, 0, Vec::new());
+    let sponsor = authorization_tx.from();
+    assert_ne!(sponsor, authority);
+    seed_evm_balance(&mut tracking_copy, sponsor, U512::from(1_000_000_000u64));
+    assert!(read_evm_identity(&mut tracking_copy, authority).is_none());
+    let outcome = execute_transaction(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        authorization_tx,
+    );
+    assert_eq!(outcome.status, ExecutionStatus::Success);
+    assert_eq!(read_evm_nonce(&mut tracking_copy, authority), 1);
+
+    // The sponsor funds the freshly created authority.
+    let outcome = execute_transaction(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        signed_legacy_transfer(SIGNING_SECRET, 1, authority, 10),
+    );
+    assert_eq!(outcome.status, ExecutionStatus::Success);
+    assert_eq!(read_balance(&mut tracking_copy, authority), U512::from(10));
+
+    // The authority signs its own transaction (its nonce is 1 after the
+    // authorization) sending value to an address with no records at all.
+    assert!(read_evm_identity(&mut tracking_copy, recipient).is_none());
+    let own_tx = signed_legacy_transfer(AUTHORIZATION_SECRET, 1, recipient, 3);
+    assert_eq!(own_tx.from(), authority);
+    let outcome = execute_transaction(&executor, &data_access_layer, &mut tracking_copy, own_tx);
+
+    assert_eq!(outcome.status, ExecutionStatus::Success);
+    assert_eq!(read_evm_nonce(&mut tracking_copy, authority), 2);
+    assert_eq!(read_balance(&mut tracking_copy, authority), U512::from(7));
+    // Sending a transaction does not disturb the authority's delegation.
+    let code_hash = read_code_hash(&mut tracking_copy, authority);
+    assert_eq!(
+        read_code(&mut tracking_copy, code_hash),
+        Some(delegation_code(delegate))
+    );
+    // The recipient is created as an EVM-native account holding the value.
+    assert_eq!(
+        read_evm_identity(&mut tracking_copy, recipient),
+        Some(Key::URef(evm::deterministic_purse(recipient)))
+    );
+    assert_eq!(read_balance(&mut tracking_copy, recipient), U512::from(3));
+    assert_eq!(read_evm_nonce(&mut tracking_copy, recipient), 0);
+    assert_eq!(
+        read_code_hash(&mut tracking_copy, recipient),
+        EMPTY_CODE_HASH
+    );
+}
+
+#[test]
 fn eip7702_stale_authorization_is_skipped() {
     let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
@@ -1923,7 +2040,7 @@ fn whole_mote_value_executes_in_wei_and_persists_without_dust() {
         block_gas_limit: 30_000_000,
         base_fee: 0,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: Vec::new(),
         preinstalls: Default::default(),
     });
@@ -2079,12 +2196,8 @@ fn selfdestruct_after_one_wei_transfer_reduces_supply_by_one_mote() {
         input: one_wei_transfer_then_selfdestruct_init_code(recipient).into(),
     };
     let tx = tx.into_signed(Signature::test_signature().with_parity(true));
-    let transaction = EvmTransaction::from_signed_rlp(
-        TxEnvelope::from(tx).encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .expect("transaction should decode");
+    let transaction = EvmTransaction::from_signed_rlp(TxEnvelope::from(tx).encoded_2718())
+        .expect("transaction should decode");
     seed_evm_balance(&mut tracking_copy, transaction.from(), U512::from(10u64));
 
     let outcome = executor
@@ -3218,7 +3331,7 @@ fn unchecked_call_with_calldata_does_not_underflow_unfunded_sender() {
         block_gas_limit: 30_000_000,
         base_fee: 1_000_000,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: Vec::new(),
         preinstalls: Default::default(),
     };
@@ -3421,7 +3534,7 @@ fn signed_transactions_reject_mismatched_chain_id() {
         block_gas_limit: 30_000_000,
         base_fee: 0,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
-        max_nonce_gap: 0,
+        transaction_ttl: casper_types::DEFAULT_EVM_TRANSACTION_TTL,
         transaction_lanes: Vec::new(),
         preinstalls: Default::default(),
     });

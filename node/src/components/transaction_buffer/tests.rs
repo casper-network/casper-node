@@ -1,14 +1,19 @@
-use std::iter;
+use std::{collections::BTreeSet, iter};
 
 use prometheus::Registry;
 use rand::{seq::SliceRandom, Rng};
 
 use super::*;
 use crate::{
-    components::fetcher::FetchItem,
+    components::consensus::BlockContext,
     effect::announcements::TransactionBufferAnnouncement::{self, TransactionsExpired},
+    effect::requests::TransactionBufferRequest,
     reactor::{EventQueueHandle, QueueKind, Scheduler},
     testing::LARGE_WASM_LANE_ID,
+    types::{
+        transaction::reservation::test_utils::{evm_address, signed_evm_transaction},
+        BlockPayload, NonceMismatch, Reservation,
+    },
     types::{transaction::transaction_v1_builder::TransactionV1Builder, FinalizedBlock},
     utils,
 };
@@ -34,7 +39,7 @@ fn get_appendable_block(
         .collect();
     transactions
         .iter()
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(transaction_buffer, transactions.len(), 0, 0);
 
     // now check how many transfers were added in the block; should not exceed the config limits.
@@ -213,9 +218,9 @@ fn register_transaction_and_check_size() {
         let valid_transactions: Vec<_> = (0..num_valid_transactions)
             .map(|_| create_valid_transaction(&mut rng, category, None, None))
             .collect();
-        valid_transactions
-            .iter()
-            .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        valid_transactions.iter().for_each(|transaction| {
+            transaction_buffer.register_transaction(transaction.clone(), None)
+        });
         assert_container_sizes(&transaction_buffer, valid_transactions.len(), 0, 0);
 
         // Try to register a duplicate transaction
@@ -223,7 +228,7 @@ fn register_transaction_and_check_size() {
             .get(rng.gen_range(0..num_valid_transactions))
             .unwrap()
             .clone();
-        transaction_buffer.register_transaction(duplicate_transaction.clone());
+        transaction_buffer.register_transaction(duplicate_transaction.clone(), None);
         assert_container_sizes(&transaction_buffer, valid_transactions.len(), 0, 0);
 
         // Insert transaction without footprint
@@ -233,7 +238,7 @@ fn register_transaction_and_check_size() {
             Transaction::from(deploy)
         };
         assert!(bad_transaction.verify().is_err());
-        transaction_buffer.register_transaction(bad_transaction);
+        transaction_buffer.register_transaction(bad_transaction, None);
         assert_container_sizes(&transaction_buffer, valid_transactions.len(), 0, 0);
     }
 }
@@ -263,7 +268,7 @@ fn register_block_with_valid_transactions() {
             .transactions(&txns)
             .build(&mut rng);
 
-        transaction_buffer.register_block(&block);
+        transaction_buffer.register_block(&block, None);
         assert_container_sizes(&transaction_buffer, txns.len(), txns.len(), 0);
     }
 }
@@ -285,7 +290,10 @@ fn register_finalized_block_with_valid_transactions() {
             .collect();
         let block = FinalizedBlock::random(&mut rng, &txns);
 
-        transaction_buffer.register_block_finalized(&block);
+        let reactor = MockReactor::new();
+        let effect_builder =
+            EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+        let _ = transaction_buffer.register_block_finalized(effect_builder, &block);
         assert_container_sizes(&transaction_buffer, txns.len(), txns.len(), 0);
     }
 }
@@ -310,9 +318,9 @@ fn get_proposable_transactions() {
         let transactions: Vec<_> = (0..50)
             .map(|_| create_valid_transaction(&mut rng, category, None, None))
             .collect();
-        transactions
-            .iter()
-            .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        transactions.iter().for_each(|transaction| {
+            transaction_buffer.register_transaction(transaction.clone(), None)
+        });
         assert_container_sizes(&transaction_buffer, transactions.len(), 0, 0);
 
         // Create a block with some transactions and register it with the transaction_buffer
@@ -321,7 +329,10 @@ fn get_proposable_transactions() {
             .collect();
         let txns: Vec<_> = block_transactions.to_vec();
         let block = FinalizedBlock::random(&mut rng, &txns);
-        transaction_buffer.register_block_finalized(&block);
+        let reactor = MockReactor::new();
+        let effect_builder =
+            EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+        let _ = transaction_buffer.register_block_finalized(effect_builder, &block);
         assert_container_sizes(
             &transaction_buffer,
             transactions.len() + block_transactions.len(),
@@ -773,7 +784,7 @@ fn generate_and_register_transactions(
                 .iter()
                 .chain(installs_upgrades.iter().chain(standards.iter())),
         )
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
 
     (transfers, stakings, installs_upgrades, standards)
 }
@@ -800,7 +811,7 @@ fn register_transactions_and_blocks() {
         .collect();
     valid_transactions
         .iter()
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(&transaction_buffer, valid_transactions.len(), 0, 0);
 
     // register a block with transactions
@@ -820,7 +831,7 @@ fn register_transactions_and_blocks() {
         .transactions(&txns)
         .build(&mut rng);
 
-    transaction_buffer.register_block(&block);
+    transaction_buffer.register_block(&block, None);
     assert_container_sizes(
         &transaction_buffer,
         block_transaction.len() + valid_transactions.len(),
@@ -832,7 +843,7 @@ fn register_transactions_and_blocks() {
     // are dead.
     block_transaction
         .iter()
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(
         &transaction_buffer,
         block_transaction.len() + valid_transactions.len(),
@@ -866,7 +877,7 @@ fn register_transactions_and_blocks() {
         .peekable();
     assert!(held_transactions.peek().is_some());
     held_transactions
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(
         &transaction_buffer,
         block_transaction.len() + valid_transactions.len(),
@@ -888,7 +899,9 @@ fn register_transactions_and_blocks() {
         pre_proposal_timestamp,
         &txns,
     );
-    transaction_buffer.register_block_finalized(&block);
+    let reactor = MockReactor::new();
+    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+    let _ = transaction_buffer.register_block_finalized(effect_builder, &block);
     assert_container_sizes(
         &transaction_buffer,
         block_transaction.len() + valid_transactions.len() + block.all_transactions().count(),
@@ -959,53 +972,6 @@ impl MockReactor {
 }
 
 #[tokio::test]
-async fn should_register_gossiped_transaction_batch_through_one_event() {
-    let mut rng = TestRng::new();
-    let mut transaction_buffer = TransactionBuffer::new(
-        Arc::new(Chainspec::default()),
-        Config::default(),
-        &Registry::new(),
-    )
-    .unwrap();
-    <TransactionBuffer as InitializedComponent<ReactorEvent>>::set_state(
-        &mut transaction_buffer,
-        ComponentState::Initialized,
-    );
-    let reactor = MockReactor::new();
-    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
-
-    let transactions: Vec<_> = (0..3)
-        .map(|_| create_valid_transaction(&mut rng, MINT_LANE_ID, None, None))
-        .collect();
-    let transaction_ids: Vec<_> = transactions
-        .iter()
-        .map(|transaction| transaction.fetch_id())
-        .collect();
-
-    // The whole batch is read from storage by a single request.
-    let effects = transaction_buffer.handle_event(
-        effect_builder,
-        &mut rng,
-        Event::ReceiveTransactionBatchGossiped(transaction_ids.clone()),
-    );
-    assert_eq!(effects.len(), 1);
-
-    // ... and registered by a single event.
-    let stored = transaction_ids
-        .into_iter()
-        .zip(transactions)
-        .map(|(transaction_id, transaction)| (transaction_id, Some(Box::new(transaction))))
-        .collect();
-    let effects = transaction_buffer.handle_event(
-        effect_builder,
-        &mut rng,
-        Event::StoredTransactionBatch(stored),
-    );
-    assert!(effects.is_empty());
-    assert_container_sizes(&transaction_buffer, 3, 0, 0);
-}
-
-#[tokio::test]
 async fn expire_transactions_and_check_announcement_when_transactions_are_of_one_lane() {
     let mut rng = TestRng::new();
 
@@ -1035,9 +1001,9 @@ async fn expire_transactions_and_check_announcement_when_transactions_are_of_one
             .map(|_| create_valid_transaction(&mut rng, category, Some(past_timestamp), Some(ttl)))
             .collect();
 
-        expired_transactions
-            .iter()
-            .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        expired_transactions.iter().for_each(|transaction| {
+            transaction_buffer.register_transaction(transaction.clone(), None)
+        });
         assert_container_sizes(&transaction_buffer, expired_transactions.len(), 0, 0);
 
         // include the last expired transaction in a block and register it
@@ -1049,16 +1015,16 @@ async fn expire_transactions_and_check_announcement_when_transactions_are_of_one
             .transactions(expired_txns.last())
             .build(&mut rng);
 
-        transaction_buffer.register_block(&block);
+        transaction_buffer.register_block(&block, None);
         assert_container_sizes(&transaction_buffer, expired_transactions.len(), 1, 0);
 
         // generate and register some valid transactions
         let transactions: Vec<_> = (0..num_transactions)
             .map(|_| create_valid_transaction(&mut rng, category, None, None))
             .collect();
-        transactions
-            .iter()
-            .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        transactions.iter().for_each(|transaction| {
+            transaction_buffer.register_transaction(transaction.clone(), None)
+        });
         assert_container_sizes(
             &transaction_buffer,
             transactions.len() + expired_transactions.len(),
@@ -1120,7 +1086,7 @@ async fn expire_transactions_and_check_announcement_when_transactions_are_of_ran
 
     expired_transactions
         .iter()
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(&transaction_buffer, expired_transactions.len(), 0, 0);
 
     // include the last expired transaction in a block and register it
@@ -1132,7 +1098,7 @@ async fn expire_transactions_and_check_announcement_when_transactions_are_of_ran
         .transactions(expired_txns.last())
         .build(&mut rng);
 
-    transaction_buffer.register_block(&block);
+    transaction_buffer.register_block(&block, None);
     assert_container_sizes(&transaction_buffer, expired_transactions.len(), 1, 0);
 
     // generate and register some valid transactions
@@ -1144,7 +1110,7 @@ async fn expire_transactions_and_check_announcement_when_transactions_are_of_ran
         .collect();
     transactions
         .iter()
-        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone()));
+        .for_each(|transaction| transaction_buffer.register_transaction(transaction.clone(), None));
     assert_container_sizes(
         &transaction_buffer,
         transactions.len() + expired_transactions.len(),
@@ -1225,7 +1191,7 @@ fn should_have_one_bucket_per_distinct_body_hash() {
         Some(ttl),
     );
     let deploy1_body_hash = *deploy1.header().body_hash();
-    transaction_buffer.register_transaction(deploy1.into());
+    transaction_buffer.register_transaction(deploy1.into(), None);
 
     let secret_key2 = SecretKey::random(&mut rng); // different signer
     let deploy2 = Deploy::random_contract_by_name(
@@ -1244,7 +1210,7 @@ fn should_have_one_bucket_per_distinct_body_hash() {
         deploy2.header().body_hash(),
         "1 & 2 should have same body hashes"
     );
-    transaction_buffer.register_transaction(deploy2.into());
+    transaction_buffer.register_transaction(deploy2.into(), None);
 
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 1, "should be 1 bucket");
@@ -1265,7 +1231,7 @@ fn should_have_one_bucket_per_distinct_body_hash() {
         deploy3.header().body_hash(),
         "1 & 3 should have same body hashes"
     );
-    transaction_buffer.register_transaction(deploy3.into());
+    transaction_buffer.register_transaction(deploy3.into(), None);
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 1, "should still be 1 bucket");
 
@@ -1285,7 +1251,7 @@ fn should_have_one_bucket_per_distinct_body_hash() {
         deploy4.header().body_hash(),
         "1 & 4 should have different body hashes"
     );
-    transaction_buffer.register_transaction(deploy4.into());
+    transaction_buffer.register_transaction(deploy4.into(), None);
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 2, "should be 2 buckets");
 
@@ -1299,7 +1265,7 @@ fn should_have_one_bucket_per_distinct_body_hash() {
         transfer5.header().body_hash(),
         "1 & 5 should have different body hashes"
     );
-    transaction_buffer.register_transaction(transfer5.into());
+    transaction_buffer.register_transaction(transfer5.into(), None);
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 3, "should be 3 buckets");
 }
@@ -1351,7 +1317,7 @@ fn should_have_diverse_proposable_blocks_with_stocked_buffer() {
             Some(last_timestamp),
             Some(ttl),
         );
-        transaction_buffer.register_transaction(deploy.into());
+        transaction_buffer.register_transaction(deploy.into(), None);
         assert_eq!(
             transaction_buffer.buffer.len(),
             i + 1,
@@ -1365,6 +1331,7 @@ fn should_have_diverse_proposable_blocks_with_stocked_buffer() {
         transaction_buffer.register_transaction(
             Deploy::random_valid_native_transfer_with_timestamp_and_ttl(rng, last_timestamp, ttl)
                 .into(),
+            None,
         );
         assert_eq!(
             transaction_buffer.buffer.len(),
@@ -1456,7 +1423,7 @@ fn should_be_empty_if_no_time_until_expiry() {
         Some(ttl),
     );
     let deploy1_body_hash = *deploy1.header().body_hash();
-    transaction_buffer.register_transaction(deploy1.into());
+    transaction_buffer.register_transaction(deploy1.into(), None);
 
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 1, "should be 1 buckets");
@@ -1471,7 +1438,7 @@ fn should_be_empty_if_no_time_until_expiry() {
         transfer2.header().body_hash(),
         "1 & 2 should have different body hashes"
     );
-    transaction_buffer.register_transaction(transfer2.into());
+    transaction_buffer.register_transaction(transfer2.into(), None);
     let buckets = transaction_buffer.buckets(GAS_PRICE_TOLERANCE);
     assert!(buckets.len() == 2, "should be 2 buckets");
 
@@ -1509,7 +1476,7 @@ fn register_random_deploys_unique_hashes(
     })
     .take(num_deploys);
     for deploy in deploys {
-        transaction_buffer.register_transaction(deploy.into());
+        transaction_buffer.register_transaction(deploy.into(), None);
     }
 }
 
@@ -1532,7 +1499,7 @@ fn register_random_deploys_same_hash(
     })
     .take(num_deploys);
     for deploy in deploys {
-        transaction_buffer.register_transaction(deploy.into());
+        transaction_buffer.register_transaction(deploy.into(), None);
     }
 }
 
@@ -1602,6 +1569,38 @@ fn test_buckets_mixed_load() {
 
 const EVM_LANE_ID: u8 = 100;
 
+fn executed_tip(height: u64) -> ExecutedTip {
+    ExecutedTip {
+        height,
+        state_root_hash: Digest::hash(height.to_le_bytes()),
+    }
+}
+
+/// Sets the nonces of EVM accounts in the state of the highest executed block.
+/// The account of the test EVM key whose bytes are all `key`.
+fn evm_account(key: u8) -> AccountAddress {
+    AccountAddress::Evm(evm_address(key))
+}
+
+fn set_evm_nonces(
+    transaction_buffer: &mut TransactionBuffer,
+    nonces: impl IntoIterator<Item = (evm::Address, u64)>,
+) {
+    let nonces = nonces
+        .into_iter()
+        .map(|(address, nonce)| (AccountAddress::Evm(address), nonce));
+    let tip = transaction_buffer
+        .evm_nonce_cache
+        .tip()
+        .unwrap_or_else(|| executed_tip(0));
+    transaction_buffer.evm_nonce_cache.reset_tip(tip);
+    assert!(transaction_buffer
+        .evm_nonce_cache
+        .insert_fetched(tip, nonces));
+}
+
+/// A buffer for EVM transactions in one lane, holding `footprints`, where each sender's nonce in
+/// executed state is the lowest nonce among its footprints.
 fn evm_transaction_buffer(
     footprints: &[TransactionFootprint],
     max_transaction_count: u64,
@@ -1626,24 +1625,42 @@ fn evm_transaction_buffer(
     transaction_buffer
         .prices
         .insert(ERA_ONE, DEFAULT_MINIMUM_GAS_PRICE);
+    let mut lowest_nonces: HashMap<evm::Address, u64> = HashMap::new();
     for footprint in footprints {
-        transaction_buffer.buffer.insert(
-            footprint.transaction_hash(),
-            (
-                footprint.timestamp().saturating_add(footprint.ttl()),
-                Some(footprint.clone()),
-            ),
-        );
+        insert_footprint(&mut transaction_buffer, footprint);
+        let (sender, nonce) = footprint.evm_sender_nonce().expect("EVM footprint");
+        let lowest = lowest_nonces.entry(sender).or_insert(nonce);
+        *lowest = (*lowest).min(nonce);
     }
+    set_evm_nonces(&mut transaction_buffer, lowest_nonces);
     transaction_buffer
 }
 
-/// Proposes a block from the given EVM footprints and returns `(sender, nonce)` for each
-/// proposed transaction, in execution order.
-fn propose_evm(footprints: &[TransactionFootprint]) -> Vec<(evm::Address, u64)> {
-    let mut transaction_buffer = evm_transaction_buffer(footprints, 20);
-    let (proposed, _) = propose_evm_from(&mut transaction_buffer, footprints, Timestamp::now());
-    proposed
+fn insert_footprint(transaction_buffer: &mut TransactionBuffer, footprint: &TransactionFootprint) {
+    transaction_buffer.buffer.insert(
+        footprint.transaction_hash(),
+        (
+            footprint.timestamp().saturating_add(footprint.ttl()),
+            Some(footprint.clone()),
+        ),
+    );
+}
+
+/// Proposes a block and returns its transaction hashes, in execution order.
+fn propose(
+    transaction_buffer: &mut TransactionBuffer,
+    timestamp: Timestamp,
+) -> Vec<TransactionHash> {
+    let expiry = timestamp.saturating_add(TimeDiff::from_seconds(1));
+    let payload = transaction_buffer
+        .appendable_block(timestamp, ERA_ONE, expiry)
+        .into_block_payload(vec![], Default::default(), false);
+    payload
+        .finalized_payload()
+        .values()
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// Proposes a block from `transaction_buffer` and returns `(sender, nonce)` for each proposed
@@ -1653,16 +1670,7 @@ fn propose_evm_from(
     footprints: &[TransactionFootprint],
     timestamp: Timestamp,
 ) -> (Vec<(evm::Address, u64)>, Vec<TransactionHash>) {
-    let expiry = timestamp.saturating_add(TimeDiff::from_seconds(1));
-    let payload = transaction_buffer
-        .appendable_block(timestamp, ERA_ONE, expiry)
-        .into_block_payload(vec![], Default::default(), false);
-    let transaction_hashes: Vec<_> = payload
-        .finalized_payload()
-        .values()
-        .flatten()
-        .copied()
-        .collect();
+    let transaction_hashes = propose(transaction_buffer, timestamp);
     let proposed = transaction_hashes
         .iter()
         .map(|transaction_hash| {
@@ -1684,8 +1692,14 @@ fn nonces_of(proposed: &[(evm::Address, u64)], sender: evm::Address) -> Vec<u64>
         .collect()
 }
 
+fn is_dead(transaction_buffer: &TransactionBuffer, footprint: &TransactionFootprint) -> bool {
+    transaction_buffer
+        .dead
+        .contains(&footprint.transaction_hash())
+}
+
 #[test]
-fn should_propose_evm_senders_round_robin_in_nonce_order() {
+fn should_propose_lowest_nonce_of_each_evm_sender() {
     let mut rng = TestRng::new();
     let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
     let b = evm::Address::new([0xbb; evm::ADDRESS_LENGTH]);
@@ -1696,64 +1710,1720 @@ fn should_propose_evm_senders_round_robin_in_nonce_order() {
         })
         .collect();
 
-    let proposed = propose_evm(&footprints);
+    // A proposal holds one transaction per account: each sender's lowest nonce.
+    let mut transaction_buffer = evm_transaction_buffer(&footprints, 20);
+    let (proposed, _) = propose_evm_from(&mut transaction_buffer, &footprints, Timestamp::now());
+    assert_eq!(nonces_of(&proposed, a), vec![3]);
+    assert_eq!(nonces_of(&proposed, b), vec![6]);
+    assert!(footprints
+        .iter()
+        .all(|footprint| !is_dead(&transaction_buffer, footprint)));
+}
 
-    assert_eq!(nonces_of(&proposed, a), vec![3, 4, 5]);
-    assert_eq!(nonces_of(&proposed, b), vec![6, 7, 8]);
-    assert!(
-        proposed.windows(2).all(|pair| pair[0].0 != pair[1].0),
-        "senders should alternate: {proposed:?}"
+#[test]
+fn should_not_propose_evm_transaction_whose_nonce_is_unknown() {
+    let mut rng = TestRng::new();
+    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
+    let footprint = TransactionFootprint::random_evm(EVM_LANE_ID, a, 0, &mut rng);
+    let mut transaction_buffer = evm_transaction_buffer(&[], 20);
+    insert_footprint(&mut transaction_buffer, &footprint);
+
+    assert!(propose(&mut transaction_buffer, Timestamp::now()).is_empty());
+    assert!(!is_dead(&transaction_buffer, &footprint));
+}
+
+#[test]
+fn should_discard_evm_transactions_whose_nonce_was_consumed() {
+    let mut rng = TestRng::new();
+    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
+    let footprints: Vec<_> = [0, 1, 2]
+        .into_iter()
+        .map(|nonce| TransactionFootprint::random_evm(EVM_LANE_ID, a, nonce, &mut rng))
+        .collect();
+    let mut transaction_buffer = evm_transaction_buffer(&footprints, 20);
+    set_evm_nonces(&mut transaction_buffer, [(a, 2)]);
+
+    let (proposed, _) = propose_evm_from(&mut transaction_buffer, &footprints, Timestamp::now());
+
+    assert_eq!(nonces_of(&proposed, a), vec![2]);
+    assert!(is_dead(&transaction_buffer, &footprints[0]));
+    assert!(is_dead(&transaction_buffer, &footprints[1]));
+}
+
+#[test]
+fn should_propose_latest_of_repeated_evm_nonces() {
+    let mut rng = TestRng::new();
+    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
+    let now = Timestamp::now();
+    let replaced: Vec<_> = (1..=2)
+        .map(|offset| {
+            TransactionFootprint::random_evm(EVM_LANE_ID, a, 0, &mut rng)
+                .with_timestamp(now.saturating_sub(TimeDiff::from_millis(offset)))
+        })
+        .collect();
+    let latest = TransactionFootprint::random_evm(EVM_LANE_ID, a, 0, &mut rng).with_timestamp(now);
+    let mut footprints = vec![latest.clone()];
+    footprints.extend(replaced.iter().cloned());
+    let mut transaction_buffer = evm_transaction_buffer(&footprints, 20);
+
+    let (_, hashes) = propose_evm_from(&mut transaction_buffer, &footprints, Timestamp::now());
+
+    assert_eq!(hashes, vec![latest.transaction_hash()]);
+    // The replaced transactions stay buffered in case the proposal is abandoned; they are
+    // discarded once the nonce is consumed by execution.
+    assert!(replaced
+        .iter()
+        .all(|footprint| !is_dead(&transaction_buffer, footprint)));
+}
+
+#[test]
+fn should_break_evm_nonce_timestamp_tie_by_lower_hash() {
+    let mut rng = TestRng::new();
+    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
+    let now = Timestamp::now();
+    let mut footprints: Vec<_> = (0..3)
+        .map(|_| TransactionFootprint::random_evm(EVM_LANE_ID, a, 0, &mut rng).with_timestamp(now))
+        .collect();
+    footprints.sort_by_key(TransactionFootprint::transaction_hash);
+    let mut transaction_buffer = evm_transaction_buffer(&footprints, 20);
+
+    let (_, hashes) = propose_evm_from(&mut transaction_buffer, &footprints, Timestamp::now());
+
+    assert_eq!(hashes, vec![footprints[0].transaction_hash()]);
+}
+
+// Tests driving the buffer with real signed EVM transactions and blocks.
+
+fn mock_effect_builder() -> (MockReactor, EffectBuilder<ReactorEvent>) {
+    let reactor = MockReactor::new();
+    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+    (reactor, effect_builder)
+}
+
+/// Whether `transaction_hash` is held for any proposed block.
+fn is_held(transaction_buffer: &TransactionBuffer, transaction_hash: &TransactionHash) -> bool {
+    transaction_buffer
+        .hold
+        .values()
+        .any(|held| held.contains(transaction_hash))
+}
+
+fn evm_transaction(key: u8, nonce: u64, authorizations: &[(u8, u64)], salt: u64) -> Transaction {
+    Transaction::from(signed_evm_transaction(key, nonce, authorizations, salt))
+}
+
+/// Registers `transaction` as first seen at `timestamp`.
+fn register_at(
+    transaction_buffer: &mut TransactionBuffer,
+    transaction: &Transaction,
+    timestamp: Timestamp,
+) {
+    transaction_buffer.register_transaction(
+        transaction.clone(),
+        Some((timestamp, TimeDiff::from_seconds(600))),
     );
 }
 
-#[test]
-fn should_propose_evm_nonce_gaps_as_they_are() {
-    let mut rng = TestRng::new();
-    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
-    let footprints: Vec<_> = [0, 1, 3, 6]
-        .into_iter()
-        .map(|nonce| TransactionFootprint::random_evm(EVM_LANE_ID, a, nonce, &mut rng))
-        .collect();
-
-    assert_eq!(nonces_of(&propose_evm(&footprints), a), vec![0, 1, 3, 6]);
+/// Runs `effects` and handles what they request: storage reads of transactions are answered from
+/// `stored`, and global state nonce queries from `state_nonces` (missing accounts have nonce 0).
+/// Returns the events the effects produce.
+async fn run_effects(
+    reactor: &MockReactor,
+    effects: Effects<Event>,
+    stored: &[Transaction],
+    state_nonces: &HashMap<evm::Address, u64>,
+) -> Vec<Event> {
+    let handles: Vec<_> = effects.into_iter().map(tokio::spawn).collect();
+    let mut events = vec![];
+    for handle in handles {
+        loop {
+            if handle.is_finished() {
+                break;
+            }
+            let popped = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                reactor.scheduler.pop(),
+            )
+            .await;
+            let Ok(((_, reactor_event), _)) = popped else {
+                continue;
+            };
+            match reactor_event {
+                ReactorEvent::Storage(StorageRequest::GetTransactions {
+                    transaction_hashes,
+                    responder,
+                }) => {
+                    let found = transaction_hashes
+                        .iter()
+                        .map(|transaction_hash| {
+                            stored
+                                .iter()
+                                .find(|transaction| transaction.hash() == *transaction_hash)
+                                .map(|transaction| (transaction.clone(), None))
+                        })
+                        .collect();
+                    responder.respond(found).await;
+                }
+                ReactorEvent::Storage(StorageRequest::GetTransactionReservations {
+                    transaction_hashes,
+                    responder,
+                }) => {
+                    let reservations = transaction_hashes
+                        .iter()
+                        .filter_map(|transaction_hash| {
+                            let transaction = stored
+                                .iter()
+                                .find(|transaction| transaction.hash() == *transaction_hash)?;
+                            Some(TransactionReservation {
+                                transaction_hash: *transaction_hash,
+                                reservation: Reservation::of_transaction(transaction)?,
+                            })
+                        })
+                        .collect();
+                    responder.respond(reservations).await;
+                }
+                ReactorEvent::ContractRuntime(ContractRuntimeRequest::Query {
+                    request,
+                    responder,
+                }) => {
+                    let Key::Evm(EvmAddr::Nonce(account)) = request.key() else {
+                        panic!("unexpected query {:?}", request.key());
+                    };
+                    let result = match state_nonces.get(&account) {
+                        Some(nonce) => QueryResult::Success {
+                            value: Box::new(StoredValue::CLValue(
+                                casper_types::CLValue::from_t(*nonce).unwrap(),
+                            )),
+                            proofs: vec![],
+                        },
+                        None => QueryResult::ValueNotFound(String::new()),
+                    };
+                    responder.respond(result).await;
+                }
+                other => panic!("unexpected reactor event {other:?}"),
+            }
+        }
+        events.extend(handle.await.unwrap());
+    }
+    events
 }
 
-#[test]
-fn should_propose_repeated_evm_nonces_as_they_are() {
-    let mut rng = TestRng::new();
-    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
-    let footprints: Vec<_> = [0, 1, 1, 2]
-        .into_iter()
-        .map(|nonce| TransactionFootprint::random_evm(EVM_LANE_ID, a, nonce, &mut rng))
-        .collect();
-
-    assert_eq!(nonces_of(&propose_evm(&footprints), a), vec![0, 1, 1, 2]);
+/// Handles `event`, running the effects it produces and handling the events they produce in turn.
+async fn handle_fully(
+    rng: &mut TestRng,
+    transaction_buffer: &mut TransactionBuffer,
+    reactor: &MockReactor,
+    effect_builder: EffectBuilder<ReactorEvent>,
+    event: Event,
+    stored: &[Transaction],
+    state_nonces: &HashMap<evm::Address, u64>,
+) {
+    let mut pending = vec![event];
+    while let Some(event) = pending.pop() {
+        let effects = transaction_buffer.handle_event(effect_builder, rng, event);
+        pending.extend(run_effects(reactor, effects, stored, state_nonces).await);
+    }
 }
 
-#[test]
-fn should_propose_rest_of_evm_run_left_out_by_full_lane_in_next_proposal() {
-    let mut rng = TestRng::new();
-    let a = evm::Address::new([0xaa; evm::ADDRESS_LENGTH]);
-    let b = evm::Address::new([0xbb; evm::ADDRESS_LENGTH]);
-    let footprints: Vec<_> = [(a, 0), (a, 1), (a, 2), (b, 0), (b, 1), (b, 2)]
-        .into_iter()
-        .map(|(sender, nonce)| {
-            TransactionFootprint::random_evm(EVM_LANE_ID, sender, nonce, &mut rng)
+fn proposed_block(timestamp: Timestamp, transactions: &[&Transaction]) -> ProposedBlock<ClContext> {
+    let hashes = transactions
+        .iter()
+        .map(|transaction| (transaction.hash(), BTreeSet::new()))
+        .collect();
+    let payload = BlockPayload::new(
+        BTreeMap::from([(EVM_LANE_ID, hashes)]),
+        vec![],
+        Default::default(),
+        false,
+        DEFAULT_MINIMUM_GAS_PRICE,
+    );
+    ProposedBlock::new(Arc::new(payload), BlockContext::new(timestamp, vec![]))
+}
+
+fn finalized_block(
+    rng: &mut TestRng,
+    height: u64,
+    timestamp: Timestamp,
+    transactions: &[&Transaction],
+) -> FinalizedBlock {
+    FinalizedBlock::random_with_specifics(
+        rng,
+        ERA_ONE,
+        height,
+        false,
+        timestamp,
+        transactions.iter().copied(),
+    )
+}
+
+/// An executed block at `height` including `transactions`, which wrote `nonce_writes`.
+fn execute_block(
+    rng: &mut TestRng,
+    transaction_buffer: &mut TransactionBuffer,
+    height: u64,
+    timestamp: Timestamp,
+    transactions: &[&Transaction],
+    nonce_writes: impl IntoIterator<Item = (evm::Address, u64)>,
+) {
+    let block = TestBlockBuilder::new()
+        .era(ERA_ONE)
+        .height(height)
+        .timestamp(timestamp)
+        .state_root_hash(executed_tip(height).state_root_hash)
+        .transactions(transactions.iter().copied())
+        .build(rng);
+    transaction_buffer.register_block(&block, Some(nonce_writes.into_iter().collect()));
+}
+
+fn initialized_evm_buffer(max_transaction_count: u64) -> TransactionBuffer {
+    let mut transaction_buffer = evm_transaction_buffer(&[], max_transaction_count);
+    <TransactionBuffer as InitializedComponent<ReactorEvent>>::set_state(
+        &mut transaction_buffer,
+        ComponentState::Initialized,
+    );
+    transaction_buffer
+}
+
+/// Checks a proposal building on the highest executed block.
+async fn check_evm_nonces(
+    rng: &mut TestRng,
+    transaction_buffer: &mut TransactionBuffer,
+    reactor: &MockReactor,
+    effect_builder: EffectBuilder<ReactorEvent>,
+    proposed_block: ProposedBlock<ClContext>,
+    stored: &[Transaction],
+    state_nonces: &HashMap<evm::Address, u64>,
+) -> Result<(), Box<InvalidProposalError>> {
+    let proposed_block_height = transaction_buffer
+        .evm_nonce_cache
+        .tip()
+        .map_or(0, |tip| tip.height + 1);
+    check_evm_nonces_at(
+        rng,
+        transaction_buffer,
+        reactor,
+        effect_builder,
+        (proposed_block, proposed_block_height),
+        stored,
+        state_nonces,
+    )
+    .await
+}
+
+async fn check_evm_nonces_at(
+    rng: &mut TestRng,
+    transaction_buffer: &mut TransactionBuffer,
+    reactor: &MockReactor,
+    effect_builder: EffectBuilder<ReactorEvent>,
+    (proposed_block, proposed_block_height): (ProposedBlock<ClContext>, u64),
+    stored: &[Transaction],
+    state_nonces: &HashMap<evm::Address, u64>,
+) -> Result<(), Box<InvalidProposalError>> {
+    // As the block validator finds them: from the transactions it fetched, in block order.
+    let reservations = proposed_block
+        .value()
+        .all_transaction_hashes()
+        .filter_map(|transaction_hash| {
+            let transaction = stored
+                .iter()
+                .find(|transaction| transaction.hash() == transaction_hash)
+                .expect("proposed transaction should be stored");
+            let evm_transaction = transaction.as_evm()?;
+            Some(ProposedReservation {
+                transaction_hash,
+                reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+                nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
+            })
         })
         .collect();
-    // The lane fits four transactions, so both senders' runs are cut after nonce 1.
-    let mut transaction_buffer = evm_transaction_buffer(&footprints, 4);
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let event = Event::Request(TransactionBufferRequest::CheckEvmNonces {
+        proposed_block,
+        proposed_block_height,
+        reservations,
+        responder: Responder::without_shutdown(sender),
+    });
+    handle_fully(
+        rng,
+        transaction_buffer,
+        reactor,
+        effect_builder,
+        event,
+        stored,
+        state_nonces,
+    )
+    .await;
+    receiver.await.expect("should respond")
+}
 
-    let first_timestamp = Timestamp::now();
-    let (first, first_hashes) =
-        propose_evm_from(&mut transaction_buffer, &footprints, first_timestamp);
-    assert_eq!(nonces_of(&first, a), vec![0, 1]);
-    assert_eq!(nonces_of(&first, b), vec![0, 1]);
+#[tokio::test]
+async fn should_hold_accounts_of_checked_proposal() {
+    let mut rng = TestRng::new();
+    let reactor = MockReactor::new();
+    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+    let mut buffer = initialized_evm_buffer(20);
+    set_evm_nonces(
+        &mut buffer,
+        [
+            (evm_address(1), 0),
+            (evm_address(2), 0),
+            (evm_address(3), 0),
+        ],
+    );
+    let now = Timestamp::now();
+    let later = now.saturating_add(TimeDiff::from_millis(1));
+    // The second transaction competes with the first for sender 1's nonce. Account 2, an authority
+    // of the first transaction, isn't reserved, so the third, which it sends, doesn't conflict.
+    let first = evm_transaction(1, 0, &[(2, 0)], 0);
+    let second = evm_transaction(1, 0, &[], 1);
+    let third = evm_transaction(2, 0, &[], 0);
+    let stored = [first.clone(), second.clone(), third.clone()];
+    let nonces = HashMap::new();
 
-    transaction_buffer.register_transactions(first_timestamp, first_hashes.iter());
+    // A proposal failing the nonce check leaves nothing on hold.
+    let skipping = evm_transaction(1, 1, &[(3, 0)], 0);
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(now, &[&skipping]),
+        std::slice::from_ref(&skipping),
+        &nonces,
+    )
+    .await
+    .expect_err("should be invalid");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::InvalidEvmNonce { .. }
+    ));
+    assert!(!error.is_subjective());
+    assert_eq!(buffer.in_flight.len(), 0);
+    assert!(!is_held(&buffer, &skipping.hash()));
 
+    // A valid one puts its accounts on hold as it is checked, so a second proposal, as well as this
+    // node's own, can't include them. Checking the first one again succeeds.
+    for _ in 0..2 {
+        check_evm_nonces(
+            &mut rng,
+            &mut buffer,
+            &reactor,
+            effect_builder,
+            proposed_block(now, &[&first]),
+            &stored,
+            &nonces,
+        )
+        .await
+        .expect("should be valid");
+        assert!(buffer.in_flight.contains(&first.hash()));
+        // This node votes for the proposal, so its transactions are held.
+        assert!(buffer.hold[&now].contains(&first.hash()));
+    }
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(later, &[&second]),
+        &stored,
+        &nonces,
+    )
+    .await
+    .expect_err("should conflict");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::ReservationConflict { .. }
+    ));
+    assert!(error.is_subjective());
+    assert!(!is_held(&buffer, &second.hash()));
+    // Neither the held transaction nor the competing one is proposed by this node.
+    register_at(&mut buffer, &first, now);
+    register_at(&mut buffer, &second, now);
+    assert_eq!(propose(&mut buffer, later), vec![]);
+    assert!(!buffer.in_flight.contains(&second.hash()));
+
+    // The authority's own transaction is not held back by the first transaction.
+    let latest = later.saturating_add(TimeDiff::from_millis(1));
+    check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(latest, &[&third]),
+        &stored,
+        &nonces,
+    )
+    .await
+    .expect("an authority of an in-flight transaction should not be reserved");
+}
+
+/// A hold is taken before missing nonces are read from global state, so a proposal checked in the
+/// meantime conflicts with it.
+#[tokio::test]
+async fn should_hold_accounts_while_reading_nonces() {
+    let reactor = MockReactor::new();
+    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+    let mut buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut buffer, []);
+    let now = Timestamp::now();
+    let transaction = evm_transaction(1, 0, &[], 0);
+    let competing = evm_transaction(1, 0, &[], 1);
+    let reservations = |transaction: &Transaction| {
+        let Transaction::Evm(evm_transaction) = transaction else {
+            panic!("should be an EVM transaction");
+        };
+        ProposedReservation {
+            transaction_hash: transaction.hash(),
+            reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+            nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
+        }
+    };
+    let check = |transaction: &Transaction, timestamp| {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let check = Box::new(ProposalCheck {
+            timestamp,
+            height: 1,
+            reservations: vec![reservations(transaction)],
+            transaction_hashes: vec![transaction.hash()],
+            taken: vec![],
+            held: vec![],
+            attempt: 0,
+            responder: Responder::without_shutdown(sender),
+        });
+        (check, receiver)
+    };
+
+    let (first, _first_receiver) = check(&transaction, now);
+    let pending = buffer.check_evm_reservations(effect_builder, first);
+    assert!(buffer.in_flight.contains(&transaction.hash()));
+    // The transaction in flight is held too, so this node doesn't propose it meanwhile.
+    assert!(is_held(&buffer, &transaction.hash()));
+
+    let later = now.saturating_add(TimeDiff::from_millis(1));
+    let (second, receiver) = check(&competing, later);
+    for effect in buffer.check_evm_reservations(effect_builder, second) {
+        let _ = effect.await;
+    }
+    let error = receiver.await.unwrap().expect_err("should conflict");
+    assert!(error.is_subjective());
+    assert!(!buffer.in_flight.contains(&competing.hash()));
+    assert!(!is_held(&buffer, &competing.hash()));
+    drop(pending);
+}
+
+/// Once a block at a proposal's height has executed, the nonces in the executed state can't show
+/// the proposal to be invalid, so its sender isn't banned.
+#[tokio::test]
+async fn should_not_ban_for_nonce_of_already_executed_proposal() {
+    let mut rng = TestRng::new();
+    let reactor = MockReactor::new();
+    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
+    let mut buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut buffer, [(evm_address(1), 1)]);
+    let height = buffer.evm_nonce_cache.tip().unwrap().height;
+    let consumed = evm_transaction(1, 0, &[], 0);
+    let error = check_evm_nonces_at(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        (proposed_block(Timestamp::now(), &[&consumed]), height),
+        std::slice::from_ref(&consumed),
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should be rejected");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::EvmNonceUnavailable { .. }
+    ));
+    assert!(error.is_subjective());
+    assert_eq!(buffer.in_flight.len(), 0);
+}
+
+#[test]
+fn should_not_propose_evm_account_reserved_by_in_flight_transaction() {
+    let mut rng = TestRng::new();
+    let sender = evm_address(1);
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(sender, 0)]);
+    let now = Timestamp::now();
+    let t0 = evm_transaction(1, 0, &[], 0);
+    let t1 = evm_transaction(1, 1, &[], 0);
+    register_at(&mut transaction_buffer, &t0, now);
+    register_at(&mut transaction_buffer, &t1, now);
+
+    // Only one transaction per account fits in a proposal.
+    let first_timestamp = now;
+    assert_eq!(
+        propose(&mut transaction_buffer, first_timestamp),
+        vec![t0.hash()]
+    );
+    assert!(transaction_buffer.in_flight.contains(&t0.hash()));
+
+    // A replacement of nonce 0 arrives while the proposal is in flight. Neither it nor the
+    // sender's next nonce is proposed until the proposal's block has executed.
+    let replacement = evm_transaction(1, 0, &[], 1);
+    register_at(
+        &mut transaction_buffer,
+        &replacement,
+        now.saturating_add(TimeDiff::from_millis(1)),
+    );
     let second_timestamp = first_timestamp.saturating_add(TimeDiff::from_millis(1));
-    let (second, _) = propose_evm_from(&mut transaction_buffer, &footprints, second_timestamp);
-    assert_eq!(nonces_of(&second, a), vec![2]);
-    assert_eq!(nonces_of(&second, b), vec![2]);
+    assert!(propose(&mut transaction_buffer, second_timestamp).is_empty());
+    assert!(!transaction_buffer.dead.contains(&replacement.hash()));
+
+    // Once the first proposal's block has executed, its nonce is consumed: the replacement is
+    // discarded and the sender's next nonce is proposable.
+    execute_block(
+        &mut rng,
+        &mut transaction_buffer,
+        1,
+        first_timestamp,
+        &[&t0],
+        [(sender, 1)],
+    );
+    assert!(!transaction_buffer.in_flight.contains(&t0.hash()));
+    let third_timestamp = second_timestamp.saturating_add(TimeDiff::from_millis(1));
+    assert_eq!(
+        propose(&mut transaction_buffer, third_timestamp),
+        vec![t1.hash()]
+    );
+    assert!(transaction_buffer.dead.contains(&replacement.hash()));
+}
+
+#[test]
+fn should_propose_evm_transaction_whose_authority_is_in_flight() {
+    let mut rng = TestRng::new();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(
+        &mut transaction_buffer,
+        [(evm_address(1), 0), (evm_address(2), 0)],
+    );
+    let now = Timestamp::now();
+    let in_flight = evm_transaction(2, 0, &[], 0);
+    register_at(&mut transaction_buffer, &in_flight, now);
+    assert_eq!(
+        propose(&mut transaction_buffer, now),
+        vec![in_flight.hash()]
+    );
+
+    // Sender 1's transaction carries an authorization by account 2, which is in flight. Only a
+    // transaction's sender is reserved, so it is proposed nonetheless.
+    let delegating = evm_transaction(1, 0, &[(2, 1)], 0);
+    register_at(&mut transaction_buffer, &delegating, now);
+    let later = now.saturating_add(TimeDiff::from_millis(1));
+    assert_eq!(
+        propose(&mut transaction_buffer, later),
+        vec![delegating.hash()]
+    );
+    let reservation = transaction_buffer
+        .in_flight
+        .get(&delegating.hash())
+        .expect("should be reserved");
+    assert_eq!(reservation, Reservation::Account(evm_account(1)));
+
+    execute_block(
+        &mut rng,
+        &mut transaction_buffer,
+        1,
+        now,
+        &[&in_flight, &delegating],
+        [(evm_address(1), 1), (evm_address(2), 1)],
+    );
+    assert_eq!(transaction_buffer.in_flight.len(), 0);
+}
+
+#[tokio::test]
+async fn should_release_reservation_of_abandoned_proposal() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(1), 0)]);
+    let now = Timestamp::now();
+    let first = evm_transaction(1, 0, &[], 0);
+    register_at(&mut transaction_buffer, &first, now);
+    let first_timestamp = now;
+    assert_eq!(
+        propose(&mut transaction_buffer, first_timestamp),
+        vec![first.hash()]
+    );
+
+    let replacement = evm_transaction(1, 0, &[], 1);
+    register_at(
+        &mut transaction_buffer,
+        &replacement,
+        now.saturating_add(TimeDiff::from_millis(1)),
+    );
+
+    // Another block with a later timestamp is finalized: the proposal was abandoned.
+    let later = first_timestamp.saturating_add(TimeDiff::from_millis(1));
+    let other = finalized_block(&mut rng, 1, later, &[]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(other)),
+        &[],
+        &HashMap::new(),
+    )
+    .await;
+    assert!(!transaction_buffer.in_flight.contains(&first.hash()));
+
+    let latest = later.saturating_add(TimeDiff::from_millis(1));
+    assert_eq!(
+        propose(&mut transaction_buffer, latest),
+        vec![replacement.hash()]
+    );
+    assert!(!transaction_buffer.dead.contains(&first.hash()));
+}
+
+/// A transaction in flight is held for the one proposal this node accepted first, so another
+/// proposal including it is rejected without blame. That proposal may still be finalized by the
+/// other validators, in which case the transaction is held for it instead.
+#[tokio::test]
+async fn should_reject_second_proposal_of_transaction_in_flight_and_follow_the_finalized_one() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut buffer, [(evm_address(1), 0)]);
+    let t0 = Timestamp::now();
+    let t1 = t0.saturating_add(TimeDiff::from_millis(1));
+    let t2 = t1.saturating_add(TimeDiff::from_millis(1));
+    let transaction = evm_transaction(1, 0, &[], 0);
+    let stored = [transaction.clone()];
+    let nonces = HashMap::new();
+
+    check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(t0, &[&transaction]),
+        &stored,
+        &nonces,
+    )
+    .await
+    .expect("should be valid");
+
+    // A sibling proposal including the same transaction.
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(t1, &[&transaction]),
+        &stored,
+        &nonces,
+    )
+    .await
+    .expect_err("should conflict");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::TransactionInFlight { held_for, .. } if held_for == t0
+    ));
+    assert!(error.is_subjective());
+    // The proposal the transaction is held for is still accepted.
+    check_evm_nonces(
+        &mut rng,
+        &mut buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(t0, &[&transaction]),
+        &stored,
+        &nonces,
+    )
+    .await
+    .expect("should still be valid");
+
+    // The other validators finalize the rejected proposal, and then a block after both proposals,
+    // abandoning the one this node accepted.
+    let finalized = finalized_block(&mut rng, 1, t1, &[&transaction]);
+    let next = finalized_block(&mut rng, 2, t2, &[]);
+    for block in [finalized, next] {
+        handle_fully(
+            &mut rng,
+            &mut buffer,
+            &reactor,
+            effect_builder,
+            Event::BlockFinalized(Box::new(block)),
+            &stored,
+            &nonces,
+        )
+        .await;
+    }
+    assert!(buffer.in_flight.holds_account(&transaction.hash()));
+
+    execute_block(
+        &mut rng,
+        &mut buffer,
+        1,
+        t1,
+        &[&transaction],
+        [(evm_address(1), 1)],
+    );
+    assert!(!buffer.in_flight.contains(&transaction.hash()));
+}
+
+#[tokio::test]
+async fn should_hold_reservation_of_finalized_transaction_until_executed() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(1), 0)]);
+    let now = Timestamp::now();
+    let transaction = evm_transaction(1, 0, &[], 0);
+    register_at(&mut transaction_buffer, &transaction, now);
+    assert_eq!(
+        propose(&mut transaction_buffer, now),
+        vec![transaction.hash()]
+    );
+
+    let finalized = finalized_block(&mut rng, 1, now, &[&transaction]);
+    let later = finalized_block(
+        &mut rng,
+        2,
+        now.saturating_add(TimeDiff::from_millis(1)),
+        &[],
+    );
+    for block in [finalized, later] {
+        handle_fully(
+            &mut rng,
+            &mut transaction_buffer,
+            &reactor,
+            effect_builder,
+            Event::BlockFinalized(Box::new(block)),
+            &[],
+            &HashMap::new(),
+        )
+        .await;
+    }
+    assert!(transaction_buffer.in_flight.contains(&transaction.hash()));
+
+    execute_block(
+        &mut rng,
+        &mut transaction_buffer,
+        1,
+        now,
+        &[&transaction],
+        [(evm_address(1), 1)],
+    );
+    assert!(!transaction_buffer.in_flight.contains(&transaction.hash()));
+    assert_eq!(
+        transaction_buffer.evm_nonce_cache.get(&evm_account(1)),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn should_recreate_evm_reservations_from_in_flight_proposals_after_restart() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let now = Timestamp::now();
+    let executed = TestBlockBuilder::new()
+        .era(ERA_ONE)
+        .height(5)
+        .timestamp(now.saturating_sub(TimeDiff::from_seconds(1)))
+        .state_root_hash(executed_tip(5).state_root_hash)
+        .build(&mut rng);
+    // In flight before the restart: a proposal, and a finalized block which hadn't executed.
+    let proposed = evm_transaction(1, 0, &[(2, 0), (1, 1)], 0);
+    let finalized_unexecuted = evm_transaction(3, 4, &[], 0);
+    let stored = vec![proposed.clone(), finalized_unexecuted.clone()];
+
+    // The restarted node has an empty buffer.
+    let mut transaction_buffer = evm_transaction_buffer(&[], 20);
+    <TransactionBuffer as InitializedComponent<ReactorEvent>>::set_state(
+        &mut transaction_buffer,
+        ComponentState::Initializing,
+    );
+    let _ = transaction_buffer.handle_event(
+        effect_builder,
+        &mut rng,
+        Event::Initialize(vec![Block::V2(executed.clone())]),
+    );
+    assert_eq!(
+        transaction_buffer.evm_nonce_cache.tip(),
+        Some(executed_tip(5))
+    );
+
+    // The consensus protocol replays the blocks it had accepted or finalized.
+    let replayed = [
+        Event::BlockProposed(Box::new(proposed_block(now, &[&proposed]))),
+        Event::BlockFinalized(Box::new(finalized_block(
+            &mut rng,
+            6,
+            now.saturating_sub(TimeDiff::from_millis(1)),
+            &[&finalized_unexecuted],
+        ))),
+    ];
+    for event in replayed {
+        handle_fully(
+            &mut rng,
+            &mut transaction_buffer,
+            &reactor,
+            effect_builder,
+            event,
+            &stored,
+            &HashMap::new(),
+        )
+        .await;
+    }
+
+    let reservation = transaction_buffer
+        .in_flight
+        .get(&proposed.hash())
+        .expect("proposal's reservation should be recreated");
+    // Only the sender's account is reserved, not those of its authorizations.
+    assert_eq!(reservation, Reservation::Account(evm_account(1)));
+    assert!(transaction_buffer
+        .in_flight
+        .contains(&finalized_unexecuted.hash()));
+
+    // A proposal colliding with the recreated reservations is rejected, without blaming its
+    // proposer.
+    let colliding = evm_transaction(1, 0, &[], 1);
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(now.saturating_add(TimeDiff::from_millis(1)), &[&colliding]),
+        std::slice::from_ref(&colliding),
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should collide");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::ReservationConflict { .. }
+    ));
+    assert!(error.is_subjective());
+
+    // Nor does this node propose a transaction touching those accounts.
+    register_at(&mut transaction_buffer, &colliding, now);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(1), 0)]);
+    assert!(propose(
+        &mut transaction_buffer,
+        now.saturating_add(TimeDiff::from_millis(2))
+    )
+    .is_empty());
+}
+
+#[tokio::test]
+async fn should_not_reserve_replayed_finalized_block_which_already_executed() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let now = Timestamp::now();
+    let executed_transaction = evm_transaction(1, 0, &[], 0);
+    let executed = TestBlockBuilder::new()
+        .era(ERA_ONE)
+        .height(5)
+        .timestamp(now)
+        .state_root_hash(executed_tip(5).state_root_hash)
+        .transactions([&executed_transaction])
+        .build(&mut rng);
+    let mut transaction_buffer = evm_transaction_buffer(&[], 20);
+    <TransactionBuffer as InitializedComponent<ReactorEvent>>::set_state(
+        &mut transaction_buffer,
+        ComponentState::Initializing,
+    );
+    let _ = transaction_buffer.handle_event(
+        effect_builder,
+        &mut rng,
+        Event::Initialize(vec![Block::V2(executed)]),
+    );
+
+    let replayed = finalized_block(&mut rng, 5, now, &[&executed_transaction]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(replayed)),
+        std::slice::from_ref(&executed_transaction),
+        &HashMap::new(),
+    )
+    .await;
+    // Nor does a replayed proposal of it reserve anything.
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockProposed(Box::new(proposed_block(now, &[&executed_transaction]))),
+        std::slice::from_ref(&executed_transaction),
+        &HashMap::new(),
+    )
+    .await;
+    assert_eq!(transaction_buffer.in_flight.len(), 0);
+}
+
+#[tokio::test]
+async fn should_accept_proposal_consuming_next_evm_nonces() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    transaction_buffer
+        .evm_nonce_cache
+        .reset_tip(executed_tip(0));
+    // The authorizations' nonces are not checked, and their authorities are not reserved: account
+    // 2, an authority of the first transaction, sends the second with its next nonce.
+    let t0 = evm_transaction(1, 3, &[(2, 7)], 0);
+    let t1 = evm_transaction(2, 7, &[(1, 4)], 0);
+    let state_nonces = HashMap::from([(evm_address(1), 3), (evm_address(2), 7)]);
+
+    // The nonces are not cached, so they are read from global state.
+    let result = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(Timestamp::now(), &[&t0, &t1]),
+        &[t0.clone(), t1.clone()],
+        &state_nonces,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        transaction_buffer.evm_nonce_cache.get(&evm_account(2)),
+        Some(7)
+    );
+    // Checking a valid proposal puts its accounts and transactions on hold.
+    assert!(transaction_buffer.in_flight.contains(&t0.hash()));
+    assert!(transaction_buffer.in_flight.contains(&t1.hash()));
+    assert!(is_held(&transaction_buffer, &t0.hash()));
+    assert!(is_held(&transaction_buffer, &t1.hash()));
+}
+
+#[tokio::test]
+async fn should_reject_without_ban_proposal_referring_to_an_account_twice() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    transaction_buffer
+        .evm_nonce_cache
+        .reset_tip(executed_tip(0));
+    // The nonces chain correctly, but account 1 sends both.
+    let t0 = evm_transaction(1, 3, &[], 0);
+    let t1 = evm_transaction(1, 4, &[], 0);
+    let state_nonces = HashMap::from([(evm_address(1), 3)]);
+
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(Timestamp::now(), &[&t0, &t1]),
+        &[t0.clone(), t1.clone()],
+        &state_nonces,
+    )
+    .await
+    .expect_err("should be invalid");
+    match *error {
+        InvalidProposalError::ReservationConflict {
+            transaction_hash,
+            account,
+            reserved_by,
+        } => {
+            assert_eq!(transaction_hash, t1.hash());
+            assert_eq!(account, evm_account(1));
+            assert_eq!(reserved_by, t0.hash());
+        }
+        ref other => panic!("unexpected error {other:?}"),
+    }
+    // Rejected without banning the proposer.
+    assert!(error.is_subjective());
+}
+
+#[tokio::test]
+async fn should_ban_proposer_of_evm_transaction_with_wrong_nonce() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    transaction_buffer
+        .evm_nonce_cache
+        .reset_tip(executed_tip(0));
+    let t0 = evm_transaction(1, 0, &[], 0);
+    // Skips nonce 0.
+    let t1 = evm_transaction(1, 1, &[], 0);
+    let stored = [t0.clone(), t1.clone()];
+
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(Timestamp::now(), &[&t1]),
+        &stored,
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should be invalid");
+    match *error {
+        InvalidProposalError::InvalidEvmNonce {
+            transaction_hash,
+            mismatch,
+        } => {
+            assert_eq!(transaction_hash, t1.hash());
+            assert_eq!(
+                mismatch,
+                NonceMismatch {
+                    account: evm_account(1),
+                    expected: 0,
+                    actual: 1,
+                }
+            );
+        }
+        ref other => panic!("unexpected error {other:?}"),
+    }
+    assert!(!error.is_subjective());
+
+    // An already consumed nonce is invalid too.
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(1), 1)]);
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(Timestamp::now(), &[&t0]),
+        &stored,
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should be invalid");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::InvalidEvmNonce { .. }
+    ));
+    assert!(!error.is_subjective());
+}
+
+#[tokio::test]
+async fn should_reject_proposal_without_blame_when_evm_nonces_are_unknown() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    // No block has executed yet.
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    transaction_buffer.evm_nonce_cache = EvmNonceCache::new(10, Default::default());
+    let t0 = evm_transaction(1, 0, &[], 0);
+
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(Timestamp::now(), &[&t0]),
+        std::slice::from_ref(&t0),
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should be rejected");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::EvmNonceUnavailable { .. }
+    ));
+    assert!(error.is_subjective());
+}
+
+#[tokio::test]
+async fn should_fetch_missing_evm_nonces_before_proposing() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    transaction_buffer
+        .evm_nonce_cache
+        .reset_tip(executed_tip(0));
+    let now = Timestamp::now();
+    let t4 = evm_transaction(1, 4, &[], 0);
+    register_at(&mut transaction_buffer, &t4, now);
+
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let event = Event::Request(TransactionBufferRequest::GetAppendableBlock {
+        timestamp: now,
+        era_id: ERA_ONE,
+        responder: Responder::without_shutdown(sender),
+        request_expiry: now.saturating_add(TimeDiff::from_seconds(10)),
+    });
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        event,
+        &[],
+        &HashMap::from([(evm_address(1), 4)]),
+    )
+    .await;
+    let appendable_block = receiver.await.unwrap();
+    assert_eq!(appendable_block.transaction_hashes().len(), 1);
+    assert!(appendable_block.transaction_hashes().contains(&t4.hash()));
+}
+
+/// A signed EVM transaction from a fixed sender, with a random input so that each call yields a
+/// distinct hash.
+fn signed_evm_transaction_from_rng(nonce: u64, rng: &mut TestRng) -> Transaction {
+    evm_transaction(0x11, nonce, &[], rng.gen())
+}
+
+#[test]
+fn should_expire_evm_transaction_by_recorded_timestamp_and_ttl() {
+    let mut rng = TestRng::new();
+    let transaction = signed_evm_transaction_from_rng(0, &mut rng);
+    assert!(transaction.timestamp().is_none());
+    let mut transaction_buffer = evm_transaction_buffer(&[], 20);
+    let timestamp = Timestamp::now().saturating_sub(TimeDiff::from_seconds(10));
+    let ttl = TimeDiff::from_seconds(600);
+
+    transaction_buffer.register_transaction(transaction.clone(), Some((timestamp, ttl)));
+
+    let (expiry, maybe_footprint) = transaction_buffer
+        .buffer
+        .get(&transaction.hash())
+        .expect("should be buffered");
+    assert_eq!(*expiry, timestamp.saturating_add(ttl));
+    let footprint = maybe_footprint.as_ref().expect("should have footprint");
+    assert_eq!((footprint.timestamp(), footprint.ttl()), (timestamp, ttl));
+}
+
+#[test]
+fn should_treat_evm_transaction_without_record_as_received_now() {
+    let mut rng = TestRng::new();
+    let transaction = signed_evm_transaction_from_rng(0, &mut rng);
+    let mut transaction_buffer = evm_transaction_buffer(&[], 20);
+
+    let before = Timestamp::now();
+    transaction_buffer.register_transaction(transaction.clone(), None);
+    let after = Timestamp::now();
+
+    let (_, maybe_footprint) = transaction_buffer
+        .buffer
+        .get(&transaction.hash())
+        .expect("should be buffered");
+    let footprint = maybe_footprint.as_ref().expect("should have footprint");
+    assert!(before <= footprint.timestamp() && footprint.timestamp() <= after);
+    assert_eq!(
+        footprint.ttl(),
+        transaction_buffer.chainspec.evm_config.transaction_ttl
+    );
+}
+
+/// A proposal failing the check gives up both the reservations and the holds the check took,
+/// including those of its transactions which were valid themselves.
+#[tokio::test]
+async fn should_release_holds_of_proposal_failing_the_check() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(
+        &mut transaction_buffer,
+        [(evm_address(1), 0), (evm_address(2), 0)],
+    );
+    let now = Timestamp::now();
+    let valid = evm_transaction(1, 0, &[], 0);
+    let skipping = evm_transaction(2, 1, &[], 0);
+
+    let error = check_evm_nonces(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(now, &[&valid, &skipping]),
+        &[valid.clone(), skipping.clone()],
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("should be invalid");
+    assert!(matches!(
+        *error,
+        InvalidProposalError::InvalidEvmNonce { .. }
+    ));
+    assert_eq!(transaction_buffer.in_flight.len(), 0);
+    assert!(!is_held(&transaction_buffer, &valid.hash()));
+    assert!(!is_held(&transaction_buffer, &skipping.hash()));
+    assert!(transaction_buffer.hold.is_empty());
+
+    // So this node may still propose the valid one.
+    register_at(&mut transaction_buffer, &valid, now);
+    assert_eq!(
+        propose(
+            &mut transaction_buffer,
+            now.saturating_add(TimeDiff::from_millis(1))
+        ),
+        vec![valid.hash()]
+    );
+}
+
+/// The sender of each EVM transaction of a finalized block is locked until the block has
+/// executed, and released then.
+#[tokio::test]
+async fn should_release_sender_locks_once_finalized_block_executes() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(1), 0)]);
+    let now = Timestamp::now();
+    let transaction = evm_transaction(1, 0, &[(2, 0)], 0);
+    register_at(&mut transaction_buffer, &transaction, now);
+    assert_eq!(
+        propose(&mut transaction_buffer, now),
+        vec![transaction.hash()]
+    );
+
+    let finalized_at = now.saturating_add(TimeDiff::from_millis(1));
+    let finalized = finalized_block(&mut rng, 1, finalized_at, &[&transaction]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(finalized)),
+        std::slice::from_ref(&transaction),
+        &HashMap::new(),
+    )
+    .await;
+    assert!(transaction_buffer
+        .in_flight
+        .holds_account(&transaction.hash()));
+
+    let block = TestBlockBuilder::new()
+        .era(ERA_ONE)
+        .height(1)
+        .timestamp(finalized_at)
+        .state_root_hash(executed_tip(1).state_root_hash)
+        .transactions([&transaction])
+        .build(&mut rng);
+    assert_eq!(transaction_buffer.unlocked_evm_transactions(&block), vec![]);
+    transaction_buffer.register_block(&block, Some(BTreeMap::from([(evm_address(1), 1)])));
+    assert_eq!(transaction_buffer.in_flight.len(), 0);
+    assert!(transaction_buffer.finalized_heights.is_empty());
+}
+
+/// An executed block this node saw finalized whose EVM transaction doesn't hold its sender's
+/// account is reported. One it didn't see finalized, e.g. synced from peers, isn't checked.
+#[tokio::test]
+async fn should_report_executed_evm_transaction_whose_sender_was_not_locked() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    let now = Timestamp::now();
+    // The transaction can't be read, so finalizing its block can't lock its sender.
+    let unlocked = evm_transaction(1, 0, &[], 0);
+    let finalized = finalized_block(&mut rng, 1, now, &[&unlocked]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(finalized)),
+        &[],
+        &HashMap::new(),
+    )
+    .await;
+    assert!(!transaction_buffer.in_flight.holds_account(&unlocked.hash()));
+
+    let block_at = |rng: &mut TestRng, height: u64| {
+        TestBlockBuilder::new()
+            .era(ERA_ONE)
+            .height(height)
+            .timestamp(now)
+            .state_root_hash(executed_tip(height).state_root_hash)
+            .transactions([&unlocked])
+            .build(rng)
+    };
+    let finalized = block_at(&mut rng, 1);
+    assert_eq!(
+        transaction_buffer.unlocked_evm_transactions(&finalized),
+        vec![unlocked.hash()]
+    );
+    let synced = block_at(&mut rng, 2);
+    assert_eq!(
+        transaction_buffer.unlocked_evm_transactions(&synced),
+        vec![]
+    );
+}
+
+// Validating an EVM transaction of an incoming proposal:
+//
+// * A sender locked by a transaction in flight, i.e. in this node's own proposal or in a proposal
+//   it acknowledged as valid, blocks every other transaction of that sender, whatever its nonce.
+// * The lock is only lifted once the block including the locking transaction has executed, or its
+//   proposal timed out, i.e. a block with a later timestamp was finalized without it.
+// * A sender which isn't locked must still send its next transaction in line: its nonce must be
+//   the account's nonce in the state of the highest executed block.
+
+const SENDER_1: u8 = 1;
+const SENDER_2: u8 = 2;
+
+/// Checks a proposal at `timestamp` of `transactions`, the nonces of accounts not cached being
+/// `state_nonces`.
+async fn check_proposal(
+    rng: &mut TestRng,
+    transaction_buffer: &mut TransactionBuffer,
+    timestamp: Timestamp,
+    transactions: &[&Transaction],
+    state_nonces: &HashMap<evm::Address, u64>,
+) -> Result<(), Box<InvalidProposalError>> {
+    let (reactor, effect_builder) = mock_effect_builder();
+    let stored: Vec<Transaction> = transactions.iter().copied().cloned().collect();
+    check_evm_nonces(
+        rng,
+        transaction_buffer,
+        &reactor,
+        effect_builder,
+        proposed_block(timestamp, transactions),
+        &stored,
+        state_nonces,
+    )
+    .await
+}
+
+/// Asserts that `result` rejects `incoming` because `locked_by` locks its sender `sender`, without
+/// banning the proposer, and that the rejection left nothing of `incoming` in flight or on hold.
+fn assert_blocked_by_lock(
+    transaction_buffer: &TransactionBuffer,
+    result: Result<(), Box<InvalidProposalError>>,
+    incoming: &Transaction,
+    sender: u8,
+    locked_by: &Transaction,
+) {
+    let error = result.expect_err("a locked sender should block the incoming transaction");
+    match *error {
+        InvalidProposalError::ReservationConflict {
+            transaction_hash,
+            account,
+            reserved_by,
+        } => {
+            assert_eq!(transaction_hash, incoming.hash());
+            assert_eq!(account, evm_account(sender));
+            assert_eq!(reserved_by, locked_by.hash());
+        }
+        ref other => panic!("expected a reservation conflict, got {other:?}"),
+    }
+    assert!(error.is_subjective(), "a lock conflict should not ban");
+    assert!(!transaction_buffer.in_flight.contains(&incoming.hash()));
+    assert!(!is_held(transaction_buffer, &incoming.hash()));
+}
+
+/// Asserts that `error` rejects `transaction_hash` for not consuming `sender`'s next nonce
+/// `expected`, but `actual`.
+fn assert_not_next_in_line(
+    error: &InvalidProposalError,
+    transaction_hash: TransactionHash,
+    sender: u8,
+    expected: u64,
+    actual: u64,
+) {
+    match error {
+        InvalidProposalError::InvalidEvmNonce {
+            transaction_hash: rejected,
+            mismatch,
+        } => {
+            assert_eq!(*rejected, transaction_hash);
+            assert_eq!(
+                *mismatch,
+                NonceMismatch {
+                    account: evm_account(sender),
+                    expected,
+                    actual,
+                }
+            );
+        }
+        other => panic!("expected an invalid nonce, got {other:?}"),
+    }
+}
+
+/// Transactions of `sender` with nonces `nonces`, distinct from the test transactions with salt 0.
+fn transactions_of(sender: u8, nonces: &[u64]) -> Vec<Transaction> {
+    nonces
+        .iter()
+        .map(|nonce| evm_transaction(sender, *nonce, &[], 1))
+        .collect()
+}
+
+#[tokio::test]
+async fn sender_locked_by_own_proposal_blocks_incoming_transaction_whatever_its_nonce() {
+    let mut rng = TestRng::new();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(SENDER_1), 1)]);
+    let now = Timestamp::now();
+    let locked = evm_transaction(SENDER_1, 1, &[], 0);
+    register_at(&mut transaction_buffer, &locked, now);
+    assert_eq!(propose(&mut transaction_buffer, now), vec![locked.hash()]);
+
+    // The next nonce after the locked one, the same nonce, and a lower one are all blocked.
+    let mut timestamp = now;
+    for incoming in transactions_of(SENDER_1, &[2, 1, 0, 3]) {
+        timestamp = timestamp.saturating_add(TimeDiff::from_millis(1));
+        let result = check_proposal(
+            &mut rng,
+            &mut transaction_buffer,
+            timestamp,
+            &[&incoming],
+            &HashMap::new(),
+        )
+        .await;
+        assert_blocked_by_lock(&transaction_buffer, result, &incoming, SENDER_1, &locked);
+    }
+}
+
+#[tokio::test]
+async fn sender_locked_by_acknowledged_proposal_blocks_incoming_transaction_whatever_its_nonce() {
+    let mut rng = TestRng::new();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(SENDER_1), 1)]);
+    let now = Timestamp::now();
+    let locked = evm_transaction(SENDER_1, 1, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        now,
+        &[&locked],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the first proposal should be valid");
+
+    let mut timestamp = now;
+    for incoming in transactions_of(SENDER_1, &[2, 1, 0, 3]) {
+        timestamp = timestamp.saturating_add(TimeDiff::from_millis(1));
+        let result = check_proposal(
+            &mut rng,
+            &mut transaction_buffer,
+            timestamp,
+            &[&incoming],
+            &HashMap::new(),
+        )
+        .await;
+        assert_blocked_by_lock(&transaction_buffer, result, &incoming, SENDER_1, &locked);
+    }
+    // Nor does this node propose any of them.
+    for transaction in transactions_of(SENDER_1, &[2, 1]) {
+        register_at(&mut transaction_buffer, &transaction, now);
+    }
+    assert_eq!(
+        propose(
+            &mut transaction_buffer,
+            timestamp.saturating_add(TimeDiff::from_millis(1))
+        ),
+        vec![]
+    );
+}
+
+#[tokio::test]
+async fn sender_lock_blocks_only_its_own_sender() {
+    let mut rng = TestRng::new();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(
+        &mut transaction_buffer,
+        [(evm_address(SENDER_1), 1), (evm_address(SENDER_2), 0)],
+    );
+    let now = Timestamp::now();
+    let locked = evm_transaction(SENDER_1, 1, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        now,
+        &[&locked],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the first proposal should be valid");
+
+    // Another sender's next transaction is accepted.
+    let other_sender = evm_transaction(SENDER_2, 0, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        now.saturating_add(TimeDiff::from_millis(1)),
+        &[&other_sender],
+        &HashMap::new(),
+    )
+    .await
+    .expect("a transaction of another sender should not be blocked");
+}
+
+#[tokio::test]
+async fn sender_lock_is_lifted_once_locking_transaction_has_executed() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(SENDER_1), 1)]);
+    let now = Timestamp::now();
+    let locked = evm_transaction(SENDER_1, 1, &[], 0);
+    let next = evm_transaction(SENDER_1, 2, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        now,
+        &[&locked],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the first proposal should be valid");
+
+    // Finalized, but not yet executed: still locked.
+    let finalized_at = now.saturating_add(TimeDiff::from_millis(1));
+    let finalized = finalized_block(&mut rng, 1, finalized_at, &[&locked]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(finalized)),
+        std::slice::from_ref(&locked),
+        &HashMap::new(),
+    )
+    .await;
+    let result = check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        finalized_at.saturating_add(TimeDiff::from_millis(1)),
+        &[&next],
+        &HashMap::new(),
+    )
+    .await;
+    assert_blocked_by_lock(&transaction_buffer, result, &next, SENDER_1, &locked);
+
+    // Executed: the lock is lifted, and the next transaction in line is accepted.
+    execute_block(
+        &mut rng,
+        &mut transaction_buffer,
+        1,
+        finalized_at,
+        &[&locked],
+        [(evm_address(SENDER_1), 2)],
+    );
+    let after_execution = finalized_at.saturating_add(TimeDiff::from_millis(2));
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        after_execution,
+        &[&next],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the sender's next transaction should be accepted once the lock is lifted");
+
+    // Which locks the sender in turn.
+    let after_next = evm_transaction(SENDER_1, 3, &[], 0);
+    let result = check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        after_execution.saturating_add(TimeDiff::from_millis(1)),
+        &[&after_next],
+        &HashMap::new(),
+    )
+    .await;
+    assert_blocked_by_lock(&transaction_buffer, result, &after_next, SENDER_1, &next);
+}
+
+#[tokio::test]
+async fn sender_lock_is_lifted_once_locking_proposal_timed_out() {
+    let mut rng = TestRng::new();
+    let (reactor, effect_builder) = mock_effect_builder();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    set_evm_nonces(&mut transaction_buffer, [(evm_address(SENDER_1), 1)]);
+    let now = Timestamp::now();
+    let locked = evm_transaction(SENDER_1, 1, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        now,
+        &[&locked],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the first proposal should be valid");
+
+    // A block with a later timestamp is finalized without the locking transaction: its proposal
+    // was abandoned, so the lock is lifted.
+    let later = now.saturating_add(TimeDiff::from_millis(1));
+    let other_block = finalized_block(&mut rng, 1, later, &[]);
+    handle_fully(
+        &mut rng,
+        &mut transaction_buffer,
+        &reactor,
+        effect_builder,
+        Event::BlockFinalized(Box::new(other_block)),
+        &[],
+        &HashMap::new(),
+    )
+    .await;
+    assert!(!transaction_buffer.in_flight.contains(&locked.hash()));
+    assert!(!is_held(&transaction_buffer, &locked.hash()));
+
+    // The locking transaction never executed, so the sender's nonce is still 1: a transaction
+    // following on from it isn't next in line, and is invalid now.
+    let following = evm_transaction(SENDER_1, 2, &[], 0);
+    let error = check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        later.saturating_add(TimeDiff::from_millis(1)),
+        &[&following],
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("a transaction which isn't next in line should be invalid");
+    assert_not_next_in_line(&error, following.hash(), SENDER_1, 1, 2);
+    assert!(!error.is_subjective());
+
+    // The next in line is accepted, be it the abandoned transaction or a competing one.
+    let competing = evm_transaction(SENDER_1, 1, &[], 1);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        later.saturating_add(TimeDiff::from_millis(2)),
+        &[&competing],
+        &HashMap::new(),
+    )
+    .await
+    .expect("the sender's next transaction should be accepted once the lock is lifted");
+}
+
+#[tokio::test]
+async fn unlocked_sender_must_send_its_next_transaction_in_line() {
+    let mut rng = TestRng::new();
+    let mut transaction_buffer = initialized_evm_buffer(20);
+    // The nonce isn't cached, so it is read from global state.
+    transaction_buffer
+        .evm_nonce_cache
+        .reset_tip(executed_tip(0));
+    let state_nonces = HashMap::from([(evm_address(SENDER_1), 5)]);
+    let now = Timestamp::now();
+
+    let mut timestamp = now;
+    for nonce in [6, 7, 4, 0] {
+        timestamp = timestamp.saturating_add(TimeDiff::from_millis(1));
+        let incoming = evm_transaction(SENDER_1, nonce, &[], 0);
+        let error = check_proposal(
+            &mut rng,
+            &mut transaction_buffer,
+            timestamp,
+            &[&incoming],
+            &state_nonces,
+        )
+        .await
+        .expect_err("a transaction which isn't next in line should be invalid");
+        assert_not_next_in_line(&error, incoming.hash(), SENDER_1, 5, nonce);
+        // Its proposer is banned, and nothing is left locked.
+        assert!(!error.is_subjective());
+        assert_eq!(transaction_buffer.in_flight.len(), 0);
+        assert!(!is_held(&transaction_buffer, &incoming.hash()));
+    }
+
+    let next_in_line = evm_transaction(SENDER_1, 5, &[], 0);
+    check_proposal(
+        &mut rng,
+        &mut transaction_buffer,
+        timestamp.saturating_add(TimeDiff::from_millis(1)),
+        &[&next_in_line],
+        &state_nonces,
+    )
+    .await
+    .expect("the sender's next transaction in line should be accepted");
+    assert!(transaction_buffer
+        .in_flight
+        .holds_account(&next_in_line.hash()));
 }
