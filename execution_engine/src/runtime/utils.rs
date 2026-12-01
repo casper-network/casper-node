@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use casper_wasm::elements::Module;
 use casper_wasmi::{ImportsBuilder, MemoryRef, ModuleInstance, ModuleRef};
 
-use casper_types::{bytesrepr::FromBytes, contracts::NamedKeys, AccessRights, CLType, CLValue, Key, ProtocolVersion, PublicKey, RuntimeArgs, URef, URefAddr, U128, U256, U512, UREF_SERIALIZED_LENGTH};
+use casper_types::{
+    bytesrepr::FromBytes, contracts::NamedKeys, AccessRights, CLType, CLValue, Key,
+    ProtocolVersion, PublicKey, RuntimeArgs, URef, URefAddr, U128, U256, U512,
+    UREF_SERIALIZED_LENGTH,
+};
 
 use crate::{
     engine_state::EngineConfig,
@@ -82,14 +86,15 @@ fn rewrite_urefs(cl_value: CLValue, mut func: impl FnMut(&mut URef)) -> Result<C
         | CLType::String
         | CLType::PublicKey => cl_value,
         CLType::Any => {
-            if let Some(Some(uref)) = cl_value.inner_bytes()
-                .get(0..UREF_SERIALIZED_LENGTH)
-                .map(|bytes| match URef::from_bytes(bytes) {
-                    Ok((uref, _)) => {
-                        Some(uref)
-                    },
-                    Err(_) => None
-                }) {
+            if let Some(Some(uref)) =
+                cl_value
+                    .inner_bytes()
+                    .get(0..UREF_SERIALIZED_LENGTH)
+                    .map(|bytes| match URef::from_bytes(bytes) {
+                        Ok((uref, _)) => Some(uref),
+                        Err(_) => None,
+                    })
+            {
                 CLValue::from_t(uref)?
             } else {
                 cl_value
