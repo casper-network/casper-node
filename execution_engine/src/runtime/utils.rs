@@ -4,8 +4,9 @@ use casper_wasm::elements::Module;
 use casper_wasmi::{ImportsBuilder, MemoryRef, ModuleInstance, ModuleRef};
 
 use casper_types::{
-    contracts::NamedKeys, AccessRights, CLType, CLValue, Key, ProtocolVersion, PublicKey,
-    RuntimeArgs, URef, URefAddr, U128, U256, U512,
+    bytesrepr::FromBytes, contracts::NamedKeys, AccessRights, CLType, CLValue, Key,
+    ProtocolVersion, PublicKey, RuntimeArgs, URef, URefAddr, U128, U256, U512,
+    UREF_SERIALIZED_LENGTH,
 };
 
 use crate::{
@@ -83,8 +84,22 @@ fn rewrite_urefs(cl_value: CLValue, mut func: impl FnMut(&mut URef)) -> Result<C
         | CLType::U512
         | CLType::Unit
         | CLType::String
-        | CLType::PublicKey
-        | CLType::Any => cl_value,
+        | CLType::PublicKey => cl_value,
+        CLType::Any => {
+            if let Some(Some(uref)) =
+                cl_value
+                    .inner_bytes()
+                    .get(0..UREF_SERIALIZED_LENGTH)
+                    .map(|bytes| match URef::from_bytes(bytes) {
+                        Ok((uref, _)) => Some(uref),
+                        Err(_) => None,
+                    })
+            {
+                CLValue::from_t(uref)?
+            } else {
+                cl_value
+            }
+        }
         CLType::Option(ty) => match **ty {
             CLType::URef => {
                 let mut opt: Option<URef> = cl_value.to_owned().into_t()?;
