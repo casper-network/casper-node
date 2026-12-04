@@ -21,6 +21,8 @@ pub(crate) enum NeedNext {
     BlockBody(BlockHash),
     #[display(fmt = "need next for {}: approvals hashes ({})", _0, _1)]
     ApprovalsHashes(BlockHash, Box<Block>),
+    #[display(fmt = "need next for {}: block extensions ({})", _0, _1)]
+    BlockExtensions(BlockHash, Box<Block>),
     #[display(
         fmt = "need next for {}: finality signatures at {} ({} validators)",
         _0,

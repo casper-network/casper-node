@@ -1,6 +1,9 @@
 use derive_more::{Display, From};
 
-use casper_types::{EraId, FinalitySignature, FinalitySignatureId, Transaction, TransactionHash};
+use casper_types::{
+    EraId, FinalitySignature, FinalitySignatureId, TimeDiff, Timestamp, Transaction,
+    TransactionHash,
+};
 
 use crate::{
     components::fetcher::FetchResult, effect::requests::BlockValidationRequest,
@@ -25,6 +28,9 @@ pub(crate) enum Event {
     TransactionFetched {
         transaction_hash: TransactionHash,
         result: FetchResult<Transaction>,
+        /// For a transaction with a subjective expiration, the timestamp and TTL this node
+        /// records for it.
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
     },
 
     #[display(fmt = "{} fetched", finality_signature_id)]

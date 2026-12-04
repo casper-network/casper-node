@@ -466,12 +466,7 @@ fn capped_transaction(kind: u8, gas_limit: u64) -> EvmTransaction {
         .into(),
         _ => unreachable!(),
     };
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::zero(),
-        casper_types::TimeDiff::from_seconds(60),
-    )
-    .unwrap()
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718()).unwrap()
 }
 
 #[test]

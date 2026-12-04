@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 use super::TransactionLaneDefinition;
 use crate::{
     bytesrepr::{self, FromBytes, ToBytes, U8_SERIALIZED_LENGTH},
-    EvmFeeConfig, EvmTransactionError, EVM_TRANSACTION_GAS_LIMIT, U256, U512,
+    EvmFeeConfig, EvmTransactionError, TimeDiff, EVM_TRANSACTION_GAS_LIMIT, U256, U512,
 };
+
+/// The default time to live of an EVM transaction: one hour.
+pub const DEFAULT_EVM_TRANSACTION_TTL: TimeDiff = TimeDiff::from_seconds(60 * 60);
 
 /// The default number of wei represented by one mote.
 pub const DEFAULT_WEI_PER_MOTE: u64 = 1_000_000_000;
@@ -91,12 +94,11 @@ pub struct EvmConfig {
     pub base_fee: u64,
     /// Number of wei represented by one mote.
     pub wei_per_mote: u64,
-    /// How far ahead of a sender's current nonce an incoming EVM transaction's nonce may be.
+    /// The time to live of an EVM transaction.
     ///
-    /// The transaction acceptor admits nonces in `current..=current + max_nonce_gap`, so a
-    /// sender can queue several consecutive transactions before the earlier ones execute. `0`
-    /// only admits the sender's next nonce.
-    pub max_nonce_gap: u64,
+    /// EVM transactions carry no timestamp or TTL of their own. A node treats one as expiring this
+    /// long after it first received it. It must not exceed the transaction config's `max_ttl`.
+    pub transaction_ttl: TimeDiff,
     /// Lane configurations for EVM transactions.
     #[serde(
         serialize_with = "transaction_lane_definitions_to_vec",
@@ -120,7 +122,7 @@ impl Default for EvmConfig {
             block_gas_limit: 30_000_000,
             base_fee: 0,
             wei_per_mote: DEFAULT_WEI_PER_MOTE,
-            max_nonce_gap: 0,
+            transaction_ttl: DEFAULT_EVM_TRANSACTION_TTL,
             transaction_lanes: Vec::new(),
             preinstalls: Vec::new(),
         }
@@ -343,7 +345,7 @@ impl ToBytes for EvmConfig {
             + self.block_gas_limit.serialized_length()
             + self.base_fee.serialized_length()
             + self.wei_per_mote.serialized_length()
-            + self.max_nonce_gap.serialized_length();
+            + self.transaction_ttl.serialized_length();
         let base = {
             let transaction_lanes_as_vecs: Vec<Vec<u64>> = self
                 .transaction_lanes
@@ -362,7 +364,7 @@ impl ToBytes for EvmConfig {
         self.block_gas_limit.write_bytes(writer)?;
         self.base_fee.write_bytes(writer)?;
         self.wei_per_mote.write_bytes(writer)?;
-        self.max_nonce_gap.write_bytes(writer)?;
+        self.transaction_ttl.write_bytes(writer)?;
         let transaction_lanes_as_vecs: Vec<Vec<u64>> = self
             .transaction_lanes
             .iter()
@@ -381,7 +383,7 @@ impl FromBytes for EvmConfig {
         let (block_gas_limit, remainder) = u64::from_bytes(remainder)?;
         let (base_fee, remainder) = u64::from_bytes(remainder)?;
         let (wei_per_mote, remainder) = u64::from_bytes(remainder)?;
-        let (max_nonce_gap, remainder) = u64::from_bytes(remainder)?;
+        let (transaction_ttl, remainder) = TimeDiff::from_bytes(remainder)?;
         let (raw_transaction_lanes, remainder): (Vec<Vec<u64>>, &[u8]) =
             FromBytes::from_bytes(remainder)?;
         let transaction_lanes: Result<Vec<TransactionLaneDefinition>, _> = raw_transaction_lanes
@@ -398,7 +400,7 @@ impl FromBytes for EvmConfig {
                 block_gas_limit,
                 base_fee,
                 wei_per_mote,
-                max_nonce_gap,
+                transaction_ttl,
                 transaction_lanes: transaction_lanes.map_err(|_| bytesrepr::Error::Formatting)?,
                 preinstalls,
             },

@@ -6,7 +6,8 @@ use casper_types::{Block, BlockHash, DeployHash, Digest, EraId, PublicKey, Trans
 use crate::{
     components::block_synchronizer::{
         need_next::NeedNext, peer_list::PeerList, signature_acquisition::SignatureAcquisition,
-        BlockAcquisitionError, ExecutionResultsAcquisition, ExecutionResultsChecksum,
+        transaction_acquisition::TransactionAcquisition, BlockAcquisitionError,
+        ExecutionResultsAcquisition, ExecutionResultsChecksum,
     },
     types::{BlockExecutionResultsOrChunkId, EraValidatorWeights, ExecutableBlock, NodeId},
     NodeRng,
@@ -83,6 +84,32 @@ impl BlockAcquisitionAction {
         BlockAcquisitionAction {
             peers_to_ask,
             need_next: NeedNext::ApprovalsHashes(*block.hash(), Box::new(block.clone())),
+        }
+    }
+
+    pub(super) fn block_extensions(block: &Block, peer_list: &PeerList, rng: &mut NodeRng) -> Self {
+        let peers_to_ask = peer_list.qualified_peers(rng);
+        BlockAcquisitionAction {
+            peers_to_ask,
+            need_next: NeedNext::BlockExtensions(*block.hash(), Box::new(block.clone())),
+        }
+    }
+
+    /// Returns the next action needed to identify the block's transactions. A block with
+    /// transactions with a subjective expiration needs both its extensions (holding the timestamps
+    /// and TTLs those transactions were included with) and its approvals hashes; the extensions are
+    /// acquired first, so this returns the extensions action until they are applied, and the
+    /// approvals hashes action after that. Any other block needs only its approvals hashes.
+    pub(super) fn transaction_ids(
+        block: &Block,
+        transactions: &TransactionAcquisition,
+        peer_list: &PeerList,
+        rng: &mut NodeRng,
+    ) -> Self {
+        if transactions.needs_block_extensions() {
+            BlockAcquisitionAction::block_extensions(block, peer_list, rng)
+        } else {
+            BlockAcquisitionAction::approvals_hashes(block, peer_list, rng)
         }
     }
 

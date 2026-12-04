@@ -143,6 +143,13 @@ impl ConfigsOverride {
         self
     }
 
+    /// Sets Zug's minimal and initial proposal timeout, after which validators vote to skip a round
+    /// whose proposal they haven't accepted.
+    pub(crate) fn with_zug_proposal_timeout(mut self, proposal_timeout: TimeDiff) -> Self {
+        self.node_config_override.zug_proposal_timeout = Some(proposal_timeout);
+        self
+    }
+
     pub(crate) fn with_minimum_delegation_rate(mut self, minimum_delegation_rate: u8) -> Self {
         self.minimum_delegation_rate = minimum_delegation_rate;
         self
@@ -188,4 +195,6 @@ impl Default for ConfigsOverride {
 pub(crate) struct NodeConfigOverride {
     pub sync_handling_override: Option<SyncHandling>,
     pub idle_tolerance: Option<TimeDiff>,
+    /// Zug's minimal and initial proposal timeout.
+    pub zug_proposal_timeout: Option<TimeDiff>,
 }

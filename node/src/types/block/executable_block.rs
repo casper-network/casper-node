@@ -1,4 +1,5 @@
 use super::{FinalizedBlock, InternalEraReport};
+use casper_storage::block_store::types::CanonicalExpirations;
 use casper_types::{
     BlockV2, Chainspec, EraId, PublicKey, RewardedSignatures, Timestamp, Transaction,
     TransactionHash, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID, MINT_LANE_ID, U512,
@@ -26,6 +27,11 @@ pub struct ExecutableBlock {
     pub(crate) current_gas_price: u8,
     /// The transactions for the `FinalizedBlock`.
     pub(crate) transactions: Vec<Transaction>,
+    /// The timestamp and TTL each transaction in `transactions` with a subjective expiration is
+    /// included with: not all of its transactions, only those which structurally don't hold
+    /// expiration information in their signed payload. They are committed to in the block's
+    /// checksum registry once it is executed (see [`CanonicalExpirations`]).
+    pub(crate) canonical_expirations: CanonicalExpirations,
     pub(crate) transaction_map: BTreeMap<u8, Vec<TransactionHash>>,
     /// `None` may indicate that the rewards have not been computed yet,
     /// or that the block is not a switch one.
@@ -61,6 +67,7 @@ impl ExecutableBlock {
     pub fn from_finalized_block_and_transactions(
         finalized_block: FinalizedBlock,
         transactions: Vec<Transaction>,
+        canonical_expirations: CanonicalExpirations,
     ) -> Self {
         Self {
             rewarded_signatures: finalized_block.rewarded_signatures,
@@ -71,6 +78,7 @@ impl ExecutableBlock {
             height: finalized_block.height,
             proposer: finalized_block.proposer,
             transactions,
+            canonical_expirations,
             transaction_map: finalized_block.transactions,
             rewards: None,
             next_era_gas_price: None,
@@ -79,7 +87,11 @@ impl ExecutableBlock {
     }
 
     /// Creates a new `ExecutedBlock` from a `BlockV2` and its deploys.
-    pub fn from_block_and_transactions(block: BlockV2, transactions: Vec<Transaction>) -> Self {
+    pub fn from_block_and_transactions(
+        block: BlockV2,
+        transactions: Vec<Transaction>,
+        canonical_expirations: CanonicalExpirations,
+    ) -> Self {
         let era_report = block.era_end().map(|ee| InternalEraReport {
             equivocators: ee.equivocators().into(),
             inactive_validators: ee.inactive_validators().into(),
@@ -94,6 +106,7 @@ impl ExecutableBlock {
             height: block.height(),
             proposer: Box::new(block.proposer().clone()),
             transactions,
+            canonical_expirations,
             transaction_map: block.transactions().clone(),
             rewards: block.era_end().map(|era_end| era_end.rewards().clone()),
             next_era_gas_price: block.era_end().map(|era_end| era_end.next_era_gas_price()),

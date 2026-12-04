@@ -26,7 +26,8 @@ use prometheus::Registry;
 use tracing::{debug, error, info, trace, warn};
 
 use casper_storage::{
-    block_store::types::ApprovalsHashes, data_access_layer::ExecutionResultsChecksumResult,
+    block_store::types::{ApprovalsHashes, BlockExtensions},
+    data_access_layer::ExecutionResultsChecksumResult,
 };
 use casper_types::{
     Block, BlockHash, BlockHeader, BlockSignatures, BlockSyncStatus, BlockSynchronizerStatus,
@@ -83,6 +84,7 @@ const COMPONENT_NAME: &str = "block_synchronizer";
 
 pub(crate) trait ReactorEvent:
     From<FetcherRequest<ApprovalsHashes>>
+    + From<FetcherRequest<BlockExtensions>>
     + From<NetworkInfoRequest>
     + From<FetcherRequest<Block>>
     + From<FetcherRequest<BlockHeader>>
@@ -108,6 +110,7 @@ pub(crate) trait ReactorEvent:
 
 impl<REv> ReactorEvent for REv where
     REv: From<FetcherRequest<ApprovalsHashes>>
+        + From<FetcherRequest<BlockExtensions>>
         + From<NetworkInfoRequest>
         + From<FetcherRequest<Block>>
         + From<FetcherRequest<BlockHeader>>
@@ -579,6 +582,14 @@ impl BlockSynchronizer {
                             .event(Event::ApprovalsHashesFetched)
                     }))
                 }
+                NeedNext::BlockExtensions(block_hash, block) => {
+                    builder.latch_by(peers.len());
+                    results.extend(peers.into_iter().flat_map(|node_id| {
+                        effect_builder
+                            .fetch::<BlockExtensions>(block_hash, node_id, block.clone())
+                            .event(Event::BlockExtensionsFetched)
+                    }))
+                }
                 NeedNext::DeployByHash(block_hash, deploy_hash) => {
                     builder.latch_by(peers.len());
                     results.extend(peers.into_iter().flat_map(|node_id| {
@@ -852,6 +863,56 @@ impl BlockSynchronizer {
                         builder.register_approvals_hashes(&approvals_hashes, maybe_peer_id)
                     {
                         error!(%error, "BlockSynchronizer: failed to apply approvals hashes");
+                    }
+                }
+            }
+        }
+    }
+
+    fn block_extensions_fetched(
+        &mut self,
+        result: Result<FetchedData<BlockExtensions>, FetcherError<BlockExtensions>>,
+    ) {
+        let (block_hash, maybe_block_extensions, maybe_peer_id): (
+            BlockHash,
+            Option<Box<BlockExtensions>>,
+            Option<NodeId>,
+        ) = match result {
+            Ok(FetchedData::FromPeer { item, peer }) => {
+                debug!(
+                    "BlockSynchronizer: fetched block extensions {:?} from peer {}",
+                    item.block_hash(),
+                    peer
+                );
+                (*item.block_hash(), Some(item), Some(peer))
+            }
+            Ok(FetchedData::FromStorage { item }) => (*item.block_hash(), Some(item), None),
+            Err(err) => {
+                debug!(%err, "BlockSynchronizer: failed to fetch block extensions");
+                if err.is_peer_fault() {
+                    (*err.id(), None, Some(*err.peer()))
+                } else {
+                    (*err.id(), None, None)
+                }
+            }
+        };
+
+        if let Some(builder) = self.get_builder(block_hash, false) {
+            match maybe_block_extensions {
+                None => {
+                    if let Some(peer_id) = maybe_peer_id {
+                        builder.demote_peer(peer_id);
+                    }
+
+                    if builder.waiting_for_block_extensions() {
+                        builder.latch_decrement();
+                    }
+                }
+                Some(block_extensions) => {
+                    if let Err(error) =
+                        builder.register_block_extensions(&block_extensions, maybe_peer_id)
+                    {
+                        error!(%error, "BlockSynchronizer: failed to apply block extensions");
                     }
                 }
             }
@@ -1358,6 +1419,7 @@ impl<REv: ReactorEvent> Component<REv> for BlockSynchronizer {
                     | Event::BlockHeaderFetched(_)
                     | Event::BlockFetched(_)
                     | Event::ApprovalsHashesFetched(_)
+                    | Event::BlockExtensionsFetched(_)
                     | Event::FinalitySignatureFetched(_)
                     | Event::SyncLeapFetched(_)
                     | Event::GlobalStateSynced { .. }
@@ -1516,6 +1578,12 @@ impl<REv: ReactorEvent> Component<REv> for BlockSynchronizer {
                 // for the transactions they contain
                 Event::ApprovalsHashesFetched(result) => {
                     self.approvals_hashes_fetched(result);
+                    self.need_next(effect_builder, rng)
+                }
+                // for both historical and forward sync, blocks with transactions with a subjective
+                // expiration have extensions holding the timestamps and TTLs they were included with
+                Event::BlockExtensionsFetched(result) => {
+                    self.block_extensions_fetched(result);
                     self.need_next(effect_builder, rng)
                 }
                 Event::SyncLeapFetched(result) => {

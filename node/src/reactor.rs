@@ -86,15 +86,12 @@ use crate::{
         Effect, EffectBuilder, EffectExt, Effects,
     },
     failpoints::FailpointActivation,
-    types::{
-        BatchedTransaction, BlockExecutionResultsOrChunk, ExitCode, LegacyDeploy, NodeId, SyncLeap,
-        TrieOrChunk,
-    },
+    types::{BlockExecutionResultsOrChunk, ExitCode, LegacyDeploy, NodeId, SyncLeap, TrieOrChunk},
     unregister_metric,
     utils::{self, SharedFlag, WeightedRoundRobin},
     NodeRng, TERMINATION_REQUESTED,
 };
-use casper_storage::block_store::types::ApprovalsHashes;
+use casper_storage::block_store::types::{ApprovalsHashes, BlockExtensions};
 pub(crate) use queue_kind::QueueKind;
 
 /// Default threshold for when an event is considered slow.  Can be overridden by setting the env
@@ -1038,10 +1035,10 @@ where
         + From<fetcher::Event<BlockExecutionResultsOrChunk>>
         + From<fetcher::Event<LegacyDeploy>>
         + From<fetcher::Event<Transaction>>
-        + From<fetcher::Event<BatchedTransaction>>
         + From<fetcher::Event<SyncLeap>>
         + From<fetcher::Event<TrieOrChunk>>
         + From<fetcher::Event<ApprovalsHashes>>
+        + From<fetcher::Event<BlockExtensions>>
         + From<block_accumulator::Event>
         + From<PeerBehaviorAnnouncement>,
 {
@@ -1095,8 +1092,8 @@ where
                 serialized_item,
             )
         }
-        NetResponse::BlockExecutionResults(ref serialized_item) => {
-            handle_fetch_response::<R, BlockExecutionResultsOrChunk>(
+        NetResponse::BlockExtensions(ref serialized_item) => {
+            handle_fetch_response::<R, BlockExtensions>(
                 reactor,
                 effect_builder,
                 rng,
@@ -1104,8 +1101,8 @@ where
                 serialized_item,
             )
         }
-        NetResponse::BatchedTransaction(ref serialized_item) => {
-            handle_fetch_response::<R, BatchedTransaction>(
+        NetResponse::BlockExecutionResults(ref serialized_item) => {
+            handle_fetch_response::<R, BlockExecutionResultsOrChunk>(
                 reactor,
                 effect_builder,
                 rng,

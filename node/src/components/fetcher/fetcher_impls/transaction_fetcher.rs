@@ -62,7 +62,7 @@ impl ItemFetcher<Transaction> for Fetcher<Transaction> {
         StoringState::Enqueued(
             async move {
                 let is_new = effect_builder
-                    .put_transaction_to_storage(item.clone())
+                    .put_fetched_transaction_to_storage(item.clone())
                     .await;
                 // If `is_new` is `false`, the transaction was previously stored, and the incoming
                 // transaction could have a different set of approvals to the one already stored.

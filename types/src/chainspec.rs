@@ -53,7 +53,9 @@ pub use core_config::{
 pub use core_config::{
     DEFAULT_BASELINE_MOTES_AMOUNT, DEFAULT_FEE_HANDLING, DEFAULT_REFUND_HANDLING,
 };
-pub use evm::{EvmConfig, EvmSpec, DEFAULT_WEI_PER_MOTE, MINIMUM_WEI_PER_MOTE};
+pub use evm::{
+    EvmConfig, EvmSpec, DEFAULT_EVM_TRANSACTION_TTL, DEFAULT_WEI_PER_MOTE, MINIMUM_WEI_PER_MOTE,
+};
 pub use fee_handling::FeeHandling;
 #[cfg(any(feature = "std", test))]
 pub use genesis_config::GenesisConfig;

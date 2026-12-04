@@ -31,8 +31,9 @@ use super::{
 use crate::block_store::{
     error::BlockStoreError,
     types::{
-        ApprovalsHashes, BlockExecutionResults, BlockHashHeightAndEra, BlockTransfers, StateStore,
-        StateStoreKey, TransactionHeader, Transfers,
+        has_subjective_expiration, ApprovalsHashes, BlockExecutionResults, BlockExtensions,
+        BlockHashHeightAndEra, BlockTransfers, StateStore, StateStoreKey, TransactionExtensions,
+        TransactionHeader, Transfers,
     },
     DbRawBytesSpec,
 };
@@ -48,7 +49,7 @@ const STORAGE_DB_FILENAME: &str = "storage.lmdb";
 const MAX_READERS: u32 = 512;
 
 /// Maximum number of allowed dbs.
-const MAX_DB_COUNT: u32 = 20;
+const MAX_DB_COUNT: u32 = 32;
 
 /// OS-specific lmdb flags.
 #[cfg(not(target_os = "macos"))]
@@ -64,7 +65,12 @@ const OS_FLAGS: EnvironmentFlags = EnvironmentFlags::empty();
 pub type TransactionWithApprovals = (Transaction, Option<BTreeSet<Approval>>);
 
 type BlockWithOptionalSignatures = (Block, Option<BlockSignatures>);
-type BlockForExecution = (BlockV2, Vec<Transaction>, Option<ApprovalsHashes>);
+type BlockForExecution = (
+    BlockV2,
+    Vec<Transaction>,
+    Option<ApprovalsHashes>,
+    Option<BlockExtensions>,
+);
 
 /// A transaction hash, its header, and its execution result.
 pub type ExecutionResultWithTransactionHeader =
@@ -109,6 +115,13 @@ pub struct LmdbBlockStore {
     block_body_dbs: VersionedDatabases<Digest, BlockBody>,
     /// The approvals hashes databases.
     approvals_hashes_dbs: VersionedDatabases<BlockHash, ApprovalsHashes>,
+    /// The block extensions database, holding bytesrepr-encoded `BlockExtensions` by block hash.
+    #[data_size(skip)]
+    block_extensions_db: Database,
+    /// The transaction extensions database, holding bytesrepr-encoded `TransactionExtensions` by
+    /// transaction hash.
+    #[data_size(skip)]
+    transaction_extensions_db: Database,
     /// The block metadata db.
     block_metadata_dbs: VersionedDatabases<BlockHash, BlockSignatures>,
     /// The transaction databases.
@@ -175,6 +188,12 @@ impl LmdbBlockStore {
         let approvals_hashes_dbs =
             VersionedDatabases::new(&env, "approvals_hashes", "versioned_approvals_hashes")
                 .map_err(internal_storage)?;
+        let block_extensions_db = env
+            .create_db(Some("block_extensions"), DatabaseFlags::empty())
+            .map_err(internal_storage)?;
+        let transaction_extensions_db = env
+            .create_db(Some("transaction_extensions"), DatabaseFlags::empty())
+            .map_err(internal_storage)?;
 
         let block_height_index_db = env
             .create_db(Some("block_height_index"), DatabaseFlags::empty())
@@ -192,6 +211,8 @@ impl LmdbBlockStore {
             block_header_dbs,
             block_body_dbs,
             approvals_hashes_dbs,
+            block_extensions_db,
+            transaction_extensions_db,
             block_metadata_dbs,
             transaction_dbs,
             execution_result_dbs,
@@ -244,16 +265,22 @@ impl LmdbBlockStore {
         )
     }
 
-    /// Stores the block, approvals and execution results in one transaction.
+    /// Stores the block, approvals, block extensions and execution results in one transaction.
+    ///
+    /// The timestamps and TTLs the block's transactions with a subjective expiration were executed
+    /// with become canonical, and are recorded in the same transaction as the execution results.
     pub fn put_executed_block(
         &mut self,
         block: &Block,
         approvals_hashes: &ApprovalsHashes,
+        block_extensions: &BlockExtensions,
         execution_results: HashMap<TransactionHash, ExecutionResult>,
     ) -> Result<BlockHash, BlockStoreError> {
         let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
         let block_hash = self.write_block(&mut txn, block)?;
         self.write_approvals_hashes(&mut txn, approvals_hashes)?;
+        self.write_block_extensions(&mut txn, block_extensions)?;
+        self.write_canonical_expirations(&mut txn, block_extensions)?;
         self.write_execution_results(
             &mut txn,
             BlockHashHeightAndEra::new(block_hash, block.height(), block.era_id()),
@@ -385,6 +412,8 @@ impl LmdbBlockStore {
                 blocks_without_bodies.insert(hash);
             }
             self.delete_block_header_and_signatures(&mut txn, &hash)?;
+            delete_value_bytesrepr(&mut txn, self.block_extensions_db, &hash)
+                .map_err(internal_storage)?;
         }
         if !blocks_without_bodies.is_empty() {
             // Execution results can be stored before their block body arrives.
@@ -663,6 +692,78 @@ impl LmdbBlockStore {
             .map_err(internal_storage)?;
         txn.commit().map_err(commit_error)?;
         Ok(true)
+    }
+
+    /// Inserts a transaction if its hash is absent and, in the same transaction, records
+    /// `maybe_receipt` as its transaction extensions unless some are already recorded.
+    ///
+    /// Returns whether the transaction was newly inserted.
+    pub fn put_transaction_with_receipt(
+        &mut self,
+        transaction: &Transaction,
+        maybe_receipt: Option<TransactionExtensions>,
+    ) -> Result<bool, BlockStoreError> {
+        let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
+        let hash = transaction.hash();
+        let is_new = !self.has_transaction(&txn, &hash)?;
+        if is_new {
+            self.transaction_dbs
+                .put(&mut txn, &hash, transaction, false)
+                .map_err(internal_storage)?;
+        }
+        if let Some(receipt) = maybe_receipt {
+            let _ = self.write_transaction_extensions_if_unknown(&mut txn, &hash, receipt)?;
+        }
+        txn.commit().map_err(commit_error)?;
+        Ok(is_new)
+    }
+
+    /// Reads the transaction extensions of a transaction.
+    pub fn read_transaction_extensions(
+        &self,
+        transaction_hash: TransactionHash,
+    ) -> Result<Option<TransactionExtensions>, BlockStoreError> {
+        let txn = self.env.begin_ro_txn().map_err(internal_storage)?;
+        self.get_transaction_extensions(&txn, &transaction_hash)
+    }
+
+    /// Records `transaction_extensions` for a transaction unless some are already recorded.
+    ///
+    /// Returns the transaction extensions recorded for the transaction afterwards.
+    pub fn record_transaction_extensions_if_unknown(
+        &mut self,
+        transaction_hash: TransactionHash,
+        transaction_extensions: TransactionExtensions,
+    ) -> Result<TransactionExtensions, BlockStoreError> {
+        let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
+        let recorded = self.write_transaction_extensions_if_unknown(
+            &mut txn,
+            &transaction_hash,
+            transaction_extensions,
+        )?;
+        txn.commit().map_err(commit_error)?;
+        Ok(recorded)
+    }
+
+    /// Reads block extensions by block hash.
+    pub fn read_block_extensions(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockExtensions>, BlockStoreError> {
+        let txn = self.env.begin_ro_txn().map_err(internal_storage)?;
+        self.get_block_extensions(&txn, &block_hash)
+    }
+
+    /// Stores block extensions and, in the same transaction, records their canonical expirations
+    /// as the transaction extensions of the transactions they cover.
+    pub fn put_block_extensions(
+        &mut self,
+        block_extensions: &BlockExtensions,
+    ) -> Result<(), BlockStoreError> {
+        let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
+        self.write_block_extensions(&mut txn, block_extensions)?;
+        self.write_canonical_expirations(&mut txn, block_extensions)?;
+        txn.commit().map_err(commit_error)
     }
 
     /// Writes execution results and returns the block, if present in the same transaction.
@@ -977,7 +1078,8 @@ impl LmdbBlockStore {
         self.block_with_signatures(&txn, block)
     }
 
-    /// Reads a V2 block, its transactions in block order, and its approvals hashes in one snapshot.
+    /// Reads a V2 block, its transactions in block order, its approvals hashes and its extensions in
+    /// one snapshot.
     /// Returns `None` if the block or any of its transactions is missing.
     pub fn read_block_for_execution(
         &self,
@@ -996,7 +1098,13 @@ impl LmdbBlockStore {
             transactions.push(transaction);
         }
         let approvals_hashes = self.read_approvals_hashes(&txn, &hash)?;
-        Ok(Some((block, transactions, approvals_hashes)))
+        let block_extensions = self.get_block_extensions(&txn, &hash)?;
+        Ok(Some((
+            block,
+            transactions,
+            approvals_hashes,
+            block_extensions,
+        )))
     }
 
     /// Reads the highest switch block headers, returning them oldest first.
@@ -1068,17 +1176,26 @@ impl LmdbBlockStore {
         let Some(results) = self.block_execution_results(&txn, &block)? else {
             return Ok(None);
         };
+        // Transactions with a subjective expiration take the timestamp and TTL they were included
+        // with from the block's extensions.
+        let maybe_block_extensions = if results
+            .iter()
+            .any(|(hash, _)| has_subjective_expiration(hash))
+        {
+            self.get_block_extensions(&txn, &hash)?
+        } else {
+            None
+        };
         let mut records = Vec::with_capacity(results.len());
         for (hash, result) in results {
             let Some(transaction) = self.get_transaction(&txn, hash)? else {
                 error!(%hash, "missing transaction");
                 return Ok(None);
             };
-            let header = match transaction {
-                Transaction::Deploy(deploy) => deploy.take_header().into(),
-                Transaction::V1(transaction) => (&transaction).into(),
-                Transaction::Evm(transaction) => transaction.as_ref().into(),
-            };
+            let canonical_expiration = maybe_block_extensions
+                .as_ref()
+                .and_then(|block_extensions| block_extensions.canonical_expiration(&hash));
+            let header = TransactionHeader::new(&transaction, canonical_expiration);
             records.push((hash, header, result));
         }
         Ok(Some(records))
@@ -1551,6 +1668,98 @@ impl LmdbBlockStore {
             .put(txn, approvals_hashes.block_hash(), approvals_hashes, true)
             .map(|_| ())
             .map_err(internal_storage)
+    }
+
+    fn get_block_extensions<Tx: LmdbTransaction>(
+        &self,
+        txn: &Tx,
+        block_hash: &BlockHash,
+    ) -> Result<Option<BlockExtensions>, BlockStoreError> {
+        txn.get_value_bytesrepr(self.block_extensions_db, block_hash)
+            .map_err(internal_storage)
+    }
+
+    fn write_block_extensions(
+        &self,
+        txn: &mut RwTransaction,
+        block_extensions: &BlockExtensions,
+    ) -> Result<(), BlockStoreError> {
+        txn.put_value_bytesrepr(
+            self.block_extensions_db,
+            block_extensions.block_hash(),
+            block_extensions,
+            true,
+        )
+        .map(|_| ())
+        .map_err(internal_storage)
+    }
+
+    fn get_transaction_extensions<Tx: LmdbTransaction>(
+        &self,
+        txn: &Tx,
+        transaction_hash: &TransactionHash,
+    ) -> Result<Option<TransactionExtensions>, BlockStoreError> {
+        txn.get_value_bytesrepr(self.transaction_extensions_db, transaction_hash)
+            .map_err(internal_storage)
+    }
+
+    fn write_transaction_extensions(
+        &self,
+        txn: &mut RwTransaction,
+        transaction_hash: &TransactionHash,
+        transaction_extensions: &TransactionExtensions,
+    ) -> Result<(), BlockStoreError> {
+        txn.put_value_bytesrepr(
+            self.transaction_extensions_db,
+            transaction_hash,
+            transaction_extensions,
+            true,
+        )
+        .map(|_| ())
+        .map_err(internal_storage)
+    }
+
+    fn write_transaction_extensions_if_unknown(
+        &self,
+        txn: &mut RwTransaction,
+        transaction_hash: &TransactionHash,
+        transaction_extensions: TransactionExtensions,
+    ) -> Result<TransactionExtensions, BlockStoreError> {
+        if let Some(recorded) = self.get_transaction_extensions(txn, transaction_hash)? {
+            return Ok(recorded);
+        }
+        debug!(
+            %transaction_hash,
+            %transaction_extensions,
+            "recording subjective expiration of transaction"
+        );
+        self.write_transaction_extensions(txn, transaction_hash, &transaction_extensions)?;
+        Ok(transaction_extensions)
+    }
+
+    /// The canonical expirations in the block extensions of an executed block supersede any
+    /// subjective expiration this node recorded for the transactions.
+    fn write_canonical_expirations(
+        &self,
+        txn: &mut RwTransaction,
+        block_extensions: &BlockExtensions,
+    ) -> Result<(), BlockStoreError> {
+        for (transaction_hash, (timestamp, ttl)) in block_extensions.canonical_expirations() {
+            let canonical = TransactionExtensions::new(*timestamp, *ttl);
+            match self.get_transaction_extensions(txn, transaction_hash)? {
+                Some(recorded) if recorded == canonical => continue,
+                Some(recorded) => debug!(
+                    %transaction_hash,
+                    block_hash = %block_extensions.block_hash(),
+                    %recorded,
+                    %canonical,
+                    "replacing recorded subjective expiration of transaction with canonical one"
+                ),
+                None => {}
+            }
+            self.write_transaction_extensions(txn, transaction_hash, &canonical)?;
+        }
+        Ok(())
     }
 
     fn write_execution_results(
@@ -2137,6 +2346,15 @@ mod tests {
             ApprovalsHashes::new(*block.hash(), vec![], proof)
         }
 
+        fn extensions(block: &Block) -> BlockExtensions {
+            let proof = TrieMerkleProof::new(
+                Key::ChecksumRegistry,
+                StoredValue::CLValue(CLValue::from_t(BTreeMap::<String, Digest>::new()).unwrap()),
+                Default::default(),
+            );
+            BlockExtensions::new(*block.hash(), Default::default(), proof)
+        }
+
         let mut store = LmdbBlockStore::new_temporary(64 * 1024 * 1024).unwrap();
         let mut rng = TestRng::new();
         let first: Block = TestBlockBuilder::new()
@@ -2154,13 +2372,18 @@ mod tests {
         let first_approvals = approvals(&first);
         let results = HashMap::from([(transaction_hash, result.clone())]);
         store
-            .put_executed_block(&first, &first_approvals, results.clone())
+            .put_executed_block(
+                &first,
+                &first_approvals,
+                &extensions(&first),
+                results.clone(),
+            )
             .unwrap();
 
         // The duplicate is detected while writing execution results, after
         // the second block and its approvals have been written to the transaction.
         assert!(matches!(
-            store.put_executed_block(&second, &approvals(&second), results),
+            store.put_executed_block(&second, &approvals(&second), &extensions(&second), results),
             Err(BlockStoreError::DuplicateTransaction { .. })
         ));
 
@@ -2187,6 +2410,10 @@ mod tests {
             .is_none());
         assert!(store
             .read_approvals_hashes(&txn, second.hash())
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_block_extensions(&txn, second.hash())
             .unwrap()
             .is_none());
         assert_eq!(

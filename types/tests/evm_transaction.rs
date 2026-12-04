@@ -17,7 +17,7 @@ use casper_types::{
     evm::{Address, Hash, EIP4844_TRANSACTION_TYPE_ID},
     Approval, ApprovalsHash, Digest, EvmAccessListItem, EvmApproval, EvmTransaction,
     EvmTransactionError, EvmTransactionHash, EvmTransactionKind, InitiatorAddr, PublicKey,
-    SecretKey, TimeDiff, Timestamp, Transaction as CasperTransaction, TransactionHash, U256,
+    SecretKey, Transaction as CasperTransaction, TransactionHash, U256,
 };
 
 const SIGNING_SECRET: [u8; 32] = [7; 32];
@@ -135,11 +135,8 @@ fn decodes_eip7702_signed_rlp() {
 
 #[test]
 fn unsupported_typed_transactions_are_clear_errors() {
-    let timestamp = Timestamp::zero();
-    let ttl = TimeDiff::from_seconds(60);
-
     assert_eq!(
-        EvmTransaction::from_signed_rlp(vec![EIP4844_TRANSACTION_TYPE_ID], timestamp, ttl),
+        EvmTransaction::from_signed_rlp(vec![EIP4844_TRANSACTION_TYPE_ID]),
         Err(EvmTransactionError::UnsupportedTransactionType(
             EIP4844_TRANSACTION_TYPE_ID
         ))
@@ -278,11 +275,10 @@ fn intrinsic_gas_includes_creation_and_initcode_costs() {
 #[test]
 fn empty_eip7702_authorization_lists_are_rejected() {
     assert_eq!(
-        EvmTransaction::from_signed_rlp(
-            signed_eip7702_with_authorization_list(Vec::new(), AccessList::default()),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        ),
+        EvmTransaction::from_signed_rlp(signed_eip7702_with_authorization_list(
+            Vec::new(),
+            AccessList::default()
+        ),),
         Err(EvmTransactionError::EmptyAuthorizationList)
     );
 }
@@ -456,8 +452,7 @@ struct SignedTransaction {
 }
 
 fn decode(bytes: Vec<u8>) -> EvmTransaction {
-    EvmTransaction::from_signed_rlp(bytes, Timestamp::zero(), TimeDiff::from_seconds(60))
-        .expect("transaction should decode")
+    EvmTransaction::from_signed_rlp(bytes).expect("transaction should decode")
 }
 
 fn bytesrepr_roundtrip<T>(value: &T)

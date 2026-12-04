@@ -53,6 +53,7 @@ use casper_types::{
 };
 
 use super::*;
+use crate::types::transaction::reservation::test_utils::{evm_address, signed_evm_transaction_for};
 use crate::{
     components::{
         network::Identity as NetworkIdentity,
@@ -206,6 +207,8 @@ enum TxnType {
 enum TestScenario {
     FromPeerEvmStaleNonce,
     FromPeerEvmFutureNonce,
+    /// The sender has no EVM records, no Casper account and no purse.
+    FromPeerEvmUnknownSender,
     FromPeerInvalidTransaction(TxnType),
     FromPeerInvalidTransactionZeroPayment(TxnType),
     FromPeerExpired(TxnType),
@@ -221,8 +224,22 @@ enum TestScenario {
     FromClientInvalidTransaction(TxnType),
     FromClientEvmStaleNonce,
     FromClientEvmFutureNonce,
-    FromClientEvmNonceTooFarAhead,
     FromClientEvmMissingIdentityWithCodeHash,
+    /// The sender has no EVM records, no Casper account and no purse.
+    FromClientEvmUnknownSender,
+    /// An EIP-7702 transaction with nonce 1 whose authorization by another account has nonce 1.
+    FromClientEvmValidAuthorization,
+    /// The authorizing account's nonce is 2, past the authorization's nonce 1.
+    FromClientEvmStaleAuthorizationNonce,
+    /// The authorization's nonce is far ahead of its authority's, which is admitted.
+    FromClientEvmFutureAuthorizationNonce,
+    /// The authority has neither EVM records nor a Casper account.
+    FromClientEvmMissingAuthorityAccount,
+    /// The authority has no EVM records, but has a Casper account.
+    FromClientEvmCasperAuthority,
+    /// The sender authorizes with the transaction's own nonce, which the transaction consumes
+    /// before applying its authorizations.
+    FromClientEvmSenderAuthorizationReusingNonce,
     FromClientInvalidTransactionZeroPayment(TxnType),
     FromClientSlightlyFutureDatedTransaction(TxnType),
     FromClientFutureDatedTransaction(TxnType),
@@ -274,6 +291,7 @@ impl TestScenario {
             TestScenario::FromPeerInvalidTransaction(_)
             | TestScenario::FromPeerEvmStaleNonce
             | TestScenario::FromPeerEvmFutureNonce
+            | TestScenario::FromPeerEvmUnknownSender
             | TestScenario::FromPeerInvalidTransactionZeroPayment(_)
             | TestScenario::FromPeerExpired(_)
             | TestScenario::FromPeerValidTransaction(_)
@@ -290,8 +308,14 @@ impl TestScenario {
             TestScenario::FromClientInvalidTransaction(_)
             | TestScenario::FromClientEvmStaleNonce
             | TestScenario::FromClientEvmFutureNonce
-            | TestScenario::FromClientEvmNonceTooFarAhead
             | TestScenario::FromClientEvmMissingIdentityWithCodeHash
+            | TestScenario::FromClientEvmUnknownSender
+            | TestScenario::FromClientEvmValidAuthorization
+            | TestScenario::FromClientEvmStaleAuthorizationNonce
+            | TestScenario::FromClientEvmFutureAuthorizationNonce
+            | TestScenario::FromClientEvmCasperAuthority
+            | TestScenario::FromClientEvmMissingAuthorityAccount
+            | TestScenario::FromClientEvmSenderAuthorizationReusingNonce
             | TestScenario::FromClientInvalidTransactionZeroPayment(_)
             | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
             | TestScenario::FromClientFutureDatedTransaction(_)
@@ -355,10 +379,25 @@ impl TestScenario {
             | TestScenario::FromClientEvmStaleNonce
             | TestScenario::FromPeerEvmFutureNonce
             | TestScenario::FromClientEvmFutureNonce
-            | TestScenario::FromClientEvmNonceTooFarAhead
             | TestScenario::FromClientEvmMissingIdentityWithCodeHash => {
                 Transaction::from(signed_evm_legacy_transaction(1, evm_gas_price))
             }
+            // A fresh account's first transaction has nonce 0.
+            TestScenario::FromPeerEvmUnknownSender | TestScenario::FromClientEvmUnknownSender => {
+                Transaction::from(signed_evm_legacy_transaction(0, evm_gas_price))
+            }
+            TestScenario::FromClientEvmValidAuthorization
+            | TestScenario::FromClientEvmMissingAuthorityAccount
+            | TestScenario::FromClientEvmCasperAuthority
+            | TestScenario::FromClientEvmStaleAuthorizationNonce => Transaction::from(
+                signed_evm_authorizing_transaction(evm_gas_price, &[(AUTHORITY_KEY, 1)]),
+            ),
+            TestScenario::FromClientEvmFutureAuthorizationNonce => Transaction::from(
+                signed_evm_authorizing_transaction(evm_gas_price, &[(AUTHORITY_KEY, 1_000)]),
+            ),
+            TestScenario::FromClientEvmSenderAuthorizationReusingNonce => Transaction::from(
+                signed_evm_authorizing_transaction(evm_gas_price, &[(SENDER_KEY, 1)]),
+            ),
             TestScenario::FromClientInvalidTransactionZeroPayment(TxnType::V1) => {
                 let txn = TransactionV1Builder::new_session(
                     false,
@@ -911,7 +950,15 @@ impl TestScenario {
                     | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
                     | TestScenario::FromClientEvmMissingIdentityWithCodeHash
                     | TestScenario::FromPeerEvmFutureNonce
+                    // Balances aren't checked for transactions from peers.
+                    | TestScenario::FromPeerEvmUnknownSender
                     | TestScenario::FromClientEvmFutureNonce
+                    | TestScenario::FromClientEvmFutureAuthorizationNonce
+                    | TestScenario::FromClientEvmCasperAuthority
+                    | TestScenario::FromClientEvmValidAuthorization
+                    | TestScenario::FromClientEvmStaleAuthorizationNonce
+                    | TestScenario::FromClientEvmMissingAuthorityAccount
+                    | TestScenario::FromClientEvmSenderAuthorizationReusingNonce
                     | TestScenario::FromClientSignedByAdmin(..) => true,
             TestScenario::FromPeerInvalidTransaction(_)
                     | TestScenario::FromPeerEvmStaleNonce
@@ -920,7 +967,7 @@ impl TestScenario {
                     | TestScenario::FromClientMissingAccount(_)
                     | TestScenario::FromClientInvalidTransaction(_)
                     | TestScenario::FromClientEvmStaleNonce
-                    | TestScenario::FromClientEvmNonceTooFarAhead
+                    | TestScenario::FromClientEvmUnknownSender
                     | TestScenario::FromClientInvalidTransactionZeroPayment(_)
                     | TestScenario::FromClientFutureDatedTransaction(_)
                     | TestScenario::FromClientAccountWithInsufficientWeight(_)
@@ -1012,8 +1059,34 @@ impl TestScenario {
                 | TestScenario::FromClientEvmStaleNonce
                 | TestScenario::FromPeerEvmFutureNonce
                 | TestScenario::FromClientEvmFutureNonce
-                | TestScenario::FromClientEvmNonceTooFarAhead
                 | TestScenario::FromClientEvmMissingIdentityWithCodeHash
+                | TestScenario::FromPeerEvmUnknownSender
+                | TestScenario::FromClientEvmUnknownSender
+                | TestScenario::FromClientEvmValidAuthorization
+                | TestScenario::FromClientEvmStaleAuthorizationNonce
+                | TestScenario::FromClientEvmFutureAuthorizationNonce
+                | TestScenario::FromClientEvmCasperAuthority
+                | TestScenario::FromClientEvmMissingAuthorityAccount
+                | TestScenario::FromClientEvmSenderAuthorizationReusingNonce
+        )
+    }
+}
+
+impl TestScenario {
+    /// Whether the sender has nothing in global state.
+    fn is_unknown_evm_sender(&self) -> bool {
+        matches!(
+            self,
+            TestScenario::FromPeerEvmUnknownSender | TestScenario::FromClientEvmUnknownSender
+        )
+    }
+
+    /// Whether the authority of the authorization has no EVM records.
+    fn is_missing_evm_authority(&self) -> bool {
+        matches!(
+            self,
+            TestScenario::FromClientEvmMissingAuthorityAccount
+                | TestScenario::FromClientEvmCasperAuthority
         )
     }
 }
@@ -1036,12 +1109,29 @@ fn signed_evm_legacy_transaction(nonce: u64, gas_price: u128) -> EvmTransaction 
         .expect("test EVM transaction signing should succeed");
     let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
     let envelope = TxEnvelope::from(signed);
-    EvmTransaction::from_signed_rlp(
-        envelope.encoded_2718(),
-        Timestamp::now(),
-        TimeDiff::from_seconds(300),
+    EvmTransaction::from_signed_rlp(envelope.encoded_2718())
+        .expect("test EVM transaction should decode")
+}
+
+/// The test key signing EVM transactions.
+const SENDER_KEY: u8 = 0x11;
+/// The test key signing EIP-7702 authorizations of another account.
+const AUTHORITY_KEY: u8 = 0x22;
+
+/// An EIP-7702 transaction with nonce 1 from the account of [`SENDER_KEY`], with the given
+/// `(key, nonce)` authorizations.
+fn signed_evm_authorizing_transaction(
+    gas_price: u128,
+    authorizations: &[(u8, u64)],
+) -> EvmTransaction {
+    signed_evm_transaction_for(
+        EVM_TEST_CHAIN_ID,
+        gas_price,
+        SENDER_KEY,
+        1,
+        authorizations,
+        0,
     )
-    .expect("test EVM transaction should decode")
 }
 
 fn create_account(account_hash: AccountHash, test_scenario: &TestScenario) -> Account {
@@ -1121,7 +1211,10 @@ impl reactor::Reactor for Reactor {
                         if matches!(
                             self.test_scenario,
                             TestScenario::FromClientEvmMissingIdentityWithCodeHash
-                        ) {
+                        ) || self.test_scenario.is_unknown_evm_sender()
+                            || (address == evm_address(AUTHORITY_KEY)
+                                && self.test_scenario.is_missing_evm_authority())
+                        {
                             QueryResult::ValueNotFound("missing EVM identity".to_string())
                         } else {
                             let main_purse = evm::deterministic_purse(address);
@@ -1201,9 +1294,28 @@ impl reactor::Reactor for Reactor {
                                 self.test_scenario
                             ),
                         }
-                    } else if let Key::Evm(EvmAddr::Nonce(_)) = query_request.key() {
+                    } else if (query_request.key()
+                        == Key::Evm(EvmAddr::Nonce(evm_address(AUTHORITY_KEY)))
+                        && self.test_scenario.is_missing_evm_authority())
+                        || (matches!(
+                            query_request.key(),
+                            Key::Evm(EvmAddr::Nonce(_) | EvmAddr::CodeHash(_))
+                        ) && self.test_scenario.is_unknown_evm_sender())
+                    {
+                        QueryResult::ValueNotFound("missing EVM record".to_string())
+                    } else if let Key::Evm(EvmAddr::Nonce(address)) = query_request.key() {
                         // Every EVM scenario submits nonce 1.
                         let nonce = match self.test_scenario {
+                            _ if address == evm_address(AUTHORITY_KEY) => {
+                                if matches!(
+                                    self.test_scenario,
+                                    TestScenario::FromClientEvmStaleAuthorizationNonce
+                                ) {
+                                    2u64
+                                } else {
+                                    0u64
+                                }
+                            }
                             TestScenario::FromClientEvmMissingIdentityWithCodeHash => 1u64,
                             TestScenario::FromPeerEvmStaleNonce
                             | TestScenario::FromClientEvmStaleNonce => 2u64,
@@ -1304,6 +1416,9 @@ impl reactor::Reactor for Reactor {
                     let balance_result =
                         if self.test_scenario == TestScenario::AccountWithUnknownBalance {
                             BalanceResult::RootNotFound
+                        } else if self.test_scenario.is_unknown_evm_sender() {
+                            // The sender's purse doesn't exist.
+                            BalanceResult::Failure(TrackingCopyError::KeyNotFound(key))
                         } else {
                             let proofs_result = ProofsResult::Proofs {
                                 total_balance_proof: Box::new(proof),
@@ -1329,7 +1444,11 @@ impl reactor::Reactor for Reactor {
                     ) || matches!(
                         self.test_scenario,
                         TestScenario::FromPeerMissingAccount(_)
-                    ) {
+                    ) || matches!(
+                        self.test_scenario,
+                        TestScenario::FromClientEvmMissingAuthorityAccount
+                    ) || self.test_scenario.is_unknown_evm_sender()
+                    {
                         AddressableEntityResult::ValueNotFound("missing account".to_string())
                     } else if let EntityAddr::Account(account_hash) = entity_addr {
                         let account =
@@ -1588,14 +1707,6 @@ async fn run_transaction_acceptor_without_timeout(
         test_scenario if test_scenario.is_evm() => {
             chainspec.evm_config.enabled = true;
             chainspec.evm_config.chain_id = EVM_TEST_CHAIN_ID;
-            // Every EVM scenario submits nonce 1 against a stored nonce of 0 unless stated
-            // otherwise, so a gap of 1 is exactly at the limit.
-            chainspec.evm_config.max_nonce_gap =
-                if matches!(test_scenario, TestScenario::FromClientEvmNonceTooFarAhead) {
-                    0
-                } else {
-                    1
-                };
             chainspec
         }
         _ => chainspec,
@@ -1683,7 +1794,7 @@ async fn run_transaction_acceptor_without_timeout(
             // announcement with the appropriate source.
             TestScenario::FromClientInvalidTransaction(_)
             | TestScenario::FromClientEvmStaleNonce
-            | TestScenario::FromClientEvmNonceTooFarAhead
+            | TestScenario::FromClientEvmUnknownSender
             | TestScenario::FromClientInvalidTransactionZeroPayment(_)
             | TestScenario::FromClientFutureDatedTransaction(_)
             | TestScenario::FromClientMissingAccount(_)
@@ -1790,6 +1901,7 @@ async fn run_transaction_acceptor_without_timeout(
             // `AcceptedNewTransaction` announcement with the appropriate source.
             TestScenario::FromPeerValidTransaction(_)
             | TestScenario::FromPeerEvmFutureNonce
+            | TestScenario::FromPeerEvmUnknownSender
             | TestScenario::FromPeerMissingAccount(_)
             | TestScenario::FromPeerAccountWithInvalidAssociatedKeys(_)
             | TestScenario::FromPeerAccountWithInsufficientWeight(_)
@@ -1818,6 +1930,12 @@ async fn run_transaction_acceptor_without_timeout(
             | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
             | TestScenario::FromClientEvmMissingIdentityWithCodeHash
             | TestScenario::FromClientEvmFutureNonce
+            | TestScenario::FromClientEvmFutureAuthorizationNonce
+            | TestScenario::FromClientEvmCasperAuthority
+            | TestScenario::FromClientEvmValidAuthorization
+            | TestScenario::FromClientEvmStaleAuthorizationNonce
+            | TestScenario::FromClientEvmMissingAuthorityAccount
+            | TestScenario::FromClientEvmSenderAuthorizationReusingNonce
             | TestScenario::FromClientSignedByAdmin(_) => {
                 matches!(
                     event,
@@ -2121,6 +2239,29 @@ async fn should_reject_evm_transaction_with_stale_nonce_from_client() {
 }
 
 #[tokio::test]
+async fn should_reject_evm_transaction_from_unknown_sender_from_client() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmUnknownSender).await;
+    assert!(
+        matches!(
+            result,
+            Err(super::Error::Parameters {
+                failure: ParameterFailure::UnknownBalance { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    )
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_from_unknown_sender_from_peer() {
+    // Balances aren't checked for transactions from peers: execution fails the transaction
+    // without charging it.
+    let result = run_transaction_acceptor(TestScenario::FromPeerEvmUnknownSender).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
 async fn should_accept_evm_transaction_with_future_nonce_from_peer() {
     let result = run_transaction_acceptor(TestScenario::FromPeerEvmFutureNonce).await;
     assert!(result.is_ok())
@@ -2133,18 +2274,45 @@ async fn should_accept_evm_transaction_with_future_nonce_from_client() {
 }
 
 #[tokio::test]
-async fn should_reject_evm_transaction_with_nonce_too_far_ahead_from_client() {
-    let result = run_transaction_acceptor(TestScenario::FromClientEvmNonceTooFarAhead).await;
-    assert!(matches!(
-        result,
-        Err(super::Error::InvalidTransaction(InvalidTransaction::Evm(
-            EvmTransactionError::NonceTooFarAhead {
-                current: 0,
-                actual: 1,
-                max_nonce_gap: 0
-            }
-        )))
-    ))
+async fn should_accept_evm_transaction_with_authorization_ahead_of_authority_nonce() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmValidAuthorization).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_with_stale_authorization_nonce() {
+    // Execution skips the authorization, as Ethereum does.
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmStaleAuthorizationNonce).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_with_authorization_far_ahead_of_authority_nonce() {
+    let result =
+        run_transaction_acceptor(TestScenario::FromClientEvmFutureAuthorizationNonce).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_whose_authority_does_not_exist() {
+    // Execution creates the authority's account, as Ethereum does.
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmMissingAuthorityAccount).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_whose_authority_only_has_casper_account() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmCasperAuthority).await;
+    assert!(result.is_ok(), "{result:?}")
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_whose_sender_authorizes_with_its_own_nonce() {
+    // The sender's nonce is consumed before the authorization's is checked, so execution skips the
+    // authorization, as Ethereum does.
+    let result =
+        run_transaction_acceptor(TestScenario::FromClientEvmSenderAuthorizationReusingNonce).await;
+    assert!(result.is_ok(), "{result:?}")
 }
 
 #[tokio::test]

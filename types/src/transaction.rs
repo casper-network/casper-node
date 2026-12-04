@@ -190,21 +190,24 @@ impl Transaction {
         }
     }
 
-    /// Timestamp.
-    pub fn timestamp(&self) -> Timestamp {
+    /// Timestamp, or `None` for a transaction with a subjective expiration.
+    ///
+    /// Such a transaction carries no timestamp or TTL in its signed payload (currently, only EVM
+    /// transactions); nodes track its expiration separately.
+    pub fn timestamp(&self) -> Option<Timestamp> {
         match self {
-            Transaction::Deploy(deploy) => deploy.header().timestamp(),
-            Transaction::V1(v1) => v1.payload().timestamp(),
-            Transaction::Evm(txn) => txn.timestamp(),
+            Transaction::Deploy(deploy) => Some(deploy.header().timestamp()),
+            Transaction::V1(v1) => Some(v1.payload().timestamp()),
+            Transaction::Evm(_) => None,
         }
     }
 
-    /// Time to live.
-    pub fn ttl(&self) -> TimeDiff {
+    /// Time to live, or `None` for a transaction with a subjective expiration.
+    pub fn ttl(&self) -> Option<TimeDiff> {
         match self {
-            Transaction::Deploy(deploy) => deploy.header().ttl(),
-            Transaction::V1(v1) => v1.payload().ttl(),
-            Transaction::Evm(txn) => txn.ttl(),
+            Transaction::Deploy(deploy) => Some(deploy.header().ttl()),
+            Transaction::V1(v1) => Some(v1.payload().ttl()),
+            Transaction::Evm(_) => None,
         }
     }
 
@@ -331,21 +334,25 @@ impl Transaction {
         }
     }
 
-    /// Returns `true` if the transaction has expired.
-    pub fn expired(&self, current_instant: Timestamp) -> bool {
+    /// Returns whether the transaction has expired, or `None` for a transaction with a subjective
+    /// expiration.
+    ///
+    /// See [`Transaction::timestamp`].
+    pub fn expired(&self, current_instant: Timestamp) -> Option<bool> {
         match self {
-            Transaction::Deploy(deploy) => deploy.expired(current_instant),
-            Transaction::V1(txn) => txn.expired(current_instant),
-            Transaction::Evm(txn) => txn.expired(current_instant),
+            Transaction::Deploy(deploy) => Some(deploy.expired(current_instant)),
+            Transaction::V1(txn) => Some(txn.expired(current_instant)),
+            Transaction::Evm(_) => None,
         }
     }
 
-    /// Returns the timestamp of when the transaction expires, i.e. `self.timestamp + self.ttl`.
-    pub fn expires(&self) -> Timestamp {
+    /// Returns the timestamp of when the transaction expires, i.e. `self.timestamp + self.ttl`, or
+    /// `None` for a transaction with a subjective expiration.
+    pub fn expires(&self) -> Option<Timestamp> {
         match self {
-            Transaction::Deploy(deploy) => deploy.header().expires(),
-            Transaction::V1(txn) => txn.payload().expires(),
-            Transaction::Evm(txn) => txn.expires(),
+            Transaction::Deploy(deploy) => Some(deploy.header().expires()),
+            Transaction::V1(txn) => Some(txn.payload().expires()),
+            Transaction::Evm(_) => None,
         }
     }
 

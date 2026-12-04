@@ -134,9 +134,9 @@ pub use chainspec::{
     PricingHandling, ProtocolConfig, ProtocolUpgradeConfig, RefundHandling, RewardsHandling,
     StandardPaymentCosts, StorageCosts, SystemConfig, TransactionConfig, TransactionLaneDefinition,
     TransactionV1Config, VacancyConfig, ValidatorConfig, WasmConfig, WasmV1Config, WasmV2Config,
-    DEFAULT_BASELINE_MOTES_AMOUNT, DEFAULT_GAS_HOLD_INTERVAL, DEFAULT_HOST_FUNCTION_NEW_DICTIONARY,
-    DEFAULT_MINIMUM_BID_AMOUNT, DEFAULT_REFUND_HANDLING, DEFAULT_WEI_PER_MOTE,
-    MINIMUM_WEI_PER_MOTE, REWARDS_HANDLING_RATIO_TAG,
+    DEFAULT_BASELINE_MOTES_AMOUNT, DEFAULT_EVM_TRANSACTION_TTL, DEFAULT_GAS_HOLD_INTERVAL,
+    DEFAULT_HOST_FUNCTION_NEW_DICTIONARY, DEFAULT_MINIMUM_BID_AMOUNT, DEFAULT_REFUND_HANDLING,
+    DEFAULT_WEI_PER_MOTE, MINIMUM_WEI_PER_MOTE, REWARDS_HANDLING_RATIO_TAG,
 };
 #[cfg(any(all(feature = "std", feature = "testing"), test))]
 pub use chainspec::{

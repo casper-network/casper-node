@@ -8,8 +8,9 @@ use std::{
 use datasize::DataSize;
 use serde::{Deserialize, Serialize};
 
+use casper_storage::block_store::types::CanonicalExpirations;
 use casper_types::{
-    Approval, PublicKey, RewardedSignatures, TransactionHash, AUCTION_LANE_ID,
+    Approval, PublicKey, RewardedSignatures, TimeDiff, Timestamp, TransactionHash, AUCTION_LANE_ID,
     INSTALL_UPGRADE_LANE_ID, MINT_LANE_ID,
 };
 
@@ -26,6 +27,15 @@ pub struct BlockPayload {
     rewarded_signatures: RewardedSignatures,
     random_bit: bool,
     current_gas_price: u8,
+    /// The timestamp and TTL with which the payload includes each of its transactions with a
+    /// subjective expiration: not all of its transactions, only those which structurally don't
+    /// hold expiration information in their signed payload (see
+    /// [`has_subjective_expiration`](casper_storage::block_store::types::has_subjective_expiration)).
+    ///
+    /// Each node tracks its own idea of those. The proposer includes the transactions with its
+    /// own, which become the canonical ones once the block is executed (see
+    /// [`CanonicalExpirations`]).
+    canonical_expirations: CanonicalExpirations,
 }
 
 impl Default for BlockPayload {
@@ -36,6 +46,7 @@ impl Default for BlockPayload {
             rewarded_signatures: Default::default(),
             random_bit: false,
             current_gas_price: 1u8,
+            canonical_expirations: BTreeMap::new(),
         }
     }
 }
@@ -54,7 +65,31 @@ impl BlockPayload {
             rewarded_signatures,
             random_bit,
             current_gas_price,
+            canonical_expirations: BTreeMap::new(),
         }
+    }
+
+    /// Returns this payload with the given canonical expirations of its transactions.
+    pub(crate) fn with_canonical_expirations(
+        mut self,
+        canonical_expirations: CanonicalExpirations,
+    ) -> Self {
+        self.canonical_expirations = canonical_expirations;
+        self
+    }
+
+    /// Returns the canonical expirations of the transactions in this payload.
+    pub(crate) fn canonical_expirations(&self) -> &CanonicalExpirations {
+        &self.canonical_expirations
+    }
+
+    /// Returns the timestamp and TTL with which the given transaction is included in this
+    /// payload, or `None` if the payload has none for it.
+    pub(crate) fn canonical_expiration(
+        &self,
+        transaction_hash: &TransactionHash,
+    ) -> Option<(Timestamp, TimeDiff)> {
+        self.canonical_expirations.get(transaction_hash).copied()
     }
 
     /// Returns the hashes and approvals of the mint transactions within the block.

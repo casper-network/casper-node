@@ -20,7 +20,7 @@ use casper_storage::{
     AddressGeneratorBuilder,
 };
 use casper_types::{
-    execution::Effects, BlockHash, Digest, Gas, Key, TransactionEntryPoint,
+    execution::Effects, BlockHash, Digest, Gas, Key, Timestamp, TransactionEntryPoint,
     TransactionInvocationTarget, TransactionRuntimeParams, TransactionTarget, U512,
 };
 use thiserror::Error;
@@ -226,7 +226,12 @@ impl WasmV2Request {
                     .with_address_generator(address_generator)
                     .with_transferred_value(value)
                     .with_chain_name(network_name)
-                    .with_block_time(transaction.timestamp().into())
+                    .with_block_time(
+                        transaction
+                            .timestamp()
+                            .unwrap_or_else(Timestamp::zero)
+                            .into(),
+                    )
                     .with_state_hash(state_root_hash)
                     .with_parent_block_hash(parent_block_hash)
                     .with_block_height(block_height)
@@ -248,7 +253,12 @@ impl WasmV2Request {
                     .with_caller_key(initiator_key)
                     .with_chain_name(network_name)
                     .with_transferred_value(value)
-                    .with_block_time(transaction.timestamp().into())
+                    .with_block_time(
+                        transaction
+                            .timestamp()
+                            .unwrap_or_else(Timestamp::zero)
+                            .into(),
+                    )
                     .with_input(input_data.clone().take_inner().into())
                     .with_state_hash(state_root_hash)
                     .with_parent_block_hash(parent_block_hash)

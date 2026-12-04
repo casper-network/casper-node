@@ -2560,6 +2560,63 @@ fn outcomes_or_disconnect<C: Context>(
     result.unwrap_or_else(|sender| vec![ProtocolOutcome::Disconnect(sender.0)])
 }
 
+/// Helpers for tests outside this module which play a misbehaving validator.
+#[cfg(test)]
+impl Message<crate::components::consensus::ClContext> {
+    /// Returns the block of the proposal this message carries, if any, with the proposal's
+    /// timestamp.
+    pub(crate) fn proposed_block(
+        &self,
+    ) -> Option<(&std::sync::Arc<crate::types::BlockPayload>, Timestamp)> {
+        match self {
+            Message::Proposal { proposal, .. }
+            | Message::SyncResponse(SyncResponse {
+                proposal_or_hash: Some(Either::Left(proposal)),
+                ..
+            }) => Some((proposal.maybe_block.as_ref()?, proposal.timestamp)),
+            Message::SyncResponse(_) | Message::Signed(_) | Message::Evidence(..) => None,
+        }
+    }
+
+    /// If this message is a proposal, returns another proposal for the same round, with the same
+    /// timestamp, parent and inactive validators but with `block` instead, along with an echo of
+    /// it by the same validator, signed with `secret_key`. The round's leader sending both
+    /// equivocates.
+    pub(crate) fn equivocating_proposal(
+        &self,
+        block: std::sync::Arc<crate::types::BlockPayload>,
+        secret_key: std::sync::Arc<casper_types::SecretKey>,
+    ) -> Option<Self> {
+        let Message::Proposal {
+            round_id,
+            instance_id,
+            proposal,
+            echo,
+        } = self
+        else {
+            return None;
+        };
+        let proposal = Proposal {
+            maybe_block: Some(block),
+            ..proposal.clone()
+        };
+        let hash = *HashedProposal::new(proposal.clone()).hash();
+        let echo = SignedMessage::sign_new(
+            *round_id,
+            *instance_id,
+            Content::Echo(hash),
+            echo.validator_idx,
+            &crate::components::consensus::cl_context::Keypair::from(secret_key),
+        );
+        Some(Message::Proposal {
+            round_id: *round_id,
+            instance_id: *instance_id,
+            proposal,
+            echo,
+        })
+    }
+}
+
 mod specimen_support {
     use std::collections::BTreeSet;
 

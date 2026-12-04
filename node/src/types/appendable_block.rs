@@ -7,12 +7,13 @@ use datasize::DataSize;
 use itertools::Itertools;
 use thiserror::Error;
 
+use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
     Approval, EvmConfig, Gas, PublicKey, RewardedSignatures, Timestamp, TransactionConfig,
     TransactionHash, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID, MINT_LANE_ID, U512,
 };
 
-use super::{BlockPayload, TransactionFootprint, VariantMismatch};
+use super::{subjective_ttl, BlockPayload, TransactionFootprint, VariantMismatch};
 
 #[derive(Debug, Error)]
 pub(crate) enum AddError {
@@ -80,6 +81,13 @@ impl AppendableBlock {
             return Err(AddError::Duplicate);
         }
         if footprint.ttl() > self.transaction_config.max_ttl {
+            return Err(AddError::ExcessiveTtl);
+        }
+        // The TTL of a transaction with a subjective expiration is set by the node which first
+        // learned about it, to the chainspec's TTL for its kind of transaction.
+        if subjective_ttl(&self.evm_config, &footprint.transaction_hash())
+            .is_some_and(|max_ttl| footprint.ttl() > max_ttl)
+        {
             return Err(AddError::ExcessiveTtl);
         }
         if footprint.timestamp() > self.timestamp {
@@ -228,6 +236,12 @@ impl AppendableBlock {
             );
         }
 
+        let canonical_expirations = footprints
+            .iter()
+            .filter(|(hash, _)| has_subjective_expiration(hash))
+            .map(|(hash, footprint)| (*hash, (footprint.timestamp(), footprint.ttl())))
+            .collect();
+
         BlockPayload::new(
             transactions,
             accusations,
@@ -235,6 +249,7 @@ impl AppendableBlock {
             random_bit,
             price,
         )
+        .with_canonical_expirations(canonical_expirations)
     }
 
     pub(crate) fn timestamp(&self) -> Timestamp {

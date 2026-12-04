@@ -5,6 +5,7 @@ use casper_types::{
 };
 use datasize::DataSize;
 use serde::Serialize;
+use tracing::warn;
 
 /// Metadata carried by a version 1 transaction header.
 #[derive(Debug, Clone, DataSize, PartialEq, Eq, Serialize)]
@@ -104,24 +105,39 @@ impl From<&TransactionV1> for TransactionHeader {
     }
 }
 
-impl From<&EvmTransaction> for TransactionHeader {
-    fn from(transaction: &EvmTransaction) -> Self {
-        let meta = EvmTransactionMetadata {
-            initiator_addr: transaction.initiator_addr(),
-            timestamp: transaction.timestamp(),
-            ttl: transaction.ttl(),
-        };
-        Self::Evm(meta)
-    }
-}
-
-impl From<&Transaction> for TransactionHeader {
-    fn from(transaction: &Transaction) -> Self {
+impl TransactionHeader {
+    /// Returns the header of the given transaction.
+    ///
+    /// An EVM transaction carries no timestamp or TTL of its own, so its header takes them from
+    /// `subjective_expiration_data`.
+    pub fn new(
+        transaction: &Transaction,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
+    ) -> Self {
         match transaction {
             Transaction::Deploy(deploy) => deploy.header().clone().into(),
             Transaction::V1(v1) => v1.into(),
-            Transaction::Evm(evm) => evm.as_ref().into(),
+            Transaction::Evm(evm) => {
+                let (timestamp, ttl) = subjective_expiration_data.unwrap_or_else(|| {
+                    warn!(
+                        transaction_hash = %evm.hash(),
+                        "no subjective expiration data for EVM transaction header"
+                    );
+                    (Timestamp::zero(), TimeDiff::ZERO)
+                });
+                Self::evm(evm, timestamp, ttl)
+            }
         }
+    }
+
+    /// Returns the header of an EVM transaction included in a block with the given timestamp and
+    /// TTL.
+    pub fn evm(transaction: &EvmTransaction, timestamp: Timestamp, ttl: TimeDiff) -> Self {
+        Self::Evm(EvmTransactionMetadata {
+            initiator_addr: transaction.initiator_addr(),
+            timestamp,
+            ttl,
+        })
     }
 }
 
