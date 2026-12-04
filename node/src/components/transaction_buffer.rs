@@ -468,6 +468,15 @@ impl TransactionBuffer {
         }
     }
 
+    /// Forgets the cached EVM nonces, e.g. as after a restart, so that they are read from global
+    /// state again.
+    #[cfg(test)]
+    pub(crate) fn forget_cached_evm_nonces(&mut self) {
+        if let Some(tip) = self.evm_nonce_cache.tip() {
+            self.evm_nonce_cache.reset_tip(tip);
+        }
+    }
+
     /// Puts the accounts of a proposed block's EVM transactions on hold, then checks the nonces.
     ///
     /// In block order, no transaction may refer to an account which is in flight, whatever the

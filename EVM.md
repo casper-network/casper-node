@@ -633,7 +633,10 @@ its EIP-7702 authorization list are not.
   holds of a proposal before checking its nonces, and gives them up if the check
   fails. If any sender already is on hold, it does not vote for the proposal, but
   does not ban the peer it came from. If the check passes, it votes for the
-  proposal and holds all of its transactions. The holds are released once the
+  proposal and holds all of its transactions. A node validates each proposal
+  once: copies arriving from other peers, while it is being validated or later,
+  get the same result. So a proposal rejected because a sender was on hold stays
+  rejected, even once the hold is released. The holds are released once the
   block including the transaction has executed; a node logs an error if a block
   it saw finalized executes with an EVM transaction whose sender was not on hold.
 - **Nonces.** A proposed transaction must consume its sender's next nonce in

@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryInto,
     fmt::{self, Debug, Formatter},
-    fs, io,
+    fs, io, iter,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -71,6 +71,7 @@ use crate::{
 };
 
 pub use self::era::Era;
+use self::era::ValidationRequest;
 use super::{traits::ConsensusNetworkMessage, BlockContext};
 use crate::{components::consensus::error::CreateNewEraError, types::InvalidProposalError};
 
@@ -920,6 +921,16 @@ impl EraSupervisor {
         self.metrics.proposed_block();
         let mut effects = Effects::new();
         let valid = maybe_error.is_none();
+        // The requests to validate the block which arrived while it was being validated get this
+        // result too.
+        let waiting = self
+            .open_eras
+            .get_mut(&era_id)
+            .map(|era| {
+                era.proposal_validations
+                    .finish(&proposed_block, &maybe_error)
+            })
+            .unwrap_or_default();
         if let Some(error) = maybe_error {
             if error.is_subjective() {
                 // The proposal is invalid only by this node's own view, e.g. of when an EVM
@@ -927,15 +938,20 @@ impl EraSupervisor {
                 // treat the sender as misbehaving.
                 info!(%era_id, %sender, ?error, "rejecting proposal invalid by this node's own view");
             } else {
-                debug!(%era_id, %sender, ?error, "announcing block peer due to invalid proposal");
-                effects.extend({
-                    effect_builder
-                        .announce_block_peer_with_justification(
-                            sender,
-                            BlocklistJustification::SentInvalidProposal { era: era_id, error },
-                        )
-                        .ignore()
-                });
+                for sender in iter::once(sender).chain(waiting) {
+                    debug!(%era_id, %sender, ?error, "announcing block peer due to invalid proposal");
+                    effects.extend({
+                        effect_builder
+                            .announce_block_peer_with_justification(
+                                sender,
+                                BlocklistJustification::SentInvalidProposal {
+                                    era: era_id,
+                                    error: error.clone(),
+                                },
+                            )
+                            .ignore()
+                    });
+                }
             }
         }
         if self
@@ -1239,6 +1255,45 @@ impl EraSupervisor {
                     .collect();
                 self.era_mut(era_id)
                     .add_block(proposed_block.clone(), missing_evidence.clone());
+                match self
+                    .era_mut(era_id)
+                    .proposal_validations
+                    .request(&proposed_block, sender)
+                {
+                    ValidationRequest::Start => {}
+                    ValidationRequest::Wait => {
+                        debug!(%sender, %era_id, "validate_consensus_value: already validating");
+                        // The block validator merges this request into the running one, and can
+                        // fetch missing transactions from this sender too. Its answer is that of
+                        // the running validation's block validation, and is not needed again.
+                        let proposed_block_height =
+                            self.proposed_block_height(proposed_block.context(), era_id);
+                        let mut effects =
+                            request_evidence(effect_builder, era_id, sender, missing_evidence);
+                        effects.extend(
+                            effect_builder
+                                .validate_block(sender, proposed_block_height, proposed_block)
+                                .ignore(),
+                        );
+                        return effects;
+                    }
+                    ValidationRequest::Done(maybe_error) => {
+                        debug!(%sender, %era_id, "validate_consensus_value: already validated");
+                        let mut effects =
+                            request_evidence(effect_builder, era_id, sender, missing_evidence);
+                        effects.extend(self.resolve_validity(
+                            effect_builder,
+                            rng,
+                            ResolveValidity {
+                                era_id,
+                                sender,
+                                proposed_block,
+                                maybe_error,
+                            },
+                        ));
+                        return effects;
+                    }
+                }
                 if let Some(transaction_hash) = proposed_block.contains_replay() {
                     warn!(%sender, %transaction_hash, "block contains a replayed transaction");
                     return self.resolve_validity(
@@ -1256,11 +1311,8 @@ impl EraSupervisor {
                         },
                     );
                 }
-                let mut effects = Effects::new();
-                for pub_key in missing_evidence {
-                    let msg = ConsensusMessage::EvidenceRequest { era_id, pub_key };
-                    effects.extend(effect_builder.send_message(sender, msg.into()).ignore());
-                }
+                let mut effects =
+                    request_evidence(effect_builder, era_id, sender, missing_evidence);
                 let proposed_block_height =
                     self.proposed_block_height(proposed_block.context(), era_id);
                 effects.extend(
@@ -1479,6 +1531,25 @@ fn instance_id(chainspec_hash: Digest, era_id: EraId, key_block_hash: BlockHash)
         key_block_hash.inner().value(),
         Digest::hash_pair(chainspec_hash, era_id.to_le_bytes()).value(),
     )
+}
+
+/// Asks `sender` for the evidence against the accused validators in `missing_evidence`.
+fn request_evidence<REv>(
+    effect_builder: EffectBuilder<REv>,
+    era_id: EraId,
+    sender: NodeId,
+    missing_evidence: Vec<PublicKey>,
+) -> Effects<Event>
+where
+    REv: ReactorEventT,
+{
+    missing_evidence
+        .into_iter()
+        .flat_map(|pub_key| {
+            let msg = ConsensusMessage::EvidenceRequest { era_id, pub_key };
+            effect_builder.send_message(sender, msg.into()).ignore()
+        })
+        .collect()
 }
 
 /// Checks that a `BlockPayload` does not have transactions we have already included in blocks in

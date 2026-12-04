@@ -460,12 +460,16 @@ impl TestFixture {
         let NodeConfigOverride {
             sync_handling_override,
             idle_tolerance,
+            zug_proposal_timeout,
         } = node_config_override;
         if let Some(sync_handling) = sync_handling_override {
             cfg.node.sync_handling = sync_handling;
         }
         if let Some(idle) = idle_tolerance {
             cfg.node.idle_tolerance = idle
+        }
+        if let Some(proposal_timeout) = zug_proposal_timeout {
+            cfg.consensus.zug.proposal_timeout = proposal_timeout;
         }
 
         // Additionally set up storage, either in a fresh temporary directory or, if given, an
