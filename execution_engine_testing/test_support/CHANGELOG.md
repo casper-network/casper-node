@@ -9,6 +9,13 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## 9.0.1
+
+### Changed
+
+- Update `casper-types` to 7.1.1, `casper-storage` to 5.0.1, and `casper-execution-engine` to 9.0.1 (node release 2.2.2).
+- Update `casper-types` to 8.0.0 and `casper-execution-engine` to 9.0.2 (node release 2.2.4).
+
 ## 9.0.0
 
 ### Added

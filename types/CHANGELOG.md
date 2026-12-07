@@ -9,6 +9,25 @@ All notable changes to this project will be documented in this file. The format 
 [comment]: <> (Fixed: any bug fixes)
 [comment]: <> (Security: in case of vulnerabilities)
 
+## casper-types 8.0.0
+
+### Changed
+
+- `RuntimeArgs::insert` rejects duplicate names. `RuntimeArgs::insert_cl_value` now returns `Result<(), CLValueError>` and rejects duplicates; callers must handle insertion errors (node release 2.2.4).
+- The `runtime_args!` macro panics on duplicate names; callers must supply unique argument names (node release 2.2.4).
+
+### Security
+
+- Limit CLType nesting and add defensive bytesrepr deserialization (node release 2.2.4).
+- Harden big-integer parsing and call-table serialization schema validation to reject malformed inputs (node release 2.2.4).
+
+## casper-types 7.1.1
+
+### Added
+
+- Add `Reservation::with_validator_public_key` to support reservation migration during validator key rotation (node release 2.2.2).
+- Add `handle_payment::Error::GetPaymentPurseCalledOutsidePayment`, with error code 41 (node release 2.2.2).
+
 ## casper-types 7.0.0
 
 ### Added

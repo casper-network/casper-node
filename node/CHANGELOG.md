@@ -9,6 +9,53 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## 2.2.4
+
+### Added
+
+- Add incoming connection limits and configurable disconnection or banning at capacity: `max_concurrent_incoming_connections` and `disconnection_policy`.
+- Add `ping_reset_duration`, `send_timeout`, and `max_message_limit` network settings to control invalid-ping accounting and outbound backpressure.
+
+### Changed
+
+- Build block-store indexes in parallel during startup.
+- Update `casper-types` to 8.0.0, the Rust toolchain to 1.89, and Wasmer to 6.1.0; refresh dependencies and lint compatibility.
+- Require a nonzero incoming connection cap to be at least three times the chainspec validator-slot count before entering `Validate`.
+- Enable transaction and deploy validation paths previously controlled by feature flags.
+- Update faucet costs and related tests and documentation.
+
+### Security
+
+- Reject duplicate runtime argument names during transaction acceptance.
+- Harden Zug terminal-block and spin-proposal handling, consensus instance validation, and WAL replay.
+- Harden ping, handshake, and incoming connection handling; periodically reset invalid-ping counters, bound outbound queues, and enforce send timeouts.
+- Reject excessive CLType nesting in fetched execution results and use stack-assisted bincode deserialization for legacy network messages.
+- Replace large-integer-to-`u64` conversions that could panic the node on malformed input.
+
+## 2.2.2
+
+### Changed
+
+- Separate client and peer transaction acceptance from proposed-transaction fetching; gossip accepted transactions through a dedicated provider.
+- Update `casper-types` to 7.1.1 and dependent crates.
+- Set mainnet and testnet protocol versions to 2.2.2, with activation eras 22931 and 22690 respectively.
+
+### Fixed
+
+- Apply finalized approvals when constructing executable blocks to avoid stalls caused by differences from stored approvals.
+
+### Security
+
+- Reject VM2-targeting transactions when VM2 is disabled and prevent VM2 transactions from invoking VM1 contracts in ways that could halt the network.
+- Reject chainspec-invalid gas-price tolerances and proposals with excessively long rewarded-signature data.
+- Bind nested Zug signed messages to the current consensus instance to prevent cross-instance replay.
+- Gate binary-port `ItemsByPrefix` requests behind `allow_request_get_all_values`.
+- Authorize transaction initiators against signers before payment and fee processing, and stop execution after failed initial-balance prechecks.
+- Bound custom-payment gas by the declared transaction limit and charge consumed payment gas on payment failure.
+- Limit available custom-payment funds to the transaction's own deposit, account for split and write payment transforms, and include overfunding in fee and refund finalization.
+- Carry the remaining payment spending limit into session execution and discard failed Wasm V1 session effects.
+- Subtract native burns from total balance when gas holds are present.
+
 ## 2.1.2
 ### Fixed
 * Fixed an issue in the storage create which allowed delegators to exceed the maximum limit set by the validator for the validator's bid
