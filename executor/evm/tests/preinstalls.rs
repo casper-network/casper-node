@@ -20,10 +20,10 @@ use casper_storage::{
 };
 use casper_types::{
     bytesrepr::Bytes, evm, execution::TransformKindV2, ByteCode, ByteCodeKind, CLValue,
-    ChainspecRegistry, Digest, EraId, EvmAddr, EvmConfig, FeeHandling, GenesisAccount,
-    GenesisConfig, HoldBalanceHandling, Key, Motes, ProtocolUpgradeConfig, ProtocolVersion,
-    PublicKey, RewardsHandling, SecretKey, StorageCosts, StoredValue, SystemConfig, WasmConfig,
-    U256, U512,
+    ChainspecRegistry, Digest, EntityMigrationMode, EraId, EvmAddr, EvmConfig, FeeHandling,
+    GenesisAccount, GenesisConfig, HoldBalanceHandling, Key, Motes, ProtocolUpgradeConfig,
+    ProtocolVersion, PublicKey, RewardsHandling, SecretKey, StorageCosts, StoredValue,
+    SystemConfig, WasmConfig, U256, U512,
 };
 
 #[derive(Clone, Copy)]
@@ -203,6 +203,7 @@ fn upgrade_request(
         enable_entity,
         RewardsHandling::Standard,
         None,
+        EntityMigrationMode::OnUse,
     )
     .with_evm_preinstall_bytecodes(preinstall_bytecodes(preinstalls));
     ProtocolUpgradeRequest::new(config)
