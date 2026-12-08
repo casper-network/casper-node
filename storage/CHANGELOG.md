@@ -9,6 +9,29 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## [5.0.1]
+
+### Changed
+
+- Update `casper-types` to 7.1.1 (node release 2.2.2) and subsequently to 8.0.0 (node release 2.2.4).
+- Build block-store indexes in parallel during startup (node release 2.2.4).
+
+### Fixed
+
+- Correct validator bridge tracking and bridged unbond reward writeback (node release 2.2.2).
+- Migrate reservation bids during validator key rotation and include cached changes in auction reservation prefix scans (node release 2.2.2).
+- Follow validator bridges during evictions, queue bridged delegator reward overages against the current key, and reduce locked delegator stake before forced unbonding (node release 2.2.2).
+- Allow system-initiated forced undelegation of purse delegators while retaining user-context URef checks (node release 2.2.4).
+- Evict validators across the complete validator-key bridge chain (node release 2.2.4).
+
+### Security
+
+- Reject approval-hash collections whose lengths differ from their transaction lists before storage (node release 2.2.2).
+- Reject validator key rotation to `PublicKey::System` and zero-amount bid withdrawals; exclude `PublicKey::System` from the sustain-share reward base (node release 2.2.2).
+- Enforce approved spending limits for mint burns (node release 2.2.2).
+- Restrict payment-purse access by execution phase and store refund-purse references with ADD-only rights (node release 2.2.2).
+- Validate refund-purse selection (node release 2.2.4).
+
 ## 5.0.0
 
 ### Added

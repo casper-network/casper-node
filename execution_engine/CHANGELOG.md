@@ -9,6 +9,30 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## [9.0.2]
+
+### Changed
+
+- Update `casper-types` to 8.0.0 and Wasmer to 6.1.0 for node release 2.2.4.
+
+### Security
+
+- Reject duplicate runtime argument names in contract host calls and defensively retain the first value when rebuilding payment and session arguments (node release 2.2.4).
+- Propagate the remaining spending limit when returning from contract calls (node release 2.2.4).
+
+## [9.0.1]
+
+### Changed
+
+- Update `casper-types` to 7.1.1 and `casper-storage` to 5.0.1 (node release 2.2.2).
+
+### Security
+
+- Preserve payment-purse usage markers across subcalls and propagate auction subcall spending limits back to callers (node release 2.2.2).
+- Validate purse URefs for raw balance reads and before transfer balance checks; reject non-dictionary keys in raw dictionary reads (node release 2.2.2).
+- Fix named-argument buffer handling to avoid invalid slices from caller-supplied output sizes (node release 2.2.2).
+- Reject selection of the system account's main purse as the refund purse (node release 2.2.4).
+
 ## 9.0.0
 
 ### Added
