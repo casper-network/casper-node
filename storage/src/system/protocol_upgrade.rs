@@ -1991,7 +1991,8 @@ where
                         debug!("successfully migrated account {}", account_hash)
                     }
                     Err(tc_error) => {
-                        error!("failed to migrate userland account {}", tc_error)
+                        error!("failed to migrate userland account {}", tc_error);
+                        return Err(ProtocolUpgradeError::TrackingCopy(tc_error))
                     }
                 };
             }

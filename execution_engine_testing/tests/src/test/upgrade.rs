@@ -997,7 +997,6 @@ fn call_and_migrate_purse_holder_contract(migration_scenario: MigrationScenario)
     let (mut builder, _) = setup_upgrade_threshold_state();
 
     if !builder.chainspec().core_config.enable_addressable_entity {
-        println!("being returned");
         return;
     }
 
