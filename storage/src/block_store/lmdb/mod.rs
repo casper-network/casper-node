@@ -1,11 +1,13 @@
 mod lmdb_ext;
+mod recent_block_hashes;
 mod versioned_databases;
 
 mod lmdb_block_store;
 
 use core::convert::TryFrom;
 pub use lmdb_block_store::{
-    LmdbBlockStore, LmdbBlockStoreReadTransaction, LmdbBlockStoreReadWriteTransaction,
+    EraExecutionGap, ExecutionResultWithTransactionHeader, LmdbBlockStore, SyncLeapLookup,
+    TransactionWithApprovals,
 };
 
 #[cfg(test)]

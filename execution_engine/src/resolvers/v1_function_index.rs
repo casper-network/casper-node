@@ -66,6 +66,10 @@ pub(crate) enum FunctionIndex {
     RecoverSecp256k1,
     VerifySignature,
     CallPackageVersion,
+    ReadAssociatedKeys,
+    AltBn128Add,
+    AltBn128Mul,
+    AltBn128Pairing,
 }
 
 impl From<FunctionIndex> for usize {

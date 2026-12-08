@@ -27,12 +27,12 @@ Only EIPs referenced by this document or the current code are listed here.
 | [EIP-7516][eip-7516] | <https://eips.ethereum.org/EIPS/eip-7516> | Cancun `BLOBBASEFEE` opcode. |
 | [EIP-2537][eip-2537] | <https://eips.ethereum.org/EIPS/eip-2537> | Prague BLS12-381 precompiles at `0x0b` through `0x11`. |
 | [EIP-2935][eip-2935] | <https://eips.ethereum.org/EIPS/eip-2935> | Prague block-hash history system contract. |
-| [EIP-4788][eip-4788] | <https://eips.ethereum.org/EIPS/eip-4788> | Beacon roots system contract. This is a Cancun/Dencun EIP, but current Ethereum-compatible Prague environments include it. |
+| [EIP-4788][eip-4788] | <https://eips.ethereum.org/EIPS/eip-4788> | Beacon roots system contract. This is a Cancun/Dencun EIP, but current Ethereum-compatible Osaka environments include it. |
 | [EIP-6110][eip-6110] | <https://eips.ethereum.org/EIPS/eip-6110> | Prague execution-layer deposit requests derived from deposit contract logs. |
 | [EIP-7002][eip-7002] | <https://eips.ethereum.org/EIPS/eip-7002> | Prague execution-layer triggerable withdrawal request contract. |
 | [EIP-7251][eip-7251] | <https://eips.ethereum.org/EIPS/eip-7251> | Prague validator consolidation request contract and consensus changes. |
 | [EIP-7549][eip-7549] | <https://eips.ethereum.org/EIPS/eip-7549> | Prague/Electra consensus-layer attestation change. |
-| [EIP-7569][eip-7569] | <https://eips.ethereum.org/EIPS/eip-7569> | Dencun hardfork meta EIP. Prague compatibility inherits its execution-layer surface. |
+| [EIP-7569][eip-7569] | <https://eips.ethereum.org/EIPS/eip-7569> | Dencun hardfork meta EIP. Osaka compatibility inherits its execution-layer surface. |
 | [EIP-7600][eip-7600] | <https://eips.ethereum.org/EIPS/eip-7600> | Prague/Electra hardfork meta EIP. |
 | [EIP-7623][eip-7623] | <https://eips.ethereum.org/EIPS/eip-7623> | Prague calldata floor cost. |
 | [EIP-7642][eip-7642] | <https://eips.ethereum.org/EIPS/eip-7642> | `eth/69` networking cleanup. Not contract-visible for Casper EVM. |
@@ -60,12 +60,14 @@ Implemented in this workspace:
 - Native Casper transfers to 20-byte EVM addresses when `[evm].enabled = true`,
   creating or funding the corresponding EVM-native purse identity.
 - [EIP-7702][eip-7702] type `0x04` set-code transactions, with authorization
-  lists passed through to `revm` for Prague execution.
+  lists passed through to `revm` for Osaka execution.
 - [EIP-4788][eip-4788] beacon roots predeploy with a native direct-call
   shortcut that returns a zero root. Casper does not support beacon-root
   history or pre-block state updates.
 - [EIP-2935][eip-2935] block-hash history predeploy and native direct-call
   lookup backed by indexed Casper block headers.
+- [Canonical utility preinstalls](#preinstalls) at their standard addresses at
+  genesis and protocol upgrade commit when EVM execution is enabled.
 
 Implemented in the sidecar workspace for validation:
 
@@ -74,7 +76,7 @@ Implemented in the sidecar workspace for validation:
   `eth_getBlockByHash`, `eth_getBalance`, `eth_getCode`,
   `eth_getTransactionCount`, `eth_sendRawTransaction`,
   `eth_getTransactionReceipt`, `eth_getLogs`, `eth_call`,
-  `eth_estimateGas`, `eth_gasPrice`, `eth_feeHistory`,
+  `eth_estimateGas`, `eth_config`, `eth_gasPrice`, `eth_feeHistory`,
   `eth_maxPriorityFeePerGas`, `eth_newFilter`, `eth_getFilterChanges`,
   `eth_getFilterLogs`, `eth_uninstallFilter`, and `eth_subscribe`.
 - `eth_getTransactionReceipt` projects logs stored in
@@ -96,16 +98,16 @@ Not implemented yet:
 - Access-list parameters for `eth_call`-style speculative execution.
 - EVM log indexing optimized for historical queries.
 
-### Prague Compatibility Matrix
+### Inherited Prague and Cancun Compatibility Matrix
 
-This matrix treats [EIP-7600][eip-7600] as the Prague/Pectra scope and
+This matrix tracks inherited [EIP-7600][eip-7600] Prague/Pectra gaps and
 [EIP-7569][eip-7569] as the inherited Dencun/Cancun execution-layer baseline.
 Ethereum JSON-RPC method names below refer to the Ethereum
 [Execution APIs][execution-apis] specification.
 
 | Feature | Current status | Casper-specific gotchas / limitations |
 | --- | --- | --- |
-| `EvmSpec::Prague` / `revm::SpecId::PRAGUE` | Implemented. | Execution behavior is delegated to `revm`; Casper does not maintain its own EVM interpreter. |
+| `EvmSpec::Osaka` / `revm::SpecId::OSAKA` | Implemented. | Execution behavior is delegated to `revm`; Casper does not maintain its own EVM interpreter. |
 | [EIP-2537][eip-2537] BLS12-381 precompiles | Delegated to `revm`. | Expected at `0x0b` through `0x11`, but Casper-owned conformance tests are still needed for gas costs, malformed input, subgroup checks, and failure behavior. |
 | [EIP-2935][eip-2935] block-hash history contract | Implemented with Casper storage semantics. | The standard address, bytecode, and 8191-block interface are present, but direct calls read indexed LMDB block headers instead of Merkleized contract storage. There is no pre-block system call or gradual ring-buffer fill. |
 | [EIP-4788][eip-4788] beacon roots contract | Intentionally unsupported (non-goal). | The standard address and bytecode are present, but direct `CALL` and `STATICCALL` lookups are intercepted and always return an all-zero root. Casper does not write beacon-root history. Do not treat this product decision as an open compatibility gap. |
@@ -113,24 +115,24 @@ Ethereum JSON-RPC method names below refer to the Ethereum
 | [EIP-7002][eip-7002] withdrawal request predeploy | Missing / decision needed. | Contract-visible predeploy at `0x00000961Ef480Eb55e80D19ad83579A64c007002` is absent. Full support requires queue/fee state, post-block extraction, and [EIP-7685][eip-7685] request output. |
 | [EIP-7251][eip-7251] consolidation request predeploy | Missing / decision needed. | Contract-visible predeploy at `0x0000BBdDc7CE488642fb579F8B00f3a590007251` is absent. Full support has the same request-output dependency as EIP-7002. |
 | [EIP-7549][eip-7549] consensus attestation change | Not applicable. | Consensus-layer attestation layout is not contract-visible for Casper EVM execution. |
-| [EIP-7623][eip-7623] calldata floor cost | Partial. | `revm` Prague should enforce checked execution semantics, but Casper needs acceptor/max-cost tests and pre-inclusion validation coverage for calldata-heavy transactions. |
+| [EIP-7623][eip-7623] calldata floor cost | Partial. | `revm` Osaka should enforce checked execution semantics, but Casper needs acceptor/max-cost tests and pre-inclusion validation coverage for calldata-heavy transactions. |
 | [EIP-7685][eip-7685] execution-layer requests | Missing / decision needed. | Casper block headers do not carry Ethereum `requests_hash`; needed if EIP-6110, EIP-7002, or EIP-7251 are implemented with Ethereum semantics. |
 | [EIP-7691][eip-7691] blob throughput | Missing / blocked. | Blob throughput is moot while [EIP-4844][eip-4844] blob transactions are rejected. |
 | [EIP-7702][eip-7702] set-code transactions | Partial. | Type `0x04` decode, authorization-list storage, and `revm` execution are implemented. Positive effective priority fees are rejected by Casper policy. |
 | [EIP-7840][eip-7840] blob schedule config | Missing / blocked. | Requires blob support and Prague blob schedule configuration. |
 | [EIP-7642][eip-7642] `eth/69` networking | Not applicable. | Ethereum devp2p execution-layer networking is outside Casper EVM smart-contract compatibility. |
-| [EIP-1153][eip-1153] transient storage | Delegated to `revm`. | Expected to work under Prague; add Casper-owned tests for `TLOAD`, `TSTORE`, revert behavior, and static-call restrictions. |
+| [EIP-1153][eip-1153] transient storage | Delegated to `revm`. | Expected to work under Osaka; add Casper-owned tests for `TLOAD`, `TSTORE`, revert behavior, and static-call restrictions. |
 | [EIP-4844][eip-4844] blob transactions and blob fields | Missing. | Type `0x03` blob transactions are rejected. No blob sidecars, blob gas accounting, blob hashes, `blobGasUsed`, or `excessBlobGas` are modeled. |
-| [EIP-5656][eip-5656] `MCOPY` | Delegated to `revm`. | Expected to work under Prague; add explicit tests if Casper wants owned coverage. |
-| [EIP-6780][eip-6780] `SELFDESTRUCT` behavior | Delegated to `revm`; covered by local Prague tests. | Semantics are Prague/Cancun EVM semantics, not a Casper-specific storage rule. |
+| [EIP-5656][eip-5656] `MCOPY` | Delegated to `revm`. | Expected to work under Osaka; add explicit tests if Casper wants owned coverage. |
+| [EIP-6780][eip-6780] `SELFDESTRUCT` behavior | Delegated to `revm`; covered by local Osaka tests. | Semantics are Osaka/Cancun EVM semantics, not a Casper-specific storage rule. |
 | [EIP-7516][eip-7516] `BLOBBASEFEE` | Weak / incomplete. | Opcode may execute through `revm`, but Casper has no blob fee market, so the value is not Ethereum-meaningful. |
 
 | Non-EIP execution surface | Current status | Casper-specific gotchas / limitations |
 | --- | --- | --- |
 | Standard precompiles `0x01` through `0x09` | Delegated to `revm`. | Casper has no local precompile table; compatibility depends on the selected `revm` mainnet provider. |
-| [EIP-4844][eip-4844] KZG point-evaluation precompile `0x0a` | Delegated to `revm`, but incomplete as an environment. | The precompile may exist, but blob transactions and blob block fields are missing. |
+| [EIP-4844][eip-4844] KZG point-evaluation precompile `0x0a` | Delegated to `revm`, but incomplete as an environment. | The Osaka provider exposes this precompile; blob transactions and blob block fields remain out of scope. |
 | EVM account model | Implemented. | Accounts are represented as split Casper global-state records for identity, nonce, code hash, bytecode, storage, and purse backing, not as one Ethereum account object. |
-| EVM bytecode storage | Implemented. | Runtime bytecode is stored as `ByteCodeKind::EvmPrague`; future bytecode-affecting forks should add new bytecode kinds. |
+| EVM bytecode storage | Implemented. | Runtime bytecode is stored as `ByteCodeKind::EvmOsaka`; future bytecode-affecting forks should add new bytecode kinds. |
 | EVM storage slots | Implemented. | Slots are Casper `U256` values under `Key::Evm(EvmAddr::Storage(..))`; zero writes prune state. |
 | Logs and receipts | Implemented. | Node stores EVM receipts/logs; sidecar computes Ethereum-style blooms and receipt roots from stored EVM receipts. Blob receipts are absent. |
 | `BLOCKHASH` opcode | Implemented with Casper semantics. | The most recent 256 indexed Casper block hashes are read by height from LMDB. This remains separate from the 8191-block [EIP-2935][eip-2935] interface. |
@@ -160,26 +162,28 @@ Ethereum JSON-RPC method names below refer to the Ethereum
 | [`eth_getTransactionCount`][execution-apis] | Partial. | Reads latest EVM nonce; block selectors are not historical. |
 | [`eth_getBalance`][execution-apis], [`eth_getCode`][execution-apis] | Implemented in sidecar. | Standard tags and numeric block heights are supported. |
 | [`eth_getStorageAt`][execution-apis] | Missing. | Required for general contract storage inspection. |
-| [`eth_estimateGas`][execution-apis] | Implemented in sidecar. | Uses speculative EVM execution and reports the simulated gas use. |
+| [`eth_estimateGas`][execution-apis] | Implemented in sidecar. | Uses capped speculative EVM execution and reports simulated gas use; minimum-budget search remains an inherited gap. |
 | [`eth_gasPrice`][execution-apis], [`eth_feeHistory`][execution-apis], [`eth_maxPriorityFeePerGas`][execution-apis] | Implemented in sidecar. | Reports the fixed base fee and zero priority rewards; [`eth_blobBaseFee`][execution-apis] remains blocked on blob support. |
 | [`eth_getTransactionByHash`][execution-apis] | Missing. | Expected by ordinary Ethereum tooling. |
 
-## Prague Compatibility
+## Osaka Compatibility
 
-[EIP-7600][eip-7600] defines Prague/Pectra as a combined execution-layer and
-consensus-layer upgrade. Casper's EVM mode is not an Ethereum consensus client,
+[EIP-7607][eip-7607] defines Osaka/Fusaka. Osaka is Casper's first EVM baseline;
+Prague was never released, so there is no Prague compatibility mode or state
+migration. Binary `EvmSpec` tag `0` and bytecode-kind tag `3` now identify Osaka.
+Prague/Pectra and Cancun/Dencun execution behavior is inherited. Casper's EVM mode is not an Ethereum consensus client,
 so the compatibility target is the EVM execution behavior, precompiles,
 predeploys, transaction envelopes, observable block context, and JSON-RPC
 projection that Ethereum smart contracts and tooling expect.
 
-`EvmSpec::Prague` maps to `revm::SpecId::PRAGUE`. That activates Prague
+`EvmSpec::Osaka` maps to `revm::SpecId::OSAKA`. That activates Osaka
 interpreter, gas, transaction, and precompile behavior inside `revm`. Casper
 still has to provide the system-contract state, block hooks, block/request
 metadata, transaction admission rules, and sidecar projection around that
 executor.
 
-[EIP-4788][eip-4788] is not a Prague core EIP; it was introduced in the
-previous Cancun/Dencun upgrade. It is included in this review because a Prague
+[EIP-4788][eip-4788] is not an Osaka core EIP; it was introduced in the
+previous Cancun/Dencun upgrade. It is included in this review because an Osaka
 Ethereum-compatible environment has this contract. In this branch, Casper
 installs the exact EIP-4788 runtime bytecode at
 `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`. Direct `CALL` and `STATICCALL`
@@ -204,8 +208,214 @@ system call or populate the standard contract-storage ring.
 
 The highest-priority smart-contract-visible gaps are request predeploy
 decisions for [EIP-7002][eip-7002] and
-[EIP-7251][eip-7251], and explicit Prague conformance coverage for
+[EIP-7251][eip-7251], and explicit inherited Prague conformance coverage for
 [EIP-2537][eip-2537], [EIP-7623][eip-7623], and [EIP-7702][eip-7702].
+
+### Osaka execution and admission
+
+Contract fixtures compile with `solc --evm-version osaka`; a compiler supporting
+that target is required (Solidity 0.8.31 or newer).
+
+Pinned `revm` 43.0.3 implements the five Osaka execution/admission changes:
+
+| EIP | Behavior |
+| --- | --- |
+| [EIP-7823][eip-7823] | MODEXP rejects any declared base, exponent, or modulus length above 1,024 bytes. Failure consumes forwarded call gas and returns a failed call to its caller. |
+| [EIP-7825][eip-7825] | Individual signed transactions have a gas cap of 16,777,216, enforced before the configured block gas limit in admission, packing/received-block footprints, and signed speculation; checked execution also enforces it. |
+| [EIP-7883][eip-7883] | MODEXP uses Osaka repricing, including the 500-gas minimum. |
+| [EIP-7939][eip-7939] | `CLZ` counts leading zero bits at 5 gas. |
+| [EIP-7951][eip-7951] | `P256VERIFY` at `0x100` is warm and costs 6,900 gas. |
+
+Unsigned read-only `eth_call` simulations bypass the transaction cap while
+retaining Osaka interpreter and precompile rules. Omitted call gas uses the
+configured block limit; explicit gas above that limit is rejected. Estimates
+use `min(block limit, 16,777,216, supplied gas when present)`, clamping oversized
+input. The existing one-pass estimator reports simulated gas use; finding the
+minimum successful gas budget remains an inherited tooling gap. Casper block
+gas limits and fee policies are unchanged. Blob changes, Ethereum RLP block
+limits, consensus, and networking are outside this compatibility scope.
+
+### Adapted EIP-7910 configuration API
+
+The node's binary port supplies source documents for the sidecar's adapted
+`eth_config` API. The existing `ChainspecRawBytes` request returns the running
+documents loaded at startup. `FutureChainspec { protocol_version }` returns the
+complete source documents for one installed future protocol version, using
+the existing `ChainspecRawBytes` response type: `chainspec.toml` plus optional
+`accounts.toml` and `global_state.toml` bytes. A version that is not currently
+staged returns an empty response.
+
+`StagedProtocolVersions` takes no arguments and returns a sorted
+`Vec<ProtocolVersion>` containing all currently staged versions, including an
+empty vector when none are staged. The list comes from the same cached scan
+as `FutureChainspec`; discovery failures return `InternalError`. This lightweight
+snapshot allows sidecar to recover the staged-version set after a restart or
+reconnect without depending on SSE replay. Consumers can subscribe to SSE,
+buffer staging events, fetch the snapshot and required documents, and then
+process buffered events while deduplicating versions.
+
+The upgrade watcher publishes `StagedProtocol(protocol_version)` over SSE
+when it detects a newly staged version, including versions installed before
+node startup. Unchanged scans, edits, and removals do not emit staging events;
+removing and later staging a version again emits a new event. Notifications
+contain only the protocol version and are published after its documents are
+cached, allowing consumers to fetch and cache individual versions instead of
+polling complete documents. Integrating these events and per-version requests
+into the sidecar is separate downstream work.
+
+The upgrade watcher refreshes future documents on its normal scan interval,
+including edits that keep version and activation unchanged. Whole documents
+retain comments and unknown future settings. The node checks readability,
+directory/version agreement, and network identity. Discovery failures return a
+binary `InternalError` response, with the detailed diagnostic logged by the node.
+An envelope exceeding the configured binary message limit returns `ResponseTooLarge`.
+Status and upgrade selection remain independent of discovery failures.
+Consumers select the nearest and furthest versions, validate future EVM
+configurations, and assemble the Ethereum fields and contract maps.
+
+`current` describes the running chainspec, `next` the nearest installed future
+protocol version, and `last` the furthest. Both future fields are null when
+absent and identical for a single future version. Each snapshot exposes a hex
+`chainId`, named hex address maps `precompiles` and `systemContracts`, and a
+`casper` object with `protocolVersion`, native `activationPoint`, and complete
+`evmConfig`. Per [EIP-7910][eip-7910], these are configuration snapshots, not
+predictions of activation order or finalized state.
+
+Casper uses era activations, so `activationTime` is null for era-based
+activation and zero for genesis. `forkId` and `blobSchedule` are null. Disabled
+EVM snapshots expose empty active-contract maps. The sidecar uses shared Casper
+registries, tested against the selected executor provider and the installation
+registry, to advertise the actual precompile set (`0x01`–`0x11`, including KZG,
+plus `P256VERIFY` at `0x100`). System-contract maps expose only
+`BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS`; the zero-valued
+beacon-root behavior described above is preserved. Canonical utility
+preinstalls are separate from the system-contract map.
+
+## Preinstalls
+
+Preinstalls are utility contracts whose runtime bytecode is installed directly
+at their canonical EVM addresses. When `[evm].enabled = true`, the node upserts
+them at genesis and during protocol upgrade commit, immediately after the EVM
+predeploys. No deployment transaction is required.
+
+Installation is idempotent: matching code is retained, missing code records are
+restored, and conflicting code is rejected. Existing account metadata,
+balances, nonces, and storage are preserved. The chainspec supplies a list of
+installation address and runtime Keccak-256 checksum pairs; runtime bytes are
+separate protocol assets:
+
+```toml
+[evm]
+preinstalls = [
+    # Multicall3; the second value is a 32-byte runtime checksum.
+    ["0xcA11bde05977b3631167028862bE2a173976CA11", "0xd5c15df687b16f2ff992fc8d767b4216323184a2bbc6ee2f9c398c318e770891"],
+]
+```
+
+The list is required; an empty list installs no utility contracts. The node has no
+compiled preinstall registry. Addresses must contain exactly 20 bytes and
+checksums exactly 32 bytes; when EVM is enabled, duplicate addresses, including
+differences in hex case, are rejected during chainspec validation and upgrade
+discovery. The list is serialized in the configured order and included in the
+chainspec hash. All validators must receive the same finalized list and assets
+before activation. Only runtime code is installed; constructors are not executed.
+Removing an entry in a later chainspec does not delete existing on-chain code.
+
+The selected protocol directory is the directory containing `config.toml` and
+`chainspec.toml`. Runtime lookup is always `preinstalls/<hash>.bin` in that
+directory, using lowercase hash digits without `0x`. Each file contains raw
+runtime bytes, not hexadecimal text or creation bytecode. There is no additional
+node config setting, network download, or search through other protocol versions.
+
+When EVM is enabled, node startup validates every listed file. The upgrade
+watcher validates the nearest staged package's assets when that version enables
+EVM; missing, unreadable, empty or mismatched files are reported and withhold
+that upgrade. The current node continues running and retries validation on
+subsequent scans.
+Genesis and upgrade commit reread and verify the files when EVM is enabled;
+upgrade loading is covered by the existing commit timeout. The storage installer
+also verifies separately supplied bytecode against the configured checksums.
+With EVM disabled, preinstall key validation and file loading are skipped.
+
+`ChainspecRawBytes` contains the manifest and its existing companion files, not
+these runtimes. A recipient needs the matching protocol assets to perform
+activation. Protocol config archives and external launcher/staging tooling must
+copy the complete `preinstalls/` directory beside the selected chainspec. The
+canonical repository assets live in `resources/evm/preinstalls`; local chainspec
+generation copies them into `resources/local/preinstalls`.
+
+For the initial EVM rollout, the protocol upgrade that first enables EVM
+should contain a non-empty `[evm].preinstalls` list with the expected contracts
+below. EntryPoint and SenderCreator must be included together. This is a
+rollout requirement: the generic installer accepts an empty list and does
+not populate the expected list automatically.
+
+The [local chainspec template](resources/local/chainspec.toml.in) configures no
+utility preinstalls. The [EVM devnet chainspec](resources/evm/chainspec.toml)
+and [integration tests](executor/evm/tests/preinstalls.rs) use the initial
+rollout list below, each contract under its upstream license:
+
+| Preinstall | License | Canonical address | Ethereum mainnet reference |
+| --- | --- | --- | --- |
+| Multicall3 | MIT | `0xcA11bde05977b3631167028862bE2a173976CA11` | [Etherscan: Read Contract](https://etherscan.io/address/0xcA11bde05977b3631167028862bE2a173976CA11#readContract) |
+| Arachnid CREATE2 deployer | Unlicense | `0x4e59b44847b379578588920cA78FbF26c0B4956C` | [Etherscan: Code](https://etherscan.io/address/0x4e59b44847b379578588920cA78FbF26c0B4956C#code) |
+| Safe Singleton Factory | MIT | `0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7` | [Etherscan: Code](https://etherscan.io/address/0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7#code) |
+| ERC-2470 Singleton Factory | CC0-1.0 | `0xce0042B868300000d44A59004Da54A005ffdcf9f` | [Etherscan: Code](https://etherscan.io/address/0xce0042B868300000d44A59004Da54A005ffdcf9f#code) |
+| Permit2 | MIT | `0x000000000022D473030F116dDEE9F6B43aC78BA3` | [Etherscan: Read Contract](https://etherscan.io/address/0x000000000022D473030F116dDEE9F6B43aC78BA3#readContract) |
+| SenderCreator v0.8 | GPL-3.0 | `0x449ED7C3e6Fee6a97311d4b55475DF59C44AdD33` | [Etherscan: Read Contract](https://etherscan.io/address/0x449ED7C3e6Fee6a97311d4b55475DF59C44AdD33#readContract) |
+| EntryPoint v0.8 | GPL-3.0; OpenZeppelin dependencies: MIT | `0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108` | [Etherscan: Read Contract](https://etherscan.io/address/0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108#readContract) |
+
+The Etherscan references open the same addresses on Ethereum mainnet for
+comparing bytecode, interfaces, and read results. Multicall3 aggregates
+contract calls in one EVM execution and exposes block and chain information.
+Getters such as `getChainId()`, `getBlockNumber()`, and `getBasefee()` return
+values for the network on which they execute.
+
+The Arachnid deployer is Foundry's default CREATE2 factory. Calls contain a
+32-byte salt followed by creation bytecode, and return the created address as
+20 bytes. This permits deterministic deployments using ordinary transactions
+at the configured gas price, without the factory's presigned bootstrap
+transaction. See the [upstream usage guide](https://github.com/Arachnid/deterministic-deployment-proxy).
+
+Safe Singleton Factory exposes the same raw salt/creation-code interface at
+the address used by Safe's deployment tooling. Preinstalling the factory
+provides deterministic deployment infrastructure; Safe wallet implementations
+and proxy factories are deployed separately. See the [Safe factory guide](https://github.com/safe-fndn/safe-singleton-factory).
+
+The [ERC-2470 Singleton Factory](https://eips.ethereum.org/EIPS/eip-2470)
+provides the ABI method `deploy(bytes initCode, bytes32 salt)`. It deploys via
+CREATE2 with zero value and returns an ABI-encoded address, or the zero
+address on failure. Its calldata and failure behavior differ from the two
+raw factories above.
+
+[Permit2](https://docs.uniswap.org/contracts/permit2/overview) provides shared
+ERC-20 allowance management and signature-based transfers. Tokens still need
+to authorize Permit2 through their own `approve` method. Its EIP-712 domain
+uses the executing network's chain ID and canonical Permit2 address; the
+mainnet runtime's cached domain is recomputed on other chain IDs. Allowances
+and signature nonces begin empty and are preserved through protocol upgrades.
+
+[EntryPoint v0.8](https://github.com/eth-infinitism/account-abstraction/tree/4cbc06072cdc19fd60f285c5997f4f7f57a588de)
+processes ERC-4337 UserOperations. It and SenderCreator must be installed
+together: their mainnet runtimes already contain the immutable addresses that
+link the pair, and SenderCreator authorizes only that EntryPoint. The installed
+EntryPoint recomputes its EIP-712 domain on other chain IDs and uses the
+Osaka-supported transient reentrancy guard. Deposits, stakes, and nonce
+mappings begin empty and are preserved through upgrades.
+
+Bundlers, account factories, and wallet integrations require configuration for
+the network, and bundled transactions pay the configured fees.
+
+Preinstallation leaves the base fee and transaction admission rules unchanged.
+Runtime bytecode and attribution are retained in
+[`resources/evm/preinstalls`](resources/evm/preinstalls/README.md). The README
+records pinned sources, addresses, runtime hashes, lengths, and constructor
+immutables; complete upstream license notices accompany the binaries.
+
+Distributors must preserve the notices and provide the exact corresponding
+source for GPL runtimes while distributing them. Later network releases can
+extend the table with additional canonical tools; existing matching contracts
+are retained by the idempotent upsert.
 
 ## Transaction Shape
 
@@ -366,8 +576,10 @@ For client-submitted EVM transactions, the acceptor currently validates:
 12. The EVM account identity for `from` must resolve to a balance, or the
     recovered secp256k1 signer must resolve to a Casper account balance or the
     address's deterministic EVM purse balance.
-13. The transaction nonce must match the EVM nonce in global state, defaulting
-    to `0` before the first EVM transaction for that address.
+13. The transaction nonce must be at least the EVM nonce in global state
+    (defaulting to `0` before the first EVM transaction for that address) and
+    at most `[evm].max_nonce_gap` ahead of it. A lower nonce is rejected with
+    `InvalidNonce`; a higher one with `NonceTooFarAhead`.
 14. That balance must meet the chain baseline motes requirement.
 
 The acceptor does not require a Casper `AddressableEntity` for every EVM
@@ -380,8 +592,63 @@ deterministic EVM purse when no Casper account exists. The runtime later checks
 the full EVM maximum fee amount.
 
 The nonce check is also applied to peer-sourced EVM transactions before storage,
-so a gossiped transaction with a nonce that cannot execute at the current state
-root is rejected before it can enter the transaction buffer.
+so a gossiped transaction with a stale nonce, or one too far ahead, is rejected
+before it can enter the transaction buffer.
+
+## Multiple Transactions Per Sender
+
+A sender may have several EVM transactions in flight, and one block may carry
+several of them, as long as they execute in nonce order.
+
+- **Admission.** The acceptor checks the nonce against the latest executed state
+  only, allowing nonces up to `[evm].max_nonce_gap` ahead. It cannot see the
+  sender's other pending transactions, so gaps and duplicate nonces are
+  admitted.
+- **Gossip.** A client's EVM transactions are held for a short window (500 ms,
+  opened by the sender's first transaction), or until
+  `[evm_transaction_batcher] max_batch_size` of them (node config, default 10,
+  2 to 100) are waiting. Then they are sorted by nonce, then by hash, and
+  gossiped as one batch; a lone transaction is gossiped as usual. The batcher
+  does not correct the sender's input: nonce gaps and transactions sharing a
+  nonce stay in the batch and fail on execution as they would otherwise. Only
+  the batch's ordered transaction IDs are gossiped. A peer missing any of them
+  fetches the transactions one at a time, in batch order, with the
+  `BatchedTransaction` fetch request, and holds them in memory: nothing is
+  stored until the whole batch has arrived. A batch therefore never has to fit
+  into one network message. Peers reject batch IDs listing more than 100
+  transactions, ignore batches larger than their own `max_batch_size`, and drop
+  a batch as soon as a fetched transaction is from another sender, is out of
+  batch order, or fails the acceptor's chainspec checks (it must fit an EVM
+  lane and have the right chain ID and acceptable fees), so no transaction
+  larger than an EVM lane allows is held. A batch is also dropped if its
+  transactions are not all fetched within one fetcher peer timeout per
+  transaction of `max_batch_size`. A node fetches at most
+  `[evm_transaction_batcher] max_in_flight_batch_fetches` batches at a time
+  (node config, default 10, 0 for unlimited) and ignores batches announced
+  beyond that. A complete batch is passed to the acceptor in batch order. If
+  all of it is accepted it is gossiped onwards as a batch, otherwise the
+  accepted transactions are gossiped on their own. It enters the transaction
+  buffer as a unit.
+- **Proposal.** Only one EVM lane may be defined, so a sender's transactions
+  execute in the order the proposer places them. The proposer groups EVM
+  transactions by sender and takes each sender's run lowest nonce first (ties
+  broken by hash), interleaving senders round-robin. Nonces are not validated:
+  gaps and repeated nonces are proposed as they are. A run stops at a
+  transaction that cannot be added to the block; the rest of it is proposed
+  again later. Transactions held by an earlier, not yet executed proposal are
+  skipped, on the assumption that proposal is finalized first.
+- **Execution.** Transactions execute in block order. Ordering is not a block
+  validity rule, so a proposer that ignores it produces a valid block. Any EVM
+  transaction whose nonce is not the sender's next nonce at that point fails
+  with a halt receipt, zero gas and zero cost, without touching state. The
+  reason is logged at `info`.
+
+Limitations: only transactions submitted to the same node within one window are
+batched. A run spread over several nodes, sent out of nonce order, or sent
+further apart than the window may reach proposers piecemeal. Its later
+transactions can then be proposed before the earlier ones and fail. The
+proposer cannot read the sender's current nonce, so a run whose first nonce is
+not the sender's next nonce fails entirely.
 
 ## Runtime Execution
 
@@ -564,8 +831,8 @@ resolve either the linked Casper account main purse or the EVM-native purse,
 read `Key::Balance(main_purse.addr())`, and multiply the result by
 `[evm].wei_per_mote` before exposing it to `revm`.
 
-After execution and removal of disabled `revm` fee transfers, the executor
-quantizes final changed-account balances once using `balance_wei / wei_per_mote`.
+After execution, the executor quantizes final changed-account balances once
+using `balance_wei / wei_per_mote`.
 Before writing state, it compares the original balances of affected Casper
 purses, scaled to wei, with final EVM balances, counting each purse once and
 accounting for selfdestruct pruning. Their checked difference tracks explicit
@@ -1219,3 +1486,11 @@ cargo build -p casper-sidecar
 [eip-7840]: https://eips.ethereum.org/EIPS/eip-7840
 [execution-apis]: https://ethereum.github.io/execution-apis/
 [geth-pubsub]: https://geth.ethereum.org/docs/interacting-with-geth/rpc/pubsub
+
+[eip-7607]: https://eips.ethereum.org/EIPS/eip-7607
+[eip-7823]: https://eips.ethereum.org/EIPS/eip-7823
+[eip-7825]: https://eips.ethereum.org/EIPS/eip-7825
+[eip-7883]: https://eips.ethereum.org/EIPS/eip-7883
+[eip-7939]: https://eips.ethereum.org/EIPS/eip-7939
+[eip-7951]: https://eips.ethereum.org/EIPS/eip-7951
+[eip-7910]: https://eips.ethereum.org/EIPS/eip-7910

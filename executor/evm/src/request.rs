@@ -4,24 +4,13 @@ use casper_types::{evm, EvmConfig, EvmTransaction, U256};
 
 use crate::{tx, Error};
 
-/// Request passed to [`crate::EvmExecutor::execute`].
+/// Request passed to [`crate::EvmExecutor::validate_transaction`] or [`crate::EvmExecutor::execute`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecuteRequest {
     /// Block context available to EVM opcodes and validation.
     pub block: BlockContext,
     /// EVM work item to execute.
     pub kind: ExecuteKind,
-}
-
-/// Request passed to [`crate::EvmExecutor::execute_system_call`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SystemCallRequest {
-    /// Block context available to EVM opcodes.
-    pub block: BlockContext,
-    /// System contract address.
-    pub target: evm::Address,
-    /// System call input bytes.
-    pub input: Vec<u8>,
 }
 
 /// EVM work item to execute.
@@ -35,8 +24,8 @@ pub enum ExecuteKind {
 
 /// Unsigned EVM call request.
 ///
-/// Calls are useful for views, simulations, tests, and controlled system
-/// execution. They still write effects into the supplied tracking copy, so
+/// Calls are useful for views, simulations, and tests.
+/// They still write effects into the supplied tracking copy, so
 /// callers should pass a fork when they want to discard the result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallRequest {
@@ -61,9 +50,10 @@ pub struct CallRequest {
 /// Validation mode for unsigned EVM calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallValidation {
-    /// Enforce EVM balance, nonce, chain-id, base-fee, and block-gas-limit checks.
+    /// Enforce EVM balance, nonce, chain-id, base-fee, transaction-cap, and block-gas-limit checks.
     Checked,
-    /// Disable EVM transaction validation checks for local simulations or controlled tests.
+    /// Bypass balance, nonce, base-fee, and transaction-cap checks for local simulations.
+    /// The block gas limit and Osaka interpreter/precompile rules still apply.
     UncheckedSimulation,
 }
 

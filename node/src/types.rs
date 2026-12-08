@@ -3,6 +3,7 @@
 pub(crate) mod appendable_block;
 mod block;
 mod chunkable;
+mod evm_transaction_batch;
 mod exit_code;
 mod max_ttl;
 mod node_config;
@@ -28,17 +29,23 @@ pub(crate) use block::{
     InvalidProposalError, MetaBlock, MetaBlockMergeError, MetaBlockState,
 };
 pub use block::{BlockExecutionResultsOrChunk, ExecutableBlock, FinalizedBlock, InternalEraReport};
+pub(crate) use casper_storage::block_store::types::TransactionHeader;
 pub use chunkable::Chunkable;
 pub use datasize::DataSize;
+#[cfg(test)]
+pub(crate) use evm_transaction_batch::EvmTransactionBatchError;
+pub(crate) use evm_transaction_batch::{
+    check_follows as check_evm_transaction_batch_follows,
+    order_key as evm_transaction_batch_order_key, BatchedTransaction, EvmTransactionBatch,
+    EvmTransactionBatchId, EVM_TRANSACTION_BATCH_SIZE_CEILING, MIN_EVM_TRANSACTION_BATCH_SIZE,
+};
 pub use exit_code::ExitCode;
 pub(crate) use max_ttl::MaxTtl;
 pub use node_config::{NodeConfig, SyncHandling};
 pub(crate) use node_id::NodeId;
 pub use status_feed::{ChainspecInfo, GetStatusResult, StatusFeed};
 pub(crate) use sync_leap::{GlobalStatesMetadata, SyncLeap, SyncLeapIdentifier};
-pub(crate) use transaction::{
-    LegacyDeploy, MetaTransaction, TransactionFootprint, TransactionHeader,
-};
+pub(crate) use transaction::{LegacyDeploy, MetaTransaction, TransactionFootprint};
 pub(crate) use validator_matrix::{EraValidatorWeights, SignatureWeight, ValidatorMatrix};
 pub use value_or_chunk::{
     ChunkingError, TrieOrChunk, TrieOrChunkId, TrieOrChunkIdDisplay, ValueOrChunk,

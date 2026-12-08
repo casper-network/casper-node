@@ -108,10 +108,7 @@ fn speculative_evm_prevrandao(
     }
 
     let parent_hash = *block_header.parent_hash();
-    let transaction = block_store
-        .checkout_ro()
-        .map_err(|error| format!("failed to open block store for PREVRANDAO: {error}"))?;
-    let parent_header = transaction
+    let parent_header = block_store
         .read_block_header_by_hash(parent_hash)
         .map_err(|error| format!("failed to read PREVRANDAO parent {parent_hash}: {error}"))?
         .ok_or_else(|| format!("PREVRANDAO parent block {parent_hash} not found"))?;
@@ -190,16 +187,14 @@ where
     let result = EvmExecutor::new(chainspec.evm_config.clone()).validate_transaction(
         data_access_layer,
         tracking_copy,
-        block_context,
-        evm_transaction,
+        EvmExecuteRequest {
+            block: block_context,
+            kind: EvmExecuteKind::Transaction(Box::new(evm_transaction.clone())),
+        },
     );
     let invalid_request = match result {
         Ok(()) => return Ok(None),
         Err(EvmExecutorError::Disabled) => CasperEvmTransactionError::Disabled,
-        Err(EvmExecutorError::MissingChainId) => CasperEvmTransactionError::MissingChainId,
-        Err(EvmExecutorError::ChainIdMismatch { expected, actual }) => {
-            CasperEvmTransactionError::ChainIdMismatch { expected, actual }
-        }
         Err(EvmExecutorError::InvalidTransaction(error)) => error,
         Err(EvmExecutorError::Transaction(error)) => CasperEvmTransactionError::Validation(error),
         Err(error) => {
@@ -444,17 +439,7 @@ where
     }
 }
 
-fn evm_account_has_nonce<R>(
-    tracking_copy: &mut TrackingCopy<R>,
-    address: EvmAddress,
-) -> Result<bool, BlockExecutionError>
-where
-    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
-{
-    Ok(evm_account_nonce(tracking_copy, address)?.is_some())
-}
-
-fn evm_account_nonce<R>(
+fn read_evm_nonce<R>(
     tracking_copy: &mut TrackingCopy<R>,
     address: EvmAddress,
 ) -> Result<Option<u64>, BlockExecutionError>
@@ -466,18 +451,26 @@ where
         .read(&key)
         .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?
     {
-        Some(StoredValue::CLValue(cl_value)) => {
-            let nonce = cl_value
-                .into_t::<u64>()
-                .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
-            Ok(Some(nonce))
-        }
+        Some(StoredValue::CLValue(cl_value)) => cl_value
+            .into_t::<u64>()
+            .map(Some)
+            .map_err(|error| BlockExecutionError::PaymentError(error.to_string())),
         Some(stored_value) => Err(BlockExecutionError::PaymentError(format!(
             "unexpected stored value for {key}: expected StoredValue::CLValue(u64), found {}",
             stored_value.type_name()
         ))),
         None => Ok(None),
     }
+}
+
+fn evm_account_has_nonce<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    address: EvmAddress,
+) -> Result<bool, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    Ok(read_evm_nonce(tracking_copy, address)?.is_some())
 }
 
 fn account_main_purse<R>(
@@ -858,6 +851,39 @@ pub fn execute_finalized_block(
                 min_cost,
             )
         };
+
+        // EVM transactions only execute when their nonce is exactly the sender's next nonce.
+        // The acceptor admits future nonces (up to `evm.max_nonce_gap`) and proposers are
+        // trusted, not required, to order a sender's transactions by nonce. Execution follows
+        // block order as-is, so a transaction that arrives here out of sequence (a gap, a
+        // duplicate, or a misordered proposal) is failed without being charged or touching
+        // state, instead of reaching revm's nonce check.
+        if let Some(evm_transaction) = evm_transaction {
+            let expected = {
+                let mut tracking_copy = scratch_state
+                    .tracking_copy(state_root_hash)?
+                    .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+                read_evm_nonce(&mut tracking_copy, evm_transaction.from())?.unwrap_or(0)
+            };
+            let actual = evm_transaction.nonce();
+            if actual != expected {
+                info!(
+                    %transaction_hash,
+                    sender = %evm_transaction.from(),
+                    "EVM transaction failed: {}",
+                    CasperEvmTransactionError::InvalidNonce { expected, actual }
+                );
+                let effective_gas_price =
+                    evm_transaction.effective_gas_price(chainspec.evm_config.base_fee_wei());
+                artifact_builder.with_zero_cost().with_evm_receipt(
+                    evm_precondition_receipt(effective_gas_price),
+                    U512::zero(),
+                    Effects::new(),
+                );
+                artifacts.push(artifact_builder.build());
+                continue;
+            }
+        }
 
         let is_standard_payment = transaction.is_standard_payment();
         let is_custom_payment = !is_standard_payment && transaction.is_custom_payment();
@@ -2313,12 +2339,19 @@ where
 {
     if !chainspec.evm_config.enabled {
         return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-            casper_types::EvmTransactionError::Disabled,
+            CasperEvmTransactionError::Disabled,
         ));
     }
-    if evm_transaction.gas_limit() > chainspec.evm_config.block_gas_limit {
+    if !evm_transaction.is_unsigned_call() {
+        if let Err(error) = chainspec
+            .evm_config
+            .validate_transaction_gas_limit(evm_transaction.gas_limit())
+        {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(error));
+        }
+    } else if evm_transaction.gas_limit() > chainspec.evm_config.block_gas_limit {
         return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-            casper_types::EvmTransactionError::GasLimitExceedsBlockGasLimit {
+            CasperEvmTransactionError::GasLimitExceedsBlockGasLimit {
                 gas_limit: evm_transaction.gas_limit(),
                 block_gas_limit: chainspec.evm_config.block_gas_limit,
             },
@@ -2330,14 +2363,14 @@ where
         Ok(Some(tracking_copy)) => tracking_copy,
         Ok(None) => {
             return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-                casper_types::EvmTransactionError::Decode(format!(
+                CasperEvmTransactionError::Decode(format!(
                     "state root {state_root_hash} not found"
                 )),
             ))
         }
         Err(error) => {
             return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-                casper_types::EvmTransactionError::Decode(format!(
+                CasperEvmTransactionError::Decode(format!(
                     "failed to check out EVM speculative execution state: {error}"
                 )),
             ))
@@ -2353,7 +2386,7 @@ where
         Ok(prevrandao) => prevrandao,
         Err(error) => {
             return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-                casper_types::EvmTransactionError::Decode(error),
+                CasperEvmTransactionError::Decode(error),
             ))
         }
     };
@@ -2385,7 +2418,7 @@ where
         Ok(outcome) => outcome,
         Err(error) => {
             return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
-                casper_types::EvmTransactionError::Decode(error.to_string()),
+                CasperEvmTransactionError::Decode(error.to_string()),
             ))
         }
     };
@@ -2559,7 +2592,6 @@ pub(crate) fn compute_execution_results_checksum<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use casper_storage::block_store::BlockStoreTransaction;
     use casper_types::{BlockHeaderV2, EvmConfig, EvmSpec, Timestamp, DEFAULT_WEI_PER_MOTE};
 
     #[test]
@@ -2611,16 +2643,99 @@ mod tests {
     }
 
     #[test]
+    fn signed_evm_speculation_checks_osaka_cap_before_state_checkout_and_block_limit() {
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_primitives::{Address, Signature, TxKind};
+        use casper_types::{
+            EvmTransaction, EvmTransactionError, TimeDiff, EVM_TRANSACTION_GAS_LIMIT,
+        };
+        let (state, _, _temp) =
+            casper_storage::global_state::state::lmdb::make_temporary_global_state([]);
+        let dal = DataAccessLayer {
+            state,
+            block_store: LmdbBlockStore::new_temporary(64 * 1024 * 1024).unwrap(),
+            max_query_depth: 5,
+            enable_addressable_entity: false,
+        };
+        let chainspec = Chainspec {
+            evm_config: EvmConfig {
+                enabled: true,
+                chain_id: 7,
+                block_gas_limit: 100_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let header = casper_types::TestBlockBuilder::new()
+            .build_versioned(&mut crate::new_rng())
+            .clone_header();
+        let envelope: TxEnvelope = TxLegacy {
+            chain_id: Some(7),
+            gas_limit: EVM_TRANSACTION_GAS_LIMIT + 1,
+            to: TxKind::Call(Address::from([0x44; 20])),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature())
+        .into();
+        let signed = EvmTransaction::from_signed_rlp(
+            envelope.encoded_2718(),
+            Timestamp::zero(),
+            TimeDiff::from_seconds(60),
+        )
+        .unwrap();
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &chainspec, header.clone(), &signed),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::GasLimitExceedsTransactionGasLimit { .. }
+            ))
+        ));
+        let large_call = EvmTransaction::new_unsigned_call(
+            Timestamp::zero(),
+            TimeDiff::from_seconds(60),
+            7,
+            casper_types::evm::Address::ZERO,
+            Some(casper_types::evm::Address::new([0x44; 20])),
+            casper_types::U256::zero(),
+            vec![],
+            EVM_TRANSACTION_GAS_LIMIT + 1,
+            0,
+        );
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &chainspec, header.clone(), &large_call),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::GasLimitExceedsBlockGasLimit { .. }
+            ))
+        ));
+        let large_block = Chainspec {
+            evm_config: EvmConfig {
+                block_gas_limit: 30_000_000,
+                ..chainspec.evm_config
+            },
+            ..chainspec
+        };
+        // An unsigned call reaches state checkout despite being over the transaction cap.
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &large_block, header, &large_call),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::Decode(_)
+            ))
+        ));
+    }
+
+    #[test]
     fn unsigned_evm_call_uses_selected_block_context() {
         let chainspec = Chainspec {
             evm_config: EvmConfig {
                 enabled: true,
                 chain_id: 7,
-                spec: EvmSpec::Prague,
+                spec: EvmSpec::Osaka,
                 block_gas_limit: 30_000_000,
                 base_fee: 3,
                 wei_per_mote: DEFAULT_WEI_PER_MOTE,
+                max_nonce_gap: 0,
                 transaction_lanes: Vec::new(),
+                preinstalls: Default::default(),
             },
             ..Default::default()
         };
@@ -2662,13 +2777,9 @@ mod tests {
         ));
         let mut block_store =
             LmdbBlockStore::new_temporary(64 * 1024 * 1024).expect("should create block store");
-        let mut transaction = block_store
-            .checkout_rw()
-            .expect("should check out write transaction");
-        transaction
-            .write_block_header(&parent_header)
+        block_store
+            .put_block_header(&parent_header)
             .expect("should write parent header");
-        transaction.commit().expect("should commit parent header");
 
         let prevrandao = speculative_evm_prevrandao(&block_store, &block_header, true)
             .expect("should resolve parent seed");

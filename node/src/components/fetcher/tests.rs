@@ -43,7 +43,7 @@ use crate::{
         network::{NetworkedReactor, TestingNetwork},
         ConditionCheckReactor, FakeTransactionAcceptor,
     },
-    types::NodeId,
+    types::{EvmTransactionBatchId, NodeId},
     utils::WithDir,
 };
 
@@ -130,6 +130,8 @@ enum Event {
     GossiperIncomingFinalitySignature(GossiperIncoming<FinalitySignatureV2>),
     #[from]
     GossiperIncomingGossipedAddress(GossiperIncoming<GossipedAddress>),
+    #[from]
+    GossiperIncomingEvmTransactionBatch(GossiperIncoming<EvmTransactionBatchId>),
     #[from]
     TrieRequestIncoming(TrieRequestIncoming),
     #[from]
@@ -223,11 +225,12 @@ impl ReactorTrait for Reactor {
             }
             Event::AcceptTransactionRequest(AcceptTransactionRequest {
                 transaction,
+                source,
                 responder,
             }) => {
                 let event = transaction_acceptor::Event::Accept {
                     transaction,
-                    source: Source::Client,
+                    source,
                     maybe_responder: Some(responder),
                 };
                 reactor::wrap_effects(
@@ -260,6 +263,7 @@ impl ReactorTrait for Reactor {
             | Event::GossiperIncomingBlock(_)
             | Event::GossiperIncomingFinalitySignature(_)
             | Event::GossiperIncomingGossipedAddress(_)
+            | Event::GossiperIncomingEvmTransactionBatch(_)
             | Event::TrieRequestIncoming(_)
             | Event::TrieResponseIncoming(_)
             | Event::ConsensusMessageIncoming(_)
@@ -286,12 +290,12 @@ impl ReactorTrait for Reactor {
         let storage_with_dir = WithDir::new(cfg.temp_dir.path(), cfg.storage_config);
         let (storage_root, mut storage_block_store) =
             storage::open_block_store(&storage_with_dir, &chainspec.network_config.name).unwrap();
-        storage::prune_block_store(
-            &mut storage_block_store,
-            chainspec.hard_reset_to_start_of_era(),
-            chainspec.protocol_config.version,
-        )
-        .unwrap();
+        storage_block_store
+            .prune_for_hard_reset(
+                chainspec.hard_reset_to_start_of_era(),
+                chainspec.protocol_config.version,
+            )
+            .unwrap();
         let mut storage = Storage::new(
             &storage_with_dir,
             storage_root,

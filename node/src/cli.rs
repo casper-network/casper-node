@@ -29,8 +29,8 @@ use crate::{
     setup_signal_hooks,
     types::ExitCode,
     utils::{
-        chain_specification::validate_chainspec, config_specification::validate_config, Loadable,
-        WithDir,
+        chain_specification::validate_chainspec, config_specification::validate_config,
+        evm_preinstalls::load_preinstall_bytecodes, Loadable, WithDir,
     },
 };
 
@@ -182,6 +182,12 @@ impl Cli {
                     bail!("invalid chainspec");
                 }
 
+                load_preinstall_bytecodes(
+                    reactor_config.dir(),
+                    chainspec.evm_config.enabled,
+                    &chainspec.evm_config.preinstalls,
+                )?;
+
                 if !validate_config(reactor_config.value()) {
                     bail!("invalid config");
                 }
@@ -252,6 +258,10 @@ impl Cli {
             Cli::ValidateConfig { config } => {
                 info!(build_version = %crate::VERSION_STRING.as_str(), config_file = ?config, "validating config file");
                 match Self::init(&config, vec![]) {
+                    Ok(reactor_config) if !validate_config(reactor_config.value()) => {
+                        error!(build_version = %crate::VERSION_STRING.as_str(), config_file = ?config, "config file is not valid");
+                        bail!("invalid config")
+                    }
                     Ok(_config) => {
                         info!(build_version = %crate::VERSION_STRING.as_str(), config_file = ?config, "config file is valid");
                         Ok(ExitCode::Success as i32)

@@ -13,10 +13,10 @@ use alloy_eips::{
 use alloy_primitives::{keccak256, Address as AlloyAddress, Signature, TxKind, B256, U256};
 use casper_executor_evm::{
     BlockContext, CallRequest, CallValidation, DbError, Error, EvmExecutor, ExecuteKind,
-    ExecuteRequest, ExecutionStatus, SystemCallRequest, BLOCK_HASH_HISTORY, EMPTY_CODE_HASH,
+    ExecuteRequest, ExecutionStatus, BLOCK_HASH_HISTORY, EMPTY_CODE_HASH,
 };
 use casper_storage::{
-    block_store::{lmdb::LmdbBlockStore, BlockStoreTransaction},
+    block_store::lmdb::LmdbBlockStore,
     data_access_layer::{DataAccessLayer, GenesisRequest, GenesisResult},
     eip2935, eip4788,
     global_state::{
@@ -32,9 +32,9 @@ use casper_storage::{
 use casper_types::{
     contracts::NamedKeys, evm, AccessRights, Account, BlockHash, BlockHeader, BlockHeaderV2,
     ByteCode, ByteCodeKind, CLValue, ChainspecRegistry, Digest, EraId, EvmAddr, EvmConfig, EvmSpec,
-    EvmTransaction, GenesisAccount, GenesisConfig, HoldBalanceHandling, Key, Motes,
-    ProtocolVersion, PublicKey, SecretKey, StorageCosts, StoredValue, SystemConfig, Timestamp,
-    URef, WasmConfig, DEFAULT_WEI_PER_MOTE, U256 as CasperU256, U512,
+    EvmTransaction, EvmTransactionError, GenesisAccount, GenesisConfig, HoldBalanceHandling, Key,
+    Motes, ProtocolVersion, PublicKey, SecretKey, StorageCosts, StoredValue, SystemConfig,
+    Timestamp, URef, WasmConfig, DEFAULT_WEI_PER_MOTE, U256 as CasperU256, U512,
 };
 use once_cell::sync::OnceCell;
 use revm::bytecode::opcode;
@@ -119,7 +119,9 @@ fn executor_with_base_fee(spec: EvmSpec, base_fee: u64) -> EvmExecutor {
         block_gas_limit: 30_000_000,
         base_fee,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
+        max_nonce_gap: 0,
         transaction_lanes: Vec::new(),
+        preinstalls: Default::default(),
     })
 }
 
@@ -162,13 +164,9 @@ fn write_block_header(
     block_header: &BlockHeader,
 ) {
     let mut block_store = data_access_layer.block_store.clone();
-    let mut transaction = block_store
-        .checkout_rw()
-        .expect("should check out write transaction");
-    transaction
-        .write_block_header(block_header)
+    block_store
+        .put_block_header(block_header)
         .expect("should write block header");
-    transaction.commit().expect("should commit block header");
 }
 
 fn init_code_returning(runtime: Vec<u8>) -> Vec<u8> {
@@ -968,7 +966,7 @@ fn seed_evm_code<R: StateReader<Key, StoredValue, Error = GlobalStateError>>(
     );
     tracking_copy.write(
         Key::Evm(EvmAddr::ByteCode(code_hash)),
-        StoredValue::ByteCode(ByteCode::new(ByteCodeKind::EvmPrague, code)),
+        StoredValue::ByteCode(ByteCode::new(ByteCodeKind::EvmOsaka, code)),
     );
 }
 
@@ -1022,7 +1020,7 @@ fn delegation_code(delegate: evm::Address) -> Vec<u8> {
 
 #[test]
 fn missing_bytecode_rejects_signed_value_transfer_without_state_changes() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let target = evm::Address::new([0xa1; 20]);
     let transaction = legacy_transaction_to(
@@ -1064,7 +1062,7 @@ fn missing_bytecode_rejects_signed_value_transfer_without_state_changes() {
 #[test]
 fn empty_accounts_accept_value_transfers_without_stored_bytecode() {
     for has_code_hash in [true, false] {
-        let executor = executor(EvmSpec::Prague);
+        let executor = executor(EvmSpec::Osaka);
         let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
         let target = evm::Address::new([0xa1; 20]);
         let transaction = legacy_transaction_to(
@@ -1100,7 +1098,7 @@ fn empty_accounts_accept_value_transfers_without_stored_bytecode() {
 #[test]
 fn missing_bytecode_aborts_nested_execution_without_state_changes() {
     for instruction in [opcode::CALL, opcode::EXTCODESIZE, opcode::EXTCODECOPY] {
-        let executor = executor(EvmSpec::Prague);
+        let executor = executor(EvmSpec::Osaka);
         let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
         let sender = evm::Address::new([0xa0; 20]);
         let outer = evm::Address::new([0xa1; 20]);
@@ -1162,7 +1160,7 @@ fn missing_bytecode_aborts_nested_execution_without_state_changes() {
 
 #[test]
 fn missing_bytecode_rejects_delegated_call() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let authority = evm::Address::new([0xa1; 20]);
     let delegate = evm::Address::new([0xa2; 20]);
@@ -1194,38 +1192,8 @@ fn missing_bytecode_rejects_delegated_call() {
 }
 
 #[test]
-fn missing_bytecode_rejects_system_call() {
-    let executor = executor(EvmSpec::Prague);
-    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
-    let target = evm::Address::new([0xa1; 20]);
-    seed_evm_code(&mut tracking_copy, target, reverting_runtime());
-    let missing_key = Key::Evm(EvmAddr::ByteCode(read_code_hash(
-        &mut tracking_copy,
-        target,
-    )));
-    tracking_copy.prune(missing_key);
-
-    let error = executor
-        .execute_system_call(
-            &data_access_layer,
-            &mut tracking_copy,
-            SystemCallRequest {
-                block: block(),
-                target,
-                input: Vec::new(),
-            },
-        )
-        .expect_err("missing system-call bytecode must abort execution");
-
-    assert!(matches!(
-        error,
-        Error::Database(DbError::MissingBytecode { key }) if *key == missing_key
-    ));
-}
-
-#[test]
-fn prague_bls12_g1_add_precompile_delegates_to_revm() {
-    let executor = executor(EvmSpec::Prague);
+fn osaka_bls12_g1_add_precompile_delegates_to_revm() {
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let mut precompile_address = [0; evm::ADDRESS_LENGTH];
     precompile_address[evm::ADDRESS_LENGTH - 1] = 0x0b;
@@ -1244,7 +1212,7 @@ fn prague_bls12_g1_add_precompile_delegates_to_revm() {
 
 #[test]
 fn eip4788_native_shortcut_always_returns_zero() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
 
     // The shortcut must bypass the installed bytecode and avoid all state reads.
@@ -1269,7 +1237,7 @@ fn eip4788_native_shortcut_always_returns_zero() {
 
 #[test]
 fn eip2935_native_lookup_reads_indexed_header_and_bypasses_bytecode() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let header = block_header(1);
     let expected_hash = header.block_hash();
@@ -1336,7 +1304,7 @@ fn eip2935_native_lookup_reads_indexed_header_and_bypasses_bytecode() {
 
 #[test]
 fn eip2935_reverts_for_invalid_requests() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     seed_evm_code(
         &mut tracking_copy,
@@ -1372,48 +1340,79 @@ fn eip2935_reverts_for_invalid_requests() {
 }
 
 #[test]
-fn eip2935_preserves_block_store_errors() {
-    let executor = executor(EvmSpec::Prague);
-    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
+fn blockhash_and_eip2935_share_recent_hashes_across_tracking_copies() {
+    let executor = executor(EvmSpec::Osaka);
+    let from = evm::Address::new([1; 20]);
+    let (mut base, mut data, _tempdir) = tracking_copy();
+    let contract = execute_call(
+        &executor,
+        &data,
+        &mut base,
+        from,
+        None,
+        blockhash_contract_init_code(),
+    )
+    .created_contract_address
+    .unwrap();
     seed_evm_code(
-        &mut tracking_copy,
+        &mut base,
         eip2935::BLOCK_HASH_HISTORY_ADDRESS,
         eip2935::BLOCK_HASH_HISTORY_CODE.to_vec(),
     );
 
-    // Exhaust this environment's LMDB reader slots so the native lookup fails while checking out
-    // its short-lived read transaction.
-    let read_transactions = (0..512)
-        .map(|_| {
-            data_access_layer
-                .block_store
-                .checkout_ro()
-                .expect("should check out reader")
-        })
-        .collect::<Vec<_>>();
+    let header = block_header(1);
+    write_block_header(&data, &header);
+    let cached_store = data.block_store.clone();
 
-    let mut request = call_request(
-        evm::Address::ZERO,
+    // A newer header that shares the slot evicts height 1 from the ring.
+    let mut indexed_store = LmdbBlockStore::new_temporary(64 * 1024 * 1024).unwrap();
+    indexed_store
+        .put_block_headers(&[
+            header.clone(),
+            block_header(eip2935::HISTORY_BUFFER_LENGTH + 2),
+        ])
+        .unwrap();
+    data.block_store = indexed_store;
+
+    let mut blockhash_request = call_request(from, Some(contract), Vec::new(), CasperU256::zero());
+    blockhash_request.block.number = 2;
+    let mut native_request = call_request(
+        from,
         Some(eip2935::BLOCK_HASH_HISTORY_ADDRESS),
         word(1).to_vec(),
         CasperU256::zero(),
     );
-    request.block.number = 2;
+    native_request.block.number = 2;
+    let requests = [blockhash_request, native_request];
+    let expected: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let mut state = base.fork2();
+            let outcome = executor
+                .execute(&data, &mut state, request.clone())
+                .unwrap();
+            assert_eq!(outcome.output.as_slice(), header.block_hash().as_ref());
+            (outcome, state.effects())
+        })
+        .collect();
 
-    let error = executor
-        .execute(&data_access_layer, &mut tracking_copy, request)
-        .expect_err("exhausted LMDB readers should fail execution");
-    assert!(matches!(
-        error,
-        Error::Database(DbError::BlockHash { height: 1, .. })
-    ));
-
-    drop(read_transactions);
+    data.block_store = cached_store;
+    for (request, (expected_outcome, expected_effects)) in requests.into_iter().zip(expected) {
+        let mut state = base.fork2();
+        let actual = executor.execute(&data, &mut state, request).unwrap();
+        assert_eq!(actual, expected_outcome);
+        // Account effects can be emitted in hash-map iteration order.
+        let mut actual_transforms = state.effects().transforms().to_vec();
+        let mut expected_transforms = expected_effects.transforms().to_vec();
+        actual_transforms.sort_by(|a, b| a.key().cmp(b.key()));
+        expected_transforms.sort_by(|a, b| a.key().cmp(b.key()));
+        assert_eq!(actual_transforms, expected_transforms);
+    }
 }
 
 #[test]
 fn blockhash_reads_indexed_header_from_data_access_layer() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let from = evm::Address::new([1; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let contract = execute_call(
@@ -1484,7 +1483,7 @@ fn blockhash_reads_indexed_header_from_data_access_layer() {
 
 #[test]
 fn eip7702_authorization_installs_delegation_and_executes_delegate_code() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
     let authority = authorization_authority();
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -1524,7 +1523,7 @@ fn eip7702_authorization_installs_delegation_and_executes_delegate_code() {
 
 #[test]
 fn eip7702_delegation_persists_when_call_reverts() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
     let authority = authorization_authority();
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -1560,7 +1559,7 @@ fn eip7702_delegation_persists_when_call_reverts() {
 
 #[test]
 fn eip2930_access_list_prepays_intrinsic_gas() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
 
     let transaction = eip2930_transaction(
@@ -1591,7 +1590,7 @@ fn eip2930_access_list_prepays_intrinsic_gas() {
 
 #[test]
 fn eip1559_access_list_warms_counter_storage_slots() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let counter = deploy(
@@ -1641,7 +1640,7 @@ fn eip1559_access_list_warms_counter_storage_slots() {
 
 #[test]
 fn eip7702_access_list_prepays_intrinsic_gas() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let authority = authorization_authority();
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let delegate = evm::Address::new([2; 20]);
@@ -1681,7 +1680,7 @@ fn eip7702_access_list_prepays_intrinsic_gas() {
 
 #[test]
 fn eip7702_stale_authorization_is_skipped() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
     let authority = authorization_authority();
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -1718,7 +1717,7 @@ fn eip7702_stale_authorization_is_skipped() {
 
 #[test]
 fn eip7702_zero_address_authorization_clears_delegation() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([1; 20]);
     let authority = authorization_authority();
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -1762,7 +1761,7 @@ fn eip7702_zero_address_authorization_clears_delegation() {
 
 #[test]
 fn counter_supports_committed_and_discarded_execution() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let from = evm::Address::new([1; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let counter = deploy(
@@ -1807,7 +1806,7 @@ fn counter_supports_committed_and_discarded_execution() {
 
 #[test]
 fn erc20_and_native_purse_balances_update() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let owner = evm::Address::new([1; 20]);
     let recipient = evm::Address::new([2; 20]);
     let spender = evm::Address::new([3; 20]);
@@ -1916,11 +1915,13 @@ fn whole_mote_value_executes_in_wei_and_persists_without_dust() {
     let executor = EvmExecutor::new(EvmConfig {
         enabled: true,
         chain_id: 7,
-        spec: EvmSpec::Prague,
+        spec: EvmSpec::Osaka,
         block_gas_limit: 30_000_000,
         base_fee: 0,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
+        max_nonce_gap: 0,
         transaction_lanes: Vec::new(),
+        preinstalls: Default::default(),
     });
     let sender = evm::Address::new([0x31; 20]);
     let recipient = evm::Address::new([0x32; 20]);
@@ -1952,7 +1953,7 @@ fn whole_mote_value_executes_in_wei_and_persists_without_dust() {
 
 #[test]
 fn callvalue_and_balance_opcodes_observe_wei() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x33; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     seed_evm_balance(&mut tracking_copy, sender, U512::from(10u64));
@@ -1999,7 +2000,7 @@ fn callvalue_and_balance_opcodes_observe_wei() {
 
 #[test]
 fn signed_transaction_passes_original_wei_value_to_callvalue() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let deployer = evm::Address::new([0x3c; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let contract = deploy_code(
@@ -2032,7 +2033,7 @@ fn signed_transaction_passes_original_wei_value_to_callvalue() {
 
 #[test]
 fn internal_one_wei_transfer_reports_one_aggregate_dust_mote() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x34; 20]);
     let recipient = evm::Address::new([0x35; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -2061,7 +2062,7 @@ fn internal_one_wei_transfer_reports_one_aggregate_dust_mote() {
 
 #[test]
 fn selfdestruct_after_one_wei_transfer_reduces_supply_by_one_mote() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let recipient = evm::Address::new([0x42; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let tx = TxLegacy {
@@ -2100,7 +2101,7 @@ fn selfdestruct_after_one_wei_transfer_reduces_supply_by_one_mote() {
 
 #[test]
 fn constructor_one_wei_transfer_then_selfdestruct_reports_one_mote_for_supply_reduction() {
-    let executor = executor_with_base_fee(EvmSpec::Prague, 1);
+    let executor = executor_with_base_fee(EvmSpec::Osaka, 1);
     let recipient = evm::Address::new([0x5b; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let mut init_code = Vec::new();
@@ -2135,7 +2136,7 @@ fn constructor_one_wei_transfer_then_selfdestruct_reports_one_mote_for_supply_re
 
 #[test]
 fn constructor_selfdestruct_reports_whole_mote_burn_for_supply_reduction() {
-    let executor = executor_with_base_fee(EvmSpec::Prague, 1);
+    let executor = executor_with_base_fee(EvmSpec::Osaka, 1);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let transaction = signed_create_transaction(1, vec![opcode::ADDRESS, opcode::SELFDESTRUCT]);
     let sender = transaction.from();
@@ -2173,7 +2174,7 @@ fn constructor_selfdestruct_effects_commit_to_scratch() {
         vec![opcode::ADDRESS, opcode::SELFDESTRUCT],
         fractional_transfer,
     ] {
-        let executor = executor_with_base_fee(EvmSpec::Prague, 1);
+        let executor = executor_with_base_fee(EvmSpec::Osaka, 1);
         let (state, state_root_hash, _tempdir) =
             global_state::state::lmdb::make_temporary_global_state([]);
         let data_access_layer = DataAccessLayer {
@@ -2229,7 +2230,7 @@ fn constructor_selfdestruct_effects_commit_to_scratch() {
 
 #[test]
 fn constructor_selfdestruct_reports_prefunded_balance_and_value_for_supply_reduction() {
-    let executor = executor_with_base_fee(EvmSpec::Prague, 1);
+    let executor = executor_with_base_fee(EvmSpec::Osaka, 1);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let transaction = signed_create_transaction(1, vec![opcode::ADDRESS, opcode::SELFDESTRUCT]);
     let sender = transaction.from();
@@ -2257,7 +2258,7 @@ fn constructor_selfdestruct_reports_prefunded_balance_and_value_for_supply_reduc
 
 #[test]
 fn constructor_selfdestruct_to_other_beneficiary_preserves_whole_mote_value() {
-    let executor = executor_with_base_fee(EvmSpec::Prague, 1);
+    let executor = executor_with_base_fee(EvmSpec::Osaka, 1);
     let recipient = evm::Address::new([0x5c; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let mut init_code = vec![opcode::PUSH20];
@@ -2289,8 +2290,8 @@ fn constructor_selfdestruct_to_other_beneficiary_preserves_whole_mote_value() {
 }
 
 #[test]
-fn existing_contract_selfdestruct_to_self_preserves_balance_on_prague() {
-    let executor = executor(EvmSpec::Prague);
+fn existing_contract_selfdestruct_to_self_preserves_balance_on_osaka() {
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x5d; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let contract = deploy_code(
@@ -2322,7 +2323,7 @@ fn existing_contract_selfdestruct_to_self_preserves_balance_on_prague() {
 
 #[test]
 fn existing_contract_one_wei_transfer_then_selfdestruct_reports_one_dust_mote() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x5e; 20]);
     let recipient = evm::Address::new([0x5f; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -2355,7 +2356,7 @@ fn existing_contract_one_wei_transfer_then_selfdestruct_reports_one_dust_mote() 
 
 #[test]
 fn child_constructor_selfdestruct_burn_is_rolled_back_on_parent_revert() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x60; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let parent = deploy_code(
@@ -2394,7 +2395,7 @@ fn child_constructor_selfdestruct_burn_is_rolled_back_on_parent_revert() {
 
 #[test]
 fn child_constructor_selfdestruct_burn_is_rolled_back_on_parent_halt() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x61; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let parent = deploy_code(
@@ -2432,7 +2433,7 @@ fn child_constructor_selfdestruct_burn_is_rolled_back_on_parent_halt() {
 #[test]
 fn child_constructor_selfdestruct_reports_one_mote_on_parent_success_for_create_and_create2() {
     for create_opcode in [opcode::CREATE, opcode::CREATE2] {
-        let executor = executor(EvmSpec::Prague);
+        let executor = executor(EvmSpec::Osaka);
         let sender = evm::Address::new([0x62; 20]);
         let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
         let parent = deploy_code(
@@ -2480,7 +2481,7 @@ fn child_constructor_selfdestruct_reports_one_mote_on_parent_success_for_create_
 
 #[test]
 fn transfer_after_child_selfdestruct_reports_initial_and_later_value_for_supply_reduction() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x63; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let mut terminal = vec![
@@ -2552,7 +2553,7 @@ fn transfer_after_child_selfdestruct_reports_initial_and_later_value_for_supply_
 
 #[test]
 fn selfdestruct_to_deleted_child_reports_all_lost_value_for_supply_reduction() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x64; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let parent = deploy_code(
@@ -2597,7 +2598,7 @@ fn selfdestruct_to_deleted_child_reports_all_lost_value_for_supply_reduction() {
 
 #[test]
 fn caught_child_selfdestruct_revert_counts_only_committed_rounding_loss() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x65; 20]);
     let recipient = evm::Address::new([0x66; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -2675,7 +2676,7 @@ fn caught_child_selfdestruct_revert_counts_only_committed_rounding_loss() {
 
 #[test]
 fn recombined_internal_wei_produces_no_dust() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x36; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let returning_contract = deploy_code(
@@ -2721,7 +2722,7 @@ fn recombined_internal_wei_produces_no_dust() {
 
 #[test]
 fn reverted_and_halted_transfers_report_no_dust() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x37; 20]);
     let recipient = evm::Address::new([0x38; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -2789,7 +2790,7 @@ fn reverted_and_halted_transfers_report_no_dust() {
 
 #[test]
 fn scaled_balance_overflow_is_reported() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([0x39; 20]);
     let recipient = evm::Address::new([0x3a; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -2836,33 +2837,8 @@ fn invalid_wei_per_mote_is_rejected() {
 }
 
 #[test]
-fn system_call_reports_zero_dust_for_whole_mote_state() {
-    let executor = executor(EvmSpec::Prague);
-    let target = evm::Address::new([0x3b; 20]);
-    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
-    seed_evm_balance(&mut tracking_copy, target, U512::one());
-    seed_evm_code(&mut tracking_copy, target, vec![opcode::STOP]);
-
-    let outcome = executor
-        .execute_system_call(
-            &data_access_layer,
-            &mut tracking_copy,
-            SystemCallRequest {
-                block: block(),
-                target,
-                input: Vec::new(),
-            },
-        )
-        .expect("system call should execute");
-
-    assert_eq!(outcome.status, ExecutionStatus::Success);
-    assert_eq!(outcome.supply_reduction_motes().unwrap(), U512::zero());
-    assert_eq!(read_balance(&mut tracking_copy, target), U512::one());
-}
-
-#[test]
 fn coinbase_transfer_to_prelinked_beneficiary_credits_proposer_account() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([42; SecretKey::ED25519_LENGTH]).unwrap();
@@ -2912,7 +2888,7 @@ fn coinbase_transfer_to_prelinked_beneficiary_credits_proposer_account() {
 
 #[test]
 fn coinbase_transfer_without_prelink_uses_evm_native_identity() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([43; SecretKey::ED25519_LENGTH]).unwrap();
@@ -2959,8 +2935,8 @@ fn coinbase_transfer_without_prelink_uses_evm_native_identity() {
 }
 
 #[test]
-fn reading_coinbase_without_credit_creates_only_evm_native_identity() {
-    let executor = executor(EvmSpec::Prague);
+fn reading_coinbase_without_credit_does_not_create_identity() {
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([43; SecretKey::ED25519_LENGTH]).unwrap();
@@ -2984,15 +2960,12 @@ fn reading_coinbase_without_credit_creates_only_evm_native_identity() {
         .expect("coinbase observer should execute");
 
     assert_eq!(outcome.status, ExecutionStatus::Success);
-    assert!(matches!(
-        read_evm_identity(&mut tracking_copy, beneficiary),
-        Some(Key::URef(_))
-    ));
+    assert_eq!(read_evm_identity(&mut tracking_copy, beneficiary), None);
 }
 
 #[test]
 fn coinbase_transfer_to_linked_beneficiary_with_code_executes_code() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([44; SecretKey::ED25519_LENGTH]).unwrap();
@@ -3041,7 +3014,7 @@ fn coinbase_transfer_to_linked_beneficiary_with_code_executes_code() {
 
 #[test]
 fn coinbase_transfer_keeps_existing_evm_native_beneficiary_identity() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([46; SecretKey::ED25519_LENGTH]).unwrap();
@@ -3102,7 +3075,7 @@ fn coinbase_transfer_keeps_existing_evm_native_beneficiary_identity() {
 
 #[test]
 fn coinbase_transfer_keeps_existing_account_beneficiary_identity() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let proposer_secret_key =
         SecretKey::ed25519_from_bytes([47; SecretKey::ED25519_LENGTH]).unwrap();
@@ -3175,7 +3148,7 @@ fn coinbase_transfer_keeps_existing_account_beneficiary_identity() {
 
 #[test]
 fn nonzero_gas_price_does_not_charge_evm_balances() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let sender = evm::Address::new([1; 20]);
     let recipient = evm::Address::new([2; 20]);
     let proposer_secret_key =
@@ -3224,10 +3197,7 @@ fn nonzero_gas_price_does_not_charge_evm_balances() {
         read_balance(&mut tracking_copy, recipient),
         U512::from(250u64)
     );
-    assert!(matches!(
-        read_evm_identity(&mut tracking_copy, beneficiary),
-        Some(Key::URef(_))
-    ));
+    assert_eq!(read_evm_identity(&mut tracking_copy, beneficiary), None);
     assert_eq!(read_balance(&mut tracking_copy, beneficiary), U512::zero());
     assert_eq!(
         read_account_balance(&mut tracking_copy, proposer_account_hash),
@@ -3240,11 +3210,13 @@ fn unchecked_call_with_calldata_does_not_underflow_unfunded_sender() {
     let evm_config = EvmConfig {
         enabled: true,
         chain_id: 7,
-        spec: EvmSpec::Prague,
+        spec: EvmSpec::Osaka,
         block_gas_limit: 30_000_000,
         base_fee: 1_000_000,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
+        max_nonce_gap: 0,
         transaction_lanes: Vec::new(),
+        preinstalls: Default::default(),
     };
     let gas_price = evm_config.base_fee_wei();
     let executor = EvmExecutor::new(evm_config);
@@ -3269,15 +3241,16 @@ fn unchecked_call_with_calldata_does_not_underflow_unfunded_sender() {
 
     let outcome = executor
         .execute(&data_access_layer, &mut tracking_copy, request)
-        .expect("unchecked call should remove simulated fee transfers without underflow");
+        .expect("unchecked call should execute without charging the unfunded sender");
 
     assert_eq!(outcome.status, ExecutionStatus::Success);
     assert!(outcome.output.is_empty());
+    assert_eq!(read_balance(&mut tracking_copy, sender), U512::zero());
 }
 
 #[test]
 fn erc721_mint_approve_and_transfer() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let owner = evm::Address::new([1; 20]);
     let recipient = evm::Address::new([2; 20]);
     let approved = evm::Address::new([3; 20]);
@@ -3343,7 +3316,7 @@ fn erc721_mint_approve_and_transfer() {
 
 #[test]
 fn storage_zeroes_are_pruned() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let from = evm::Address::new([1; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let contract = deploy(
@@ -3382,55 +3355,71 @@ fn storage_zeroes_are_pruned() {
 }
 
 #[test]
-fn selfdestruct_preserves_account_on_prague() {
+fn selfdestruct_preserves_account_on_osaka() {
     let from = evm::Address::new([1; 20]);
     let beneficiary = evm::Address::new([2; 20]);
 
-    let prague_executor = executor(EvmSpec::Prague);
-    let (mut prague_tracking_copy, prague_data_access_layer, _prague_tempdir) = tracking_copy();
-    let prague_contract = deploy(
-        &prague_executor,
-        &prague_data_access_layer,
-        &mut prague_tracking_copy,
+    let osaka_executor = executor(EvmSpec::Osaka);
+    let (mut osaka_tracking_copy, osaka_data_access_layer, _osaka_tempdir) = tracking_copy();
+    let osaka_contract = deploy(
+        &osaka_executor,
+        &osaka_data_access_layer,
+        &mut osaka_tracking_copy,
         from,
         "SelfDestruct",
     );
     execute_call(
-        &prague_executor,
-        &prague_data_access_layer,
-        &mut prague_tracking_copy,
+        &osaka_executor,
+        &osaka_data_access_layer,
+        &mut osaka_tracking_copy,
         from,
-        Some(prague_contract),
+        Some(osaka_contract),
         calldata("destroy(address)", &[address_word(beneficiary)]),
     );
-    assert!(prague_tracking_copy
-        .read(&Key::Evm(EvmAddr::Account(prague_contract)))
+    assert!(osaka_tracking_copy
+        .read(&Key::Evm(EvmAddr::Account(osaka_contract)))
         .unwrap()
         .is_some());
 }
 
 #[test]
-fn signed_transactions_require_configured_chain_id() {
-    let executor = executor(EvmSpec::Prague);
+fn signed_transactions_allow_unprotected_legacy_envelopes() {
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
-    let missing_chain_id = legacy_transaction_without_chain_id();
+    let transaction = legacy_transaction_without_chain_id();
+    seed_evm_balance(
+        &mut tracking_copy,
+        transaction.from(),
+        U512::from(1_000_000u64),
+    );
     let request = ExecuteRequest {
         block: block(),
-        kind: ExecuteKind::Transaction(Box::new(missing_chain_id)),
+        kind: ExecuteKind::Transaction(Box::new(transaction.clone())),
     };
-    assert!(matches!(
-        executor.execute(&data_access_layer, &mut tracking_copy, request),
-        Err(Error::MissingChainId)
-    ));
+    executor
+        .validate_transaction(&data_access_layer, &mut tracking_copy, request.clone())
+        .expect("Osaka permits unprotected legacy transactions");
+    assert_eq!(read_evm_nonce(&mut tracking_copy, transaction.from()), 0);
+    let outcome = executor
+        .execute(&data_access_layer, &mut tracking_copy, request)
+        .expect("unprotected legacy transaction should execute");
+    assert_eq!(outcome.status, ExecutionStatus::Success);
+    assert_eq!(read_evm_nonce(&mut tracking_copy, transaction.from()), 1);
+}
 
+#[test]
+fn signed_transactions_reject_mismatched_chain_id() {
+    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let wrong_chain_executor = EvmExecutor::new(EvmConfig {
         enabled: true,
         chain_id: 8,
-        spec: EvmSpec::Prague,
+        spec: EvmSpec::Osaka,
         block_gas_limit: 30_000_000,
         base_fee: 0,
         wei_per_mote: DEFAULT_WEI_PER_MOTE,
+        max_nonce_gap: 0,
         transaction_lanes: Vec::new(),
+        preinstalls: Default::default(),
     });
     let transaction = legacy_transaction(Some(7));
     let request = ExecuteRequest {
@@ -3438,17 +3427,23 @@ fn signed_transactions_require_configured_chain_id() {
         kind: ExecuteKind::Transaction(Box::new(transaction)),
     };
     assert!(matches!(
+        wrong_chain_executor.validate_transaction(
+            &data_access_layer,
+            &mut tracking_copy,
+            request.clone(),
+        ),
+        Err(Error::InvalidTransaction(EvmTransactionError::Validation(message)))
+            if message == "invalid chain ID"
+    ));
+    assert!(matches!(
         wrong_chain_executor.execute(&data_access_layer, &mut tracking_copy, request),
-        Err(Error::ChainIdMismatch {
-            expected: 8,
-            actual: 7
-        })
+        Err(Error::Revm(message)) if message.contains("invalid chain ID")
     ));
 }
 
 #[test]
 fn signed_fractional_mote_value_is_rejected() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let transaction = legacy_transaction_with_value(Some(7), U256::from(1));
     let request = ExecuteRequest {
@@ -3465,7 +3460,7 @@ fn signed_fractional_mote_value_is_rejected() {
 
 #[test]
 fn signed_transaction_sender_uses_linked_casper_account_identity() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let transaction = legacy_transaction(Some(7));
     let signer = transaction
@@ -3516,7 +3511,7 @@ fn signed_transaction_sender_uses_linked_casper_account_identity() {
 
 #[test]
 fn signed_transaction_sender_keeps_evm_native_identity() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let transaction = legacy_transaction(Some(7));
     let signer = transaction
@@ -3563,7 +3558,7 @@ fn signed_transaction_sender_keeps_evm_native_identity() {
 
 #[test]
 fn checked_calls_enforce_transaction_validation() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let from = evm::Address::new([1; 20]);
     let recipient = evm::Address::new([2; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
@@ -3578,7 +3573,7 @@ fn checked_calls_enforce_transaction_validation() {
 
 #[test]
 fn prevrandao_uses_block_context() {
-    let executor = executor(EvmSpec::Prague);
+    let executor = executor(EvmSpec::Osaka);
     let from = evm::Address::new([1; 20]);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
     let contract = execute_call(
@@ -3603,3 +3598,6 @@ fn prevrandao_uses_block_context() {
 
     assert_eq!(outcome.output.as_slice(), block().prevrandao.as_ref());
 }
+
+#[path = "executor/osaka.rs"]
+mod osaka;

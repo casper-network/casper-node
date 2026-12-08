@@ -388,6 +388,21 @@ pub enum ErrorCode {
     /// EVM transaction gas limit is lower than its intrinsic gas.
     #[error("the EVM transaction intrinsic gas exceeds its gas limit")]
     InvalidTransactionEvmIntrinsicGasExceedsGasLimit = 123,
+    /// EVM gas limit exceeds the protocol transaction gas limit.
+    #[error("EVM gas limit exceeds the protocol transaction gas limit")]
+    InvalidTransactionEvmGasLimitExceedsTransactionGasLimit = 124,
+    /// The response envelope exceeds the configured binary message size limit.
+    #[error("response exceeds the binary message size limit")]
+    ResponseTooLarge = 125,
+    /// EVM transaction nonce is further ahead of the account nonce than the chainspec allows.
+    #[error("the EVM transaction nonce is too far ahead of the account nonce")]
+    InvalidTransactionEvmNonceTooFarAhead = 126,
+    /// EVM transaction gas price is below the configured base fee.
+    #[error("the EVM transaction gas price is below the base fee")]
+    InvalidTransactionEvmGasPriceBelowBaseFee = 127,
+    /// EVM transaction does not include a chain ID.
+    #[error("the EVM transaction is missing a chain ID")]
+    InvalidTransactionEvmMissingChainId = 128,
 }
 
 impl TryFrom<u16> for ErrorCode {
@@ -418,15 +433,30 @@ impl From<InvalidTransaction> for ErrorCode {
             InvalidTransaction::Evm(EvmTransactionError::InvalidNonce { .. }) => {
                 ErrorCode::InvalidTransactionEvmInvalidNonce
             }
+            InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead { .. }) => {
+                ErrorCode::InvalidTransactionEvmNonceTooFarAhead
+            }
+            InvalidTransaction::Evm(EvmTransactionError::GasPriceBelowBaseFee { .. }) => {
+                ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+            }
+            InvalidTransaction::Evm(EvmTransactionError::MissingChainId) => {
+                ErrorCode::InvalidTransactionEvmMissingChainId
+            }
             InvalidTransaction::Evm(EvmTransactionError::PositiveEffectivePriorityFeePerGas {
                 ..
             }) => ErrorCode::InvalidTransactionEvmPositiveEffectivePriorityFeePerGas,
             InvalidTransaction::Evm(
                 EvmTransactionError::MaxPriorityFeePerGasExceedsMaxFeePerGas { .. },
             ) => ErrorCode::InvalidTransactionEvmMaxPriorityFeePerGasExceedsMaxFeePerGas,
+            InvalidTransaction::Evm(EvmTransactionError::GasLimitExceedsTransactionGasLimit {
+                ..
+            }) => ErrorCode::InvalidTransactionEvmGasLimitExceedsTransactionGasLimit,
             InvalidTransaction::Evm(EvmTransactionError::IntrinsicGasExceedsGasLimit {
                 ..
             }) => ErrorCode::InvalidTransactionEvmIntrinsicGasExceedsGasLimit,
+            InvalidTransaction::Evm(EvmTransactionError::MissingTransactionLane) => {
+                ErrorCode::InvalidTransactionNoLaneMatches
+            }
             _ => ErrorCode::InvalidTransactionOrDeployUnspecified,
         }
     }
@@ -620,6 +650,57 @@ mod tests {
     use strum::IntoEnumIterator;
 
     #[test]
+    fn evm_missing_chain_id_has_specific_error_code() {
+        assert_eq!(
+            ErrorCode::from(InvalidTransaction::Evm(EvmTransactionError::MissingChainId)),
+            ErrorCode::InvalidTransactionEvmMissingChainId
+        );
+        assert_eq!(
+            ErrorCode::try_from(128u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmMissingChainId
+        );
+    }
+
+    #[test]
+    fn evm_gas_price_below_base_fee_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::GasPriceBelowBaseFee {
+            gas_price: 100,
+            base_fee: 5_000,
+        });
+        assert_eq!(
+            ErrorCode::from(error),
+            ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+        );
+        assert_eq!(
+            ErrorCode::try_from(127u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+        );
+    }
+
+    #[test]
+    fn osaka_transaction_cap_error_code_is_appended() {
+        let error =
+            InvalidTransaction::Evm(EvmTransactionError::GasLimitExceedsTransactionGasLimit {
+                gas_limit: 16_777_217,
+                transaction_gas_limit: 16_777_216,
+            });
+        assert_eq!(ErrorCode::from(error) as u16, 124);
+        assert_eq!(
+            ErrorCode::try_from(124u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmGasLimitExceedsTransactionGasLimit
+        );
+    }
+
+    #[test]
+    fn response_too_large_error_code_is_appended() {
+        assert_eq!(ErrorCode::ResponseTooLarge as u16, 125);
+        assert_eq!(
+            ErrorCode::try_from(125u16).unwrap(),
+            ErrorCode::ResponseTooLarge
+        );
+    }
+
+    #[test]
     fn verify_all_invalid_transaction_v1_errors_have_error_codes() {
         for error in InvalidTransactionV1::iter() {
             let code = ErrorCode::from(error.clone());
@@ -667,6 +748,19 @@ mod tests {
     }
 
     #[test]
+    fn evm_nonce_too_far_ahead_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead {
+            current: 0,
+            actual: 17,
+            max_nonce_gap: 16,
+        });
+        let code = ErrorCode::from(error);
+
+        assert_eq!(code, ErrorCode::InvalidTransactionEvmNonceTooFarAhead);
+        assert_eq!(code as u16, 126);
+    }
+
+    #[test]
     fn evm_positive_effective_priority_fee_has_specific_error_code() {
         let error =
             InvalidTransaction::Evm(EvmTransactionError::PositiveEffectivePriorityFeePerGas {
@@ -711,6 +805,15 @@ mod tests {
             ErrorCode::InvalidTransactionEvmIntrinsicGasExceedsGasLimit
         );
         assert_eq!(code as u16, 123);
+    }
+
+    #[test]
+    fn evm_missing_lane_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::MissingTransactionLane);
+        assert_eq!(
+            ErrorCode::from(error),
+            ErrorCode::InvalidTransactionNoLaneMatches
+        );
     }
 
     #[test]
