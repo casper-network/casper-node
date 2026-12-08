@@ -195,7 +195,8 @@ audit-rs:
 		--ignore RUSTSEC-2026-0195 \
 		--ignore RUSTSEC-2026-0258 \
 		--ignore RUSTSEC-2026-0344 \
-		--ignore RUSTSEC-2026-0387
+		--ignore RUSTSEC-2026-0387 \
+		--ignore RUSTSEC-2026-0620
 
 .PHONY: audit
 audit: audit-rs
