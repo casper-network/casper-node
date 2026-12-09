@@ -24,9 +24,14 @@ use crate::utils::{hash_from_str, print_entry};
 
 const DATABASE_NAME: &str = "PROTOCOL_DATA_STORE";
 
-pub(crate) fn generate_system_entity_registry(matches: &ArgMatches<'_>) {
-    let data_dir = Path::new(matches.value_of("data_dir").unwrap_or("."));
-    match matches.value_of("hash") {
+pub(crate) fn generate_system_entity_registry(matches: &ArgMatches) {
+    let data_dir = Path::new(
+        matches
+            .get_one::<String>("data_dir")
+            .map(String::as_str)
+            .unwrap_or("."),
+    );
+    match matches.get_one::<String>("hash").map(String::as_str) {
         None => generate_system_entity_registry_using_protocol_data(data_dir),
         Some(hash) => generate_system_entity_registry_using_global_state(data_dir, hash),
     }

@@ -20,9 +20,15 @@ fn make_stored_clvalue<T: CLTyped + ToBytes>(value: T) -> StoredValue {
     StoredValue::CLValue(cl)
 }
 
-pub(crate) fn generate_admins(matches: &ArgMatches<'_>) {
-    let data_dir = matches.value_of("data_dir").unwrap_or(".");
-    let state_hash = matches.value_of("hash").unwrap();
+pub(crate) fn generate_admins(matches: &ArgMatches) {
+    let data_dir = matches
+        .get_one::<String>("data_dir")
+        .map(String::as_str)
+        .unwrap_or(".");
+    let state_hash = matches
+        .get_one::<String>("hash")
+        .map(String::as_str)
+        .unwrap();
 
     // Open the global state that should be in the supplied directory.
     let post_state_hash = hash_from_str(state_hash);
@@ -33,7 +39,9 @@ pub(crate) fn generate_admins(matches: &ArgMatches<'_>) {
         post_state_hash,
     );
 
-    let admin_values = matches.values_of("admin").expect("at least one argument");
+    let admin_values = matches
+        .get_many::<String>("admin")
+        .expect("at least one argument");
     let protocol_version = DEFAULT_PROTOCOL_VERSION;
     let mut total_supply = test_builder.total_supply(protocol_version, Some(post_state_hash));
     let total_supply_before = total_supply;

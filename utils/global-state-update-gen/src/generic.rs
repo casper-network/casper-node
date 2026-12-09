@@ -33,10 +33,21 @@ use self::{
     update::Update,
 };
 
-pub(crate) fn generate_generic_update(matches: &ArgMatches<'_>) {
-    let data_dir = matches.value_of("data_dir").unwrap_or(".");
-    let state_hash = hash_from_str(matches.value_of("hash").unwrap());
-    let config_path = matches.value_of("config_file").unwrap();
+pub(crate) fn generate_generic_update(matches: &ArgMatches) {
+    let data_dir = matches
+        .get_one::<String>("data_dir")
+        .map(String::as_str)
+        .unwrap_or(".");
+    let state_hash = hash_from_str(
+        matches
+            .get_one::<String>("hash")
+            .map(String::as_str)
+            .unwrap(),
+    );
+    let config_path = matches
+        .get_one::<String>("config_file")
+        .map(String::as_str)
+        .unwrap();
 
     let config_bytes = fs::read(config_path).expect("couldn't read the config file");
     let config: Config = toml::from_slice(&config_bytes).expect("couldn't parse the config file");

@@ -9,7 +9,6 @@ use std::{
 };
 
 use backtrace::Backtrace;
-use structopt::StructOpt;
 use tokio::runtime::Builder;
 use tracing::info;
 
@@ -50,7 +49,7 @@ fn main() -> anyhow::Result<()> {
         panic::set_hook(Box::new(panic_hook));
 
         // Parse CLI args and run selected subcommand.
-        let opts = Cli::from_args();
+        let opts = Cli::parse_args();
 
         runtime.block_on(opts.run())?
     };

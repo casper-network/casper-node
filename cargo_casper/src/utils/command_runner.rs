@@ -1,14 +1,13 @@
 use std::{
     collections::VecDeque,
     fmt::{Display, Formatter},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
     os::unix::process::ExitStatusExt,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
 };
 
-use atty::Stream;
 use crossterm::{cursor, style, terminal, QueueableCommand};
 use thiserror::Error;
 
@@ -167,7 +166,7 @@ impl Interactive {
     /// Check if the interactive mode is enabled.
     pub fn is_enabled(&self) -> bool {
         match self {
-            Interactive::Auto => atty::is(Stream::Stdout),
+            Interactive::Auto => io::stdout().is_terminal(),
             Interactive::Yes => true,
             Interactive::No => false,
         }

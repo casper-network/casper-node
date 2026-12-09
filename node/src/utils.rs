@@ -9,6 +9,7 @@ pub(crate) mod ds;
 pub(crate) mod evm_preinstalls;
 mod external;
 pub(crate) mod fmt_limit;
+pub(crate) mod http_server;
 pub(crate) mod opt_display;
 #[cfg(target_os = "linux")]
 pub(crate) mod rlimit;
@@ -31,12 +32,12 @@ use std::{
 use std::{any, sync::Arc, time::Duration};
 
 use datasize::DataSize;
-use hyper::server::{conn::AddrIncoming, Builder, Server};
 #[cfg(test)]
 use once_cell::sync::Lazy;
 use prometheus::{self, Histogram, HistogramOpts, Registry};
 use serde::Serialize;
 use thiserror::Error;
+use tokio::net::TcpListener;
 #[cfg(test)]
 use tracing::error;
 use tracing::warn;
@@ -138,13 +139,13 @@ pub(crate) enum ListeningError {
     },
 }
 
-pub(crate) fn start_listening(address: &str) -> Result<Builder<AddrIncoming>, ListeningError> {
+pub(crate) fn start_listening(address: &str) -> Result<TcpListener, ListeningError> {
     let address = resolve_address(address).map_err(|error| {
         warn!(%error, %address, "failed to start HTTP server, cannot parse address");
         ListeningError::ResolveAddress(error)
     })?;
 
-    Server::try_bind(&address).map_err(|error| {
+    http_server::bind(address).map_err(|error| {
         warn!(%error, %address, "failed to start HTTP server");
         ListeningError::Listen {
             address,

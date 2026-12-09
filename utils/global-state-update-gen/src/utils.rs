@@ -23,10 +23,19 @@ pub fn num_from_str(str: Option<&str>) -> Option<u32> {
     }
 }
 
-pub fn protocol_version_from_matches(matches: &ArgMatches<'_>) -> ProtocolVersion {
-    let major = num_from_str(matches.value_of("major")).unwrap_or(2);
-    let minor = num_from_str(matches.value_of("minor")).unwrap_or(0);
-    let patch = num_from_str(matches.value_of("patch")).unwrap_or(0);
+pub fn protocol_version_from_matches(matches: &ArgMatches) -> ProtocolVersion {
+    // No subcommand currently defines these arguments.  `get_one` panics on undefined arguments, so
+    // use `try_get_one` to fall back to the defaults instead.
+    let arg = |id| {
+        matches
+            .try_get_one::<String>(id)
+            .ok()
+            .flatten()
+            .map(String::as_str)
+    };
+    let major = num_from_str(arg("major")).unwrap_or(2);
+    let minor = num_from_str(arg("minor")).unwrap_or(0);
+    let patch = num_from_str(arg("patch")).unwrap_or(0);
     ProtocolVersion::from_parts(major, minor, patch)
 }
 
