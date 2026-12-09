@@ -654,7 +654,7 @@ impl<C: Context> State<C> {
     /// children of the previously selected block (or from all blocks at height 0), until a block
     /// is reached that has no children with any votes.
     pub fn fork_choice<'a>(&'a self, pan: &Panorama<C>) -> Option<&'a C::Hash> {
-        let start = self.clock.start();
+        let start = self.clock.raw();
         // Collect all correct votes in a `Tallies` map, sorted by height.
         let to_entry = |(obs, w): (&Observation<C>, &Weight)| {
             let bhash = &self.unit(obs.correct()?).block;
@@ -668,7 +668,7 @@ impl<C: Context> State<C> {
             tallies = tallies.filter_descendants(height, bhash, self);
             // If there are no blocks left, `bhash` itself is the fork choice. Otherwise repeat.
             if tallies.is_empty() {
-                let end = self.clock.end();
+                let end = self.clock.raw();
                 let delta = self.clock.delta(start, end).as_nanos();
                 trace!(%delta,"Time taken for fork-choice to run");
                 return Some(bhash);

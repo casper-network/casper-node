@@ -11,10 +11,18 @@ use crate::{
     utils::{hash_from_str, protocol_version_from_matches},
 };
 
-pub(crate) fn generate_validators_update(matches: &ArgMatches<'_>) {
-    let data_dir = matches.value_of("data_dir").unwrap_or(".");
-    let state_hash = hash_from_str(matches.value_of("hash").unwrap());
-    let accounts = match matches.values_of("validator") {
+pub(crate) fn generate_validators_update(matches: &ArgMatches) {
+    let data_dir = matches
+        .get_one::<String>("data_dir")
+        .map(String::as_str)
+        .unwrap_or(".");
+    let state_hash = hash_from_str(
+        matches
+            .get_one::<String>("hash")
+            .map(String::as_str)
+            .unwrap(),
+    );
+    let accounts = match matches.get_many::<String>("validator") {
         None => vec![],
         Some(values) => values
             .map(|validator_def| {

@@ -8,8 +8,6 @@ use std::{
 
 use datasize::DataSize;
 use futures::{future, Stream, StreamExt};
-use http::StatusCode;
-use hyper::Body;
 #[cfg(test)]
 use rand::Rng;
 use schemars::JsonSchema;
@@ -23,8 +21,8 @@ use tokio_stream::wrappers::{
 };
 use tracing::{debug, error, info, warn};
 use warp::{
-    addr,
     filters::BoxedFilter,
+    http::StatusCode,
     path,
     reject::Rejection,
     reply::Response,
@@ -42,6 +40,8 @@ use casper_types::{
 use casper_types::{
     execution::ExecutionResultV2, testing::TestRng, Deploy, TestBlockBuilder, TransactionV1,
 };
+
+use crate::utils::http_server;
 
 /// The URL root path.
 pub const SSE_API_PATH: &str = "events";
@@ -316,10 +316,8 @@ fn parse_query(query: &HashMap<String, String>) -> Result<Option<Id>, Response> 
 
 /// Creates a 404 response with a useful error message in the body.
 fn create_404() -> Response {
-    let mut response = Response::new(Body::from(format!(
-        "invalid path: expected '/{root}'\n",
-        root = SSE_API_PATH,
-    )));
+    let mut response =
+        Response::new(format!("invalid path: expected '/{root}'\n", root = SSE_API_PATH).into());
     *response.status_mut() = StatusCode::NOT_FOUND;
     response
 }
@@ -327,10 +325,9 @@ fn create_404() -> Response {
 /// Creates a 422 response with a useful error message in the body for use in case of a bad query
 /// string.
 fn create_422() -> Response {
-    let mut response = Response::new(Body::from(format!(
-        "invalid query: expected single field '{}=<EVENT ID>'\n",
-        QUERY_FIELD
-    )));
+    let mut response = Response::new(
+        format!("invalid query: expected single field '{QUERY_FIELD}=<EVENT ID>'\n").into(),
+    );
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     response
 }
@@ -338,7 +335,7 @@ fn create_422() -> Response {
 /// Creates a 503 response (Service Unavailable) to be returned if the server has too many
 /// subscribers.
 fn create_503() -> Response {
-    let mut response = Response::new(Body::from("server has reached limit of subscribers"));
+    let mut response = Response::new("server has reached limit of subscribers".into());
     *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     response
 }
@@ -414,7 +411,7 @@ impl ChannelsAndFilter {
             .and(path(SSE_API_PATH))
             .and(path::end())
             .and(warp::query())
-            .and(addr::remote())
+            .and(http_server::remote_address())
             .map(serve)
             .or_else(|_| async move { Ok::<_, Rejection>((create_404(),)) })
             .boxed();

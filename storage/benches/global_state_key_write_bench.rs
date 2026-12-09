@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use pprof::criterion::{Output, PProfProfiler};
 
 use casper_storage::global_state::{
     error,
@@ -189,9 +188,5 @@ fn trie_store_batch_write_bench(c: &mut Criterion) {
     batch_write_with_populated_store(c, &mut rng);
 }
 
-criterion_group! {
-  name = benches;
-  config = Criterion::default().with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-  targets = trie_store_batch_write_bench
-}
+criterion_group!(benches, trie_store_batch_write_bench);
 criterion_main!(benches);
