@@ -79,7 +79,11 @@ impl EvmExecutor {
         if !self.config.enabled {
             return BTreeMap::new();
         }
-        CasperEvmPrecompiles::new(spec_id(self.config.spec)).addresses()
+        CasperEvmPrecompiles::new(
+            spec_id(self.config.spec),
+            self.config.spec.system_contract_costs(),
+        )
+        .addresses()
     }
 
     /// Executes an EVM transaction or call against the supplied tracking copy.
@@ -140,7 +144,10 @@ impl EvmExecutor {
                 configure_evm_cfg(cfg, &self.config, validation);
             })
             .build_mainnet()
-            .with_precompiles(CasperEvmPrecompiles::new(spec_id(self.config.spec))))
+            .with_precompiles(CasperEvmPrecompiles::new(
+                spec_id(self.config.spec),
+                self.config.spec.system_contract_costs(),
+            )))
     }
 }
 

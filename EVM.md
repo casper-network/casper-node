@@ -62,10 +62,11 @@ Implemented in this workspace:
 - [EIP-7702][eip-7702] type `0x04` set-code transactions, with authorization
   lists passed through to `revm` for Osaka execution.
 - [EIP-4788][eip-4788] beacon roots predeploy with a native direct-call
-  shortcut that returns a zero root. Casper does not support beacon-root
-  history or pre-block state updates.
+  handler that always reverts, at the installed bytecode's gas cost. Casper
+  does not support beacon-root history or pre-block state updates.
 - [EIP-2935][eip-2935] block-hash history predeploy and native direct-call
-  lookup backed by indexed Casper block headers.
+  lookup backed by indexed Casper block headers, at the installed bytecode's
+  gas cost.
 - [Canonical utility preinstalls](#preinstalls) at their standard addresses at
   genesis and protocol upgrade commit when EVM execution is enabled.
 
@@ -82,8 +83,8 @@ Implemented in the sidecar workspace for validation:
 - `eth_getTransactionReceipt` projects logs stored in
   `ExecutionResult::Evm` as Ethereum receipt log entries.
 - `eth_getBlockByNumber` projects `parentBeaconBlockRoot` as the parent Casper
-  block hash. This sidecar projection is independent of the zero-valued
-  [EIP-4788][eip-4788] contract shortcut.
+  block hash. This sidecar projection is independent of the
+  [EIP-4788][eip-4788] contract, which records no roots.
 - Development-only Cargo patches pointing sidecar at this node workspace for
   unreleased `casper-types` and `casper-binary-port` changes.
 
@@ -110,7 +111,7 @@ Ethereum JSON-RPC method names below refer to the Ethereum
 | `EvmSpec::Osaka` / `revm::SpecId::OSAKA` | Implemented. | Execution behavior is delegated to `revm`; Casper does not maintain its own EVM interpreter. |
 | [EIP-2537][eip-2537] BLS12-381 precompiles | Delegated to `revm`. | Expected at `0x0b` through `0x11`, but Casper-owned conformance tests are still needed for gas costs, malformed input, subgroup checks, and failure behavior. |
 | [EIP-2935][eip-2935] block-hash history contract | Implemented with Casper storage semantics. | The standard address, bytecode, and 8191-block interface are present, but direct calls read indexed LMDB block headers instead of Merkleized contract storage. There is no pre-block system call or gradual ring-buffer fill. |
-| [EIP-4788][eip-4788] beacon roots contract | Intentionally unsupported (non-goal). | The standard address and bytecode are present, but direct `CALL` and `STATICCALL` lookups are intercepted and always return an all-zero root. Casper does not write beacon-root history. Do not treat this product decision as an open compatibility gap. |
+| [EIP-4788][eip-4788] beacon roots contract | Intentionally unsupported (non-goal). | The standard address and bytecode are present, but direct `CALL` and `STATICCALL` lookups are intercepted and always revert, charging what the installed bytecode charges. Casper does not write beacon-root history. Do not treat this product decision as an open compatibility gap. |
 | [EIP-6110][eip-6110] validator deposit requests | Missing / decision needed. | Ethereum-specific deposit-log-to-request flow. Full support requires [EIP-7685][eip-7685] request construction and commitment. |
 | [EIP-7002][eip-7002] withdrawal request predeploy | Missing / decision needed. | Contract-visible predeploy at `0x00000961Ef480Eb55e80D19ad83579A64c007002` is absent. Full support requires queue/fee state, post-block extraction, and [EIP-7685][eip-7685] request output. |
 | [EIP-7251][eip-7251] consolidation request predeploy | Missing / decision needed. | Contract-visible predeploy at `0x0000BBdDc7CE488642fb579F8B00f3a590007251` is absent. Full support has the same request-output dependency as EIP-7002. |
@@ -187,24 +188,44 @@ previous Cancun/Dencun upgrade. It is included in this review because an Osaka
 Ethereum-compatible environment has this contract. In this branch, Casper
 installs the exact EIP-4788 runtime bytecode at
 `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`. Direct `CALL` and `STATICCALL`
-lookups are intercepted by the Casper precompile provider and currently
-return:
-
-```text
-parentBeaconBlockRoot := 0x0000000000000000000000000000000000000000000000000000000000000000
-```
+lookups are intercepted by the Casper precompile provider and always revert.
+That is EIP-4788's answer for a timestamp with no stored root, and the answer
+the installed bytecode gives when run against Casper state, for example through
+`DELEGATECALL`.
 
 Casper does not support Ethereum beacon-chain roots, run the EIP-4788 pre-block
-system call, or persist its ring buffer. The zero-valued response is not strict
-EIP-4788 semantics. This is an intentional product non-goal, not an open gap;
-revisit it only if the product decision changes. The detailed, audited
-compatibility matrix is in [Current Status](#current-status).
+system call, or persist its ring buffer, so no timestamp has a root. This is an
+intentional product non-goal, not an open gap; revisit it only if the product
+decision changes. The detailed, audited compatibility matrix is in
+[Current Status](#current-status).
 
 Casper installs the exact EIP-2935 runtime bytecode at
 `0x0000F90827F1C53a10cb7A02335B175320002935`. Direct `CALL` and `STATICCALL`
 lookups are intercepted natively and read indexed Casper block headers through
 the data access layer. Casper does not execute an EIP-2935 block-boundary
 system call or populate the standard contract-storage ring.
+
+#### Gas for native system-contract calls
+
+`DELEGATECALL` and `CALLCODE` into either predeploy run the installed bytecode;
+only direct `CALL` and `STATICCALL` are served natively. A native call is
+charged what the installed EIP bytecode charges for the same outcome, before
+any block-store read:
+
+| Request | EIP-2935 | EIP-4788 |
+| --- | ---: | ---: |
+| Input is not one 32-byte word | 47, revert | 46, revert |
+| Height at or after the current block, or timestamp zero | 79, revert | 72, revert |
+| Height older than 8,191 blocks | 106, revert | — |
+| Height in the window, or any other timestamp | 2,225, block hash or zero | 2,204, revert |
+
+The bytecode's one `SLOAD` is always charged the cold price, 2,100 gas
+([EIP-2929][eip-2929]): a repeated lookup in the same transaction pays the
+cold price again, where the bytecode would pay 100. A call whose gas cannot
+cover the cost halts with `OutOfGas(Precompile)` and consumes its gas, as
+`revm`'s precompiles do. The active `[evm].spec` selects the schedule
+(`EvmSpec::system_contract_costs`). These values are not yet derived from
+benchmarks on minimum validator hardware.
 
 The highest-priority smart-contract-visible gaps are request predeploy
 decisions for [EIP-7002][eip-7002] and
@@ -287,7 +308,7 @@ EVM snapshots expose empty active-contract maps. The sidecar uses shared Casper
 registries, tested against the selected executor provider and the installation
 registry, to advertise the actual precompile set (`0x01`–`0x11`, including KZG,
 plus `P256VERIFY` at `0x100`). System-contract maps expose only
-`BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS`; the zero-valued
+`BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS`; the reverting
 beacon-root behavior described above is preserved. Canonical utility
 preinstalls are separate from the system-contract map.
 
@@ -1462,6 +1483,7 @@ cargo build -p casper-sidecar
 [eip-55]: https://eips.ethereum.org/EIPS/eip-55
 [eip-155]: https://eips.ethereum.org/EIPS/eip-155
 [eip-2718]: https://eips.ethereum.org/EIPS/eip-2718
+[eip-2929]: https://eips.ethereum.org/EIPS/eip-2929
 [eip-2930]: https://eips.ethereum.org/EIPS/eip-2930
 [eip-1559]: https://eips.ethereum.org/EIPS/eip-1559
 [eip-1153]: https://eips.ethereum.org/EIPS/eip-1153

@@ -45,6 +45,53 @@ impl EvmSpec {
             EvmSpec::Osaka => 0,
         }
     }
+
+    /// Returns the gas schedule for natively served system-contract calls under this spec.
+    pub const fn system_contract_costs(self) -> EvmSystemContractCosts {
+        match self {
+            EvmSpec::Osaka => OSAKA_SYSTEM_CONTRACT_COSTS,
+        }
+    }
+}
+
+/// EIP-2929 price of a cold `SLOAD`.
+const COLD_SLOAD_COST: u64 = 2_100;
+
+const OSAKA_SYSTEM_CONTRACT_COSTS: EvmSystemContractCosts = EvmSystemContractCosts {
+    block_hash_history_invalid_input: 47,
+    block_hash_history_future_block: 79,
+    block_hash_history_expired_block: 106,
+    block_hash_history_lookup: 125 + COLD_SLOAD_COST,
+    beacon_roots_invalid_input: 46,
+    beacon_roots_zero_timestamp: 72,
+    beacon_roots_unknown_timestamp: 104 + COLD_SLOAD_COST,
+};
+
+/// Gas charged for `CALL` and `STATICCALL` into the natively served EIP-2935 and EIP-4788
+/// predeploys.
+///
+/// Each cost is what the EIP's runtime bytecode, as installed, charges for the same outcome, so
+/// a native call costs the same as a `DELEGATECALL` that runs the bytecode. The bytecode's one
+/// `SLOAD` is always charged the cold price, 2,100 gas: a repeat lookup in the same transaction
+/// gets no warm-access discount.
+///
+/// The active [`EvmSpec`] selects the schedule. These values are not derived from benchmarks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EvmSystemContractCosts {
+    /// EIP-2935 request whose input is not one 32-byte word.
+    pub block_hash_history_invalid_input: u64,
+    /// EIP-2935 request for the current block or a later one.
+    pub block_hash_history_future_block: u64,
+    /// EIP-2935 request for a block older than the 8,191-block window.
+    pub block_hash_history_expired_block: u64,
+    /// EIP-2935 lookup inside the window, whether or not the header is stored.
+    pub block_hash_history_lookup: u64,
+    /// EIP-4788 request whose input is not one 32-byte word.
+    pub beacon_roots_invalid_input: u64,
+    /// EIP-4788 request for timestamp zero.
+    pub beacon_roots_zero_timestamp: u64,
+    /// EIP-4788 request for any other timestamp. Casper records no beacon roots, so it reverts.
+    pub beacon_roots_unknown_timestamp: u64,
 }
 
 impl ToBytes for EvmSpec {

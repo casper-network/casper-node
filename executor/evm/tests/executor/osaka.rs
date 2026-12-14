@@ -8,20 +8,6 @@ fn precompile_address(number: u16) -> evm::Address {
     evm::Address::new(bytes)
 }
 
-fn set_gas(request: &mut ExecuteRequest, gas_limit: u64) {
-    let ExecuteKind::Call(call) = &mut request.kind else {
-        panic!("expected call")
-    };
-    call.gas_limit = gas_limit;
-}
-
-fn input_gas(input: &[u8]) -> u64 {
-    input
-        .iter()
-        .map(|byte| if *byte == 0 { 4 } else { 16 })
-        .sum()
-}
-
 #[test]
 fn clz_returns_leading_zero_count_at_five_gas() {
     let executor = executor(EvmSpec::Osaka);

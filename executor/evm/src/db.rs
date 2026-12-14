@@ -2,7 +2,6 @@
 
 use casper_storage::{
     data_access_layer::DataAccessLayer,
-    eip2935,
     global_state::{error::Error as GlobalStateError, state::StateReader},
     TrackingCopy,
 };
@@ -55,36 +54,14 @@ where
         }
     }
 
-    fn block_hash_at_height(&self, height: u64) -> Result<B256, DbError> {
+    /// Reads the hash of the block at `height`, or zero if no header is stored there.
+    pub(crate) fn block_hash_at_height(&self, height: u64) -> Result<B256, DbError> {
         let maybe_hash = self
             .data_access_layer
             .block_store
             .read_recent_block_hash(height)
             .map_err(|error| DbError::BlockHash { height, error })?;
         Ok(maybe_hash.map(tx::to_revm_block_hash).unwrap_or(B256::ZERO))
-    }
-
-    /// Executes the native EIP-2935 block hash lookup.
-    pub(crate) fn eip2935_get(
-        &self,
-        input: &[u8],
-        block_number: U256,
-    ) -> Result<Option<B256>, DbError> {
-        if input.len() != evm::HASH_LENGTH {
-            return Ok(None);
-        }
-
-        let requested_height = U256::from_be_slice(input);
-        if requested_height >= block_number
-            || block_number - requested_height > U256::from(eip2935::HISTORY_BUFFER_LENGTH)
-        {
-            return Ok(None);
-        }
-
-        let Ok(requested_height) = u64::try_from(requested_height) else {
-            return Ok(None);
-        };
-        self.block_hash_at_height(requested_height).map(Some)
     }
 }
 
