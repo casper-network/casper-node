@@ -83,7 +83,6 @@ impl ApprovalInfo {
 /// result.
 #[allow(clippy::large_enum_variant)]
 #[derive(DataSize, Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(super) enum BlockValidationState {
     /// The validity is not yet decided.
     InProgress {

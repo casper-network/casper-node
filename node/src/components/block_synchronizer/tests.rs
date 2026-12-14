@@ -42,7 +42,6 @@ const STRICT_FINALITY_REQUIRED_VERSION: ProtocolVersion = ProtocolVersion::from_
 /// Event for the mock reactor.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, From)]
-#[allow(clippy::large_enum_variant)]
 enum MockReactorEvent {
     MarkBlockCompletedRequest(#[allow(dead_code)] MarkBlockCompletedRequest),
     BlockFetcherRequest(FetcherRequest<Block>),

@@ -10,7 +10,6 @@ use crate::effect::Responder;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     Initialize,
     AcceptConnection {
