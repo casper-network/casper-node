@@ -36,6 +36,10 @@ const HEIGHT: u64 = eip2935::HISTORY_BUFFER_LENGTH + 1;
 const BLOCK_GAS: u64 = 30_000_000;
 const SENDER: evm::Address = evm::Address::new([0x31; 20]);
 const LOOKUP_COUNTS: [usize; 3] = [1, 256, eip2935::HISTORY_BUFFER_LENGTH as usize];
+/// Native EIP-2935 lookups cost 2,225 gas each, about 2,600 per loop iteration here, so 8191
+/// lookups no longer fit in one transaction. 1024 lookups use about 2.7M gas, inside the 3.75M
+/// each transaction of the eight-transaction batch gets.
+const EIP2935_LOOKUP_COUNTS: [usize; 3] = [1, 256, 1024];
 const READER_COUNTS: [usize; 3] = [1, 4, 16];
 const TRANSACTION_COUNTS: [usize; 2] = [1, 8];
 
@@ -264,6 +268,13 @@ enum Route {
 }
 
 impl Route {
+    fn lookup_counts(self) -> [usize; 3] {
+        match self {
+            Self::Eip2935 => EIP2935_LOOKUP_COUNTS,
+            Self::Control | Self::Blockhash => LOOKUP_COUNTS,
+        }
+    }
+
     fn address(self) -> evm::Address {
         evm::Address::new(
             [match self {
@@ -570,7 +581,7 @@ fn bench_executor(c: &mut Criterion, headers: &[BlockHeader], block_store: LmdbB
     ));
     let (global_state, root, _directory) = make_temporary_global_state(initial_state);
     let reader = global_state.checkout(root).unwrap().unwrap();
-    let base = TrackingCopy::new(reader, 5, false);
+    let base = TrackingCopy::new(reader, 5);
     let data = DataAccessLayer {
         block_store,
         state: global_state,
@@ -585,9 +596,9 @@ fn bench_executor(c: &mut Criterion, headers: &[BlockHeader], block_store: LmdbB
     });
 
     let mut group = c.benchmark_group("history/executor");
-    for count in LOOKUP_COUNTS {
-        group.throughput(Throughput::Elements(count as u64));
-        for route in routes {
+    for route in routes {
+        for count in route.lookup_counts() {
+            group.throughput(Throughput::Elements(count as u64));
             for spread in [false, true] {
                 let window = match route {
                     Route::Blockhash => BLOCK_HASH_HISTORY,
@@ -650,7 +661,7 @@ fn bench_batches(
         };
         for spread in [false, true] {
             let pattern = if spread { "spread" } else { "hot" };
-            for count in LOOKUP_COUNTS {
+            for count in route.lookup_counts() {
                 let heights = heights(count, window, spread);
                 let expected = checksum(headers, &heights);
                 let mut expected_bytes = [0; 32];
