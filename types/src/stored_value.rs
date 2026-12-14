@@ -1097,7 +1097,7 @@ impl Serialize for StoredValue {
         } else {
             let bytes = self
                 .to_bytes()
-                .map_err(|error| ser::Error::custom(format!("{:?}", error)))?;
+                .map_err(|error| ser::Error::custom(format!("{error:?}")))?;
             ByteBuf::from(bytes).serialize(serializer)
         }
     }
@@ -1111,7 +1111,7 @@ impl<'de> Deserialize<'de> for StoredValue {
         } else {
             let bytes = ByteBuf::deserialize(deserializer)?.into_vec();
             bytesrepr::deserialize::<StoredValue>(bytes)
-                .map_err(|error| de::Error::custom(format!("{:?}", error)))
+                .map_err(|error| de::Error::custom(format!("{error:?}")))
         }
     }
 }

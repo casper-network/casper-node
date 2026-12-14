@@ -15,6 +15,7 @@ use crate::{
 /// Event for the mock reactor.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum ReactorEvent {
     TrieAccumulatorRequest(TrieAccumulatorRequest),
     ContractRuntimeRequest(ContractRuntimeRequest),

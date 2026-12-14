@@ -28,14 +28,17 @@ where
     /// The parent round. This is `None` if the proposed block has no parent in this era.
     pub(super) maybe_parent_round_id: Option<RoundId>,
     /// The set of validators that appear to be inactive in this era.
-    /// This is `None` in round 0 and in dummy blocks.
+    /// This is `None` in round 0 and in spin proposals.
     pub(super) inactive: Option<BTreeSet<ValidatorIndex>>,
 }
 
 impl<C: Context> Proposal<C> {
-    /// Creates a new proposal with no block. This must be used if an ancestor would be the
-    /// switch block, since no blocks can come after the switch block.
-    pub(super) fn dummy(timestamp: Timestamp, parent_round_id: RoundId) -> Self {
+    /// Creates a new _spin_ proposal: a proposal with no block. This must be used if an ancestor
+    /// would be the switch block, since no blocks can come after the switch block.
+    ///
+    /// A spin proposal never adds a block to the chain. It only keeps the rounds turning, so that
+    /// the switch block and any of its ancestors that are not finalized yet can become finalized.
+    pub(super) fn spin(timestamp: Timestamp, parent_round_id: RoundId) -> Self {
         Proposal {
             timestamp,
             maybe_block: None,
@@ -116,7 +119,7 @@ impl<C: Context> HashedProposal<C> {
 impl<C: Context> fmt::Display for Proposal<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.maybe_block {
-            None => write!(f, "dummy proposal at {}", self.timestamp),
+            None => write!(f, "spin proposal at {}", self.timestamp),
             Some(block) => write!(f, "proposal at {}: {}", self.timestamp, block),
         }
     }

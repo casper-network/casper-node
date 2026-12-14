@@ -169,7 +169,7 @@ enum HashOrName {
     Name,
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum ContractVersionExistance {
+enum ContractVersionExistence {
     PackageDoesNotExist,
     PackageExists(
         bool,
@@ -239,6 +239,9 @@ enum TestScenario {
     InvalidFields,
     InvalidFieldsFromPeer,
     InvalidArgumentsKind,
+    TransactionV1WithDuplicatedArg,
+    DeployWithDuplicatedSessionArg,
+    DeployWithDuplicatedPaymentArg,
     WasmTransactionWithTooBigPayment,
     WasmDeployWithTooBigPayment,
     RedelegateExceedingMaximumDelegation,
@@ -247,7 +250,7 @@ enum TestScenario {
         HashOrName,
         Option<EntityVersion>,
         Option<ProtocolVersionMajor>,
-        ContractVersionExistance,
+        ContractVersionExistence,
     ),
     VmCasperV2ByPackageHash,
     // For both these scenarios,
@@ -308,6 +311,9 @@ impl TestScenario {
             | TestScenario::TransactionWithPaymentOne
             | TestScenario::InvalidFields
             | TestScenario::InvalidArgumentsKind
+            | TestScenario::TransactionV1WithDuplicatedArg
+            | TestScenario::DeployWithDuplicatedSessionArg
+            | TestScenario::DeployWithDuplicatedPaymentArg
             | TestScenario::WasmTransactionWithTooBigPayment
             | TestScenario::WasmDeployWithTooBigPayment
             | TestScenario::RedelegateExceedingMaximumDelegation
@@ -789,6 +795,34 @@ impl TestScenario {
                 .unwrap();
                 Transaction::from(txn)
             }
+            TestScenario::TransactionV1WithDuplicatedArg => {
+                // `RuntimeArgs::insert` rejects duplicates, so build the collection directly to
+                // mimic a maliciously-crafted / deserialized transaction.
+                let dup = CLValue::from_t(1i32).unwrap();
+                let args = casper_types::RuntimeArgs::from(vec![
+                    casper_types::NamedArg::new("dup".to_string(), dup.clone()),
+                    casper_types::NamedArg::new("dup".to_string(), dup),
+                ]);
+                let txn = TransactionV1Builder::new_session(
+                    false,
+                    Bytes::from(vec![1]),
+                    TransactionRuntimeParams::VmCasperV1,
+                )
+                .with_transaction_args(TransactionArgs::Named(args))
+                .with_chain_name("casper-example")
+                .with_timestamp(Timestamp::now())
+                .with_ttl(TimeDiff::from_seconds(300))
+                .with_secret_key(&secret_key)
+                .build()
+                .unwrap();
+                Transaction::from(txn)
+            }
+            TestScenario::DeployWithDuplicatedSessionArg => {
+                Transaction::from(Deploy::random_with_duplicate_session_args(rng))
+            }
+            TestScenario::DeployWithDuplicatedPaymentArg => {
+                Transaction::from(Deploy::random_with_duplicate_payment_args(rng))
+            }
             TestScenario::WasmTransactionWithTooBigPayment => {
                 let ttl = TimeDiff::from_seconds(300);
                 let txn = TransactionV1Builder::new_session(
@@ -957,6 +991,9 @@ impl TestScenario {
                     | TestScenario::InvalidFields
                     | TestScenario::InvalidFieldsFromPeer
                     | TestScenario::InvalidArgumentsKind
+                    | TestScenario::TransactionV1WithDuplicatedArg
+                    | TestScenario::DeployWithDuplicatedSessionArg
+                    | TestScenario::DeployWithDuplicatedPaymentArg
                     | TestScenario::WasmTransactionWithTooBigPayment
                     | TestScenario::WasmDeployWithTooBigPayment
                     | TestScenario::RedelegateExceedingMaximumDelegation
@@ -965,8 +1002,8 @@ impl TestScenario {
             TestScenario::V1ByPackage(hash_or_name, _, _, scenario, ..) => {
                 match hash_or_name {
                     HashOrName::Hash => match scenario {
-                            ContractVersionExistance::PackageDoesNotExist | ContractVersionExistance::PackageExists(false, ..) => false,
-                            ContractVersionExistance::PackageExists(true, ..) => true,
+                            ContractVersionExistence::PackageDoesNotExist | ContractVersionExistence::PackageExists(false, ..) => false,
+                            ContractVersionExistence::PackageExists(true, ..) => true,
                         },
                     HashOrName::Name => true,
                 }
@@ -1117,8 +1154,8 @@ impl reactor::Reactor for Reactor {
                             ) => {
                                 match hash_or_name {
                                     HashOrName::Hash => match scenario {
-                                        ContractVersionExistance::PackageDoesNotExist => QueryResult::ValueNotFound("xyz".to_owned()),
-                                        ContractVersionExistance::PackageExists(_, versions, disabled_versions) => {
+                                        ContractVersionExistence::PackageDoesNotExist => QueryResult::ValueNotFound("xyz".to_owned()),
+                                        ContractVersionExistence::PackageExists(_, versions, disabled_versions) => {
                                             let contract_package = ContractPackage::new(
                                                 URef::default(),
                                                 versions.clone(),
@@ -1152,6 +1189,9 @@ impl reactor::Reactor for Reactor {
                     responder,
                 } => {
                     let key = match balance_request.identifier() {
+                        BalanceIdentifier::SystemAccount => {
+                            Key::Account(PublicKey::System.to_account_hash())
+                        }
                         BalanceIdentifier::Purse(uref) => Key::URef(*uref),
                         BalanceIdentifier::Public(public_key) => {
                             Key::Account(public_key.to_account_hash())
@@ -1597,6 +1637,9 @@ async fn run_transaction_acceptor_without_timeout(
             | TestScenario::TooLowGasPriceToleranceForDeploy
             | TestScenario::InvalidFields
             | TestScenario::InvalidArgumentsKind
+            | TestScenario::TransactionV1WithDuplicatedArg
+            | TestScenario::DeployWithDuplicatedSessionArg
+            | TestScenario::DeployWithDuplicatedPaymentArg
             | TestScenario::WasmTransactionWithTooBigPayment
             | TestScenario::WasmDeployWithTooBigPayment
             | TestScenario::RedelegateExceedingMaximumDelegation
@@ -1739,7 +1782,7 @@ async fn run_transaction_acceptor_without_timeout(
                 scenario,
             ) => match hash_or_name {
                 HashOrName::Hash => match scenario {
-                    ContractVersionExistance::PackageDoesNotExist => {
+                    ContractVersionExistence::PackageDoesNotExist => {
                         matches!(
                             event,
                             Event::TransactionAcceptorAnnouncement(
@@ -1750,7 +1793,7 @@ async fn run_transaction_acceptor_without_timeout(
                             )
                         )
                     }
-                    ContractVersionExistance::PackageExists(false, ..) => {
+                    ContractVersionExistence::PackageExists(false, ..) => {
                         if entity_version.is_none() && protocol_version_major.is_none() {
                             return matches!(
                                 event,
@@ -1772,7 +1815,7 @@ async fn run_transaction_acceptor_without_timeout(
                             )
                         )
                     }
-                    ContractVersionExistance::PackageExists(true, ..) => {
+                    ContractVersionExistence::PackageExists(true, ..) => {
                         matches!(
                             event,
                             Event::TransactionAcceptorAnnouncement(
@@ -3010,6 +3053,48 @@ async fn should_reject_transaction_with_invalid_transaction_args() {
 }
 
 #[tokio::test]
+async fn should_reject_transaction_v1_with_duplicated_arg() {
+    let result = run_transaction_acceptor(TestScenario::TransactionV1WithDuplicatedArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::V1(
+                InvalidTransactionV1::DuplicateArg { arg_name }
+            ))) if arg_name == "dup"
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_reject_deploy_with_duplicated_session_arg() {
+    let result = run_transaction_acceptor(TestScenario::DeployWithDuplicatedSessionArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::Deploy(
+                InvalidDeploy::DuplicateArg { arg_name }
+            ))) if arg_name == "dup"
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_reject_deploy_with_duplicated_payment_arg() {
+    let result = run_transaction_acceptor(TestScenario::DeployWithDuplicatedPaymentArg).await;
+    assert!(
+        matches!(
+            &result,
+            Err(super::Error::InvalidTransaction(InvalidTransaction::Deploy(
+                InvalidDeploy::DuplicateArg { arg_name }
+            ))) if arg_name == "amount"
+        ),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn should_reject_wasm_transaction_with_limited_too_big_payment() {
     let result = run_transaction_acceptor(TestScenario::WasmTransactionWithTooBigPayment).await;
     assert!(matches!(
@@ -3073,7 +3158,7 @@ async fn should_fail_if_package_doesnt_exist_by_hash() {
         HashOrName::Hash,
         None,
         None,
-        ContractVersionExistance::PackageDoesNotExist,
+        ContractVersionExistence::PackageDoesNotExist,
     ))
     .await;
     assert!(matches!(
@@ -3091,7 +3176,7 @@ async fn should_not_fail_if_package_doesnt_exist_by_name() {
         HashOrName::Name,
         None,
         None,
-        ContractVersionExistance::PackageDoesNotExist,
+        ContractVersionExistence::PackageDoesNotExist,
     ))
     .await;
     assert!(result.is_ok());
@@ -3103,7 +3188,7 @@ async fn should_approve_if_transaction_references_no_version_or_major() {
         HashOrName::Hash,
         None,
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3115,7 +3200,7 @@ async fn should_approve_if_transaction_references_package_by_name() {
         HashOrName::Name,
         None,
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3127,7 +3212,7 @@ async fn should_approve_if_transaction_references_version_and_no_major() {
         HashOrName::Hash,
         Some(1),
         None,
-        ContractVersionExistance::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
+        ContractVersionExistence::PackageExists(true, BTreeMap::new(), BTreeSet::new()),
     ))
     .await;
     assert!(result.is_ok());
@@ -3144,7 +3229,7 @@ async fn should_fail_when_asking_for_non_active_exact_version() {
         HashOrName::Hash,
         Some(2),
         Some(2), //Assuming current protocol version >= 2
-        ContractVersionExistance::PackageExists(false, versions, disabled),
+        ContractVersionExistence::PackageExists(false, versions, disabled),
     ))
     .await;
     assert!(matches!(
@@ -3168,7 +3253,7 @@ async fn should_succeed_when_asking_for_active_exact_version() {
         HashOrName::Hash,
         Some(2),
         Some(2), //Assuming current protocol version >= 2
-        ContractVersionExistance::PackageExists(true, versions, disabled),
+        ContractVersionExistence::PackageExists(true, versions, disabled),
     ))
     .await;
     assert!(result.is_ok())

@@ -382,6 +382,204 @@ fn should_support_contract_staking() {
     );
 }
 
+/// Regression test for a theorized DoS: a contract delegates stake using a purse it owns
+/// (`DelegatorKind::Purse`), undelegates, and - before the unbonding delay matures and the
+/// auction pays the unbonded amount back out - strips its own privileges over that purse (here,
+/// by removing the purse from its own named keys, the only way the contract itself can
+/// reference it again). The theory was that the auction's payout to that now-"orphaned" purse
+/// would error out, and that an error surfacing from auction/step processing crashes the node.
+///
+/// This disproves the first half of that theory: `BidAddr::DelegatedPurse`/`UnbondKind::
+/// DelegatedPurse` (see `types/src/system/auction/{bid_addr,unbond}.rs`) only ever record the
+/// purse's bare address, never a `URef` with access rights. At payout time,
+/// `MintProvider::unbond` (`storage/src/system/auction/auction_native.rs`) reconstructs a fresh
+/// `URef::new(addr, AccessRights::READ_ADD_WRITE)` straight from that stored address and pays
+/// into it directly - it never consults the delegator entity's named keys or access-rights
+/// table, so nothing the contract does to its own references can affect the payout. If that
+/// were wrong, `run_auction` below would fail its `expect_success()` (mirroring how a real node
+/// would hit `BlockExecutionError::Step` during end-of-era processing).
+#[ignore]
+#[test]
+fn should_pay_out_purse_delegated_unbond_even_after_contract_strips_its_own_purse_key() {
+    const ARG_ACTION: &str = "action";
+    let timestamp_millis = DEFAULT_GENESIS_TIMESTAMP_MILLIS;
+    let purse_name = "staking_purse".to_string();
+    let contract_name = "staking".to_string();
+    let entry_point_name = "run".to_string();
+    let stake = "STAKE".to_string();
+    let unstake = "UNSTAKE".to_string();
+    let strip_purse_key = "STRIP_PURSE_KEY".to_string();
+    let account = *DEFAULT_ACCOUNT_ADDR;
+    let seed_amount = U512::from(10_000_000_000_000_000_u64);
+    let delegate_amount = U512::from(5_000_000_000_000_000_u64);
+    let validator_pk = &*DEFAULT_PROPOSER_PUBLIC_KEY;
+
+    let mut builder = LmdbWasmTestBuilder::default();
+    let mut genesis_request = LOCAL_GENESIS_REQUEST.clone();
+    genesis_request.set_enable_entity(false);
+
+    genesis_request.push_genesis_validator(
+        validator_pk,
+        GenesisValidator::new(
+            Motes::new(10_000_000_000_000_000_u64),
+            DelegationRate::zero(),
+        ),
+    );
+    builder.run_genesis(genesis_request);
+
+    let auction_delay = builder.get_unbonding_delay();
+    let unbond_delay = builder.get_unbonding_delay();
+
+    for _ in 0..=auction_delay {
+        // crank era
+        builder.run_auction(timestamp_millis, vec![]);
+    }
+
+    builder
+        .exec(
+            ExecuteRequestBuilder::standard(
+                account,
+                STORED_STAKING_CONTRACT_NAME,
+                runtime_args! {
+                    ARG_AMOUNT => seed_amount
+                },
+            )
+            .build(),
+        )
+        .commit()
+        .expect_success();
+
+    let default_account = builder.get_account(account).expect("should have account");
+    let named_keys = default_account.named_keys();
+    let contract_key = named_keys
+        .get(&contract_name)
+        .expect("contract_name key should exist");
+    let stored_contract = builder
+        .query(None, *contract_key, &[])
+        .expect("should have stored value at contract key");
+    let contract = stored_contract
+        .as_contract()
+        .expect("stored value should be contract");
+    let contract_purse = contract
+        .named_keys()
+        .get(&purse_name)
+        .expect("purse_name key should exist")
+        .into_uref()
+        .expect("should be a uref");
+
+    // Delegate stake to the validator, using the contract's own purse as the delegator identity.
+    builder
+        .exec(
+            ExecuteRequestBuilder::contract_call_by_name(
+                account,
+                &contract_name,
+                &entry_point_name,
+                runtime_args! {
+                    ARG_ACTION => stake,
+                    ARG_AMOUNT => delegate_amount,
+                    ARG_VALIDATOR => validator_pk.clone(),
+                },
+            )
+            .build(),
+        )
+        .commit()
+        .expect_success();
+
+    let delegation_key = Key::BidAddr(BidAddr::DelegatedPurse {
+        validator: validator_pk.to_account_hash(),
+        delegator: contract_purse.addr(),
+    });
+    builder
+        .query(None, delegation_key, &[])
+        .expect("should have delegation bid after staking");
+
+    // Undelegate (unbond) the full staked amount.
+    builder
+        .exec(
+            ExecuteRequestBuilder::contract_call_by_name(
+                account,
+                &contract_name,
+                &entry_point_name,
+                runtime_args! {
+                    ARG_ACTION => unstake,
+                    ARG_AMOUNT => delegate_amount,
+                    ARG_VALIDATOR => validator_pk.clone(),
+                },
+            )
+            .build(),
+        )
+        .commit()
+        .expect_success();
+
+    assert!(
+        builder.query(None, delegation_key, &[]).is_err(),
+        "delegation record should be removed after undelegating"
+    );
+
+    let unbond_key = Key::BidAddr(BidAddr::UnbondPurse {
+        validator: validator_pk.to_account_hash(),
+        unbonder: contract_purse.addr(),
+    });
+    builder
+        .query(None, unbond_key, &[])
+        .expect("should have a pending unbond entry after undelegating");
+
+    let pre_payout_balance = builder.get_purse_balance(contract_purse);
+
+    // The contract now strips its own privileges over the purse it delegated/unbonded with,
+    // *before* the unbonding delay matures - removing the only reference the contract itself
+    // holds to that purse.
+    builder
+        .exec(
+            ExecuteRequestBuilder::contract_call_by_name(
+                account,
+                &contract_name,
+                &entry_point_name,
+                runtime_args! {
+                    ARG_ACTION => strip_purse_key,
+                },
+            )
+            .build(),
+        )
+        .commit()
+        .expect_success();
+
+    let default_account = builder.get_account(account).expect("should have account");
+    let named_keys = default_account.named_keys();
+    let contract_key = named_keys
+        .get(&contract_name)
+        .expect("contract_name key should exist");
+    let stored_contract = builder
+        .query(None, *contract_key, &[])
+        .expect("should have stored value at contract key");
+    let contract = stored_contract
+        .as_contract()
+        .expect("stored value should be contract");
+    assert!(
+        !contract.named_keys().contains(&purse_name),
+        "contract should no longer hold a reference to its own staking purse"
+    );
+
+    // Crank eras until the unbonding delay elapses and the auction processes the payout. If the
+    // theorized bug were real, one of these `run_auction` calls would fail its `expect_success`
+    // (the EE-test analogue of a real node hitting `BlockExecutionError::Step` and halting).
+    for _ in 0..=unbond_delay {
+        builder.run_auction(timestamp_millis, vec![]);
+    }
+
+    assert!(
+        builder.query(None, unbond_key, &[]).is_err(),
+        "unbond entry should be cleared once matured and paid out"
+    );
+
+    assert_eq!(
+        builder.get_purse_balance(contract_purse),
+        pre_payout_balance.saturating_add(delegate_amount),
+        "unbonded funds should be paid back into the purse even though the contract no longer \
+         references it"
+    );
+}
+
 #[ignore]
 #[test]
 fn should_not_enforce_max_spending_when_main_purse_not_in_use() {

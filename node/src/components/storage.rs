@@ -95,7 +95,7 @@ use crate::{
         ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap, SyncLeapIdentifier,
         TransactionHeader, VariantMismatch,
     },
-    utils::{display_error, WithDir},
+    utils::{display_error, stacked_serde::deserialize_bincode_with_stack, WithDir},
 };
 
 use crate::types::transaction::ProposedTransaction;
@@ -2146,11 +2146,15 @@ impl Storage {
                         ExecutionResult::V2(v2_result) => v2_result.limit.value(),
                     })
                     .sum();
-
-                let consumed: u64 = total_gas_limit.as_u64();
                 let block_gas_limit = transaction_config.block_gas_limit;
-
-                Ratio::new(consumed * 100u64, block_gas_limit).to_integer()
+                u64::try_from(
+                    Ratio::new(
+                        total_gas_limit * U512::from(100),
+                        U512::from(block_gas_limit),
+                    )
+                    .to_integer(),
+                )
+                .unwrap_or(100)
             };
             debug!("Gas utilization at {total_gas_utilization}");
 
@@ -2239,7 +2243,7 @@ fn decode_item_id<T>(raw: &[u8]) -> Result<T::Id, GetRequestError>
 where
     T: FetchItem,
 {
-    bincode::deserialize(raw).map_err(GetRequestError::MalformedIncomingItemId)
+    deserialize_bincode_with_stack(raw).map_err(GetRequestError::MalformedIncomingItemId)
 }
 
 fn should_move_storage_files_to_network_subdir(

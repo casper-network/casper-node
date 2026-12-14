@@ -500,6 +500,7 @@ impl<'de> Deserialize<'de> for Transaction {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 enum TransactionJson {
     /// A deploy.
     Deploy(Box<Deploy>),

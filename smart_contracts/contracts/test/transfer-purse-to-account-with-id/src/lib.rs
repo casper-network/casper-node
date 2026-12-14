@@ -28,7 +28,7 @@ pub fn delegate() {
     let final_balance =
         system::get_purse_balance(source).unwrap_or_revert_with(ApiError::User(103));
 
-    let result = format!("{:?}", transfer_result);
+    let result = format!("{transfer_result:?}",);
 
     let result_uref: Key = storage::new_uref(result).into();
     runtime::put_key(TRANSFER_RESULT_UREF_NAME, result_uref);

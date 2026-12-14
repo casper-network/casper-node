@@ -67,6 +67,7 @@ mod regression_20220303;
 mod regression_20220727;
 mod regression_20240105;
 mod regression_20250812;
+mod regression_20260923;
 mod session_payment_purse_deposit;
 mod slow_input;
 pub(crate) mod test_utils;

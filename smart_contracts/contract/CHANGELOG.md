@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Security:   in case of vulnerabilities)
 
 
+## 4.0.1
+
+### Changed
+
+- Update `casper-types` to 7.1.1 (node release 2.2.2) and subsequently to 8.0.0 (node release 2.2.4).
+- Remove the redundant `no_mangle` attribute from the panic handler for toolchain compatibility (node release 2.2.4).
 
 ## 4.0.0
 

@@ -193,8 +193,14 @@ impl Assertion for PublicKeyBalanceChange {
 
         let before_total = before_balance.total;
         let before_available = before_balance.available;
-        let after_total = after.balances.get(&account_hash).unwrap().total;
-        let after_available = after.balances.get(&account_hash).unwrap().available;
+        // An account that was never created (e.g. the recipient of a rejected transfer) has no
+        // entry, which we treat as a zero balance.
+        let after_balance = after
+            .balances
+            .get(&account_hash)
+            .unwrap_or(&ZERO_BALANCE_AMOUNT);
+        let after_total = after_balance.total;
+        let after_available = after_balance.available;
 
         let expected = {
             match self.total_balance_change {

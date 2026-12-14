@@ -209,19 +209,11 @@ impl LimiterHandle {
             return;
         }
 
-        let peer_class = if let Some(ref public_key) = self.consumer_id.consensus_key {
-            if self
-                .validator_matrix
-                .is_active_or_upcoming_validator(public_key)
-            {
-                PeerClass::Validator
-            } else {
-                PeerClass::NonValidator
-            }
+        let peer_class = if self.is_active_or_upcoming_validator() {
+            PeerClass::Validator
         } else {
             PeerClass::NonValidator
         };
-
         match peer_class {
             PeerClass::Validator => {
                 // No limit imposed on validators.
@@ -276,6 +268,14 @@ impl LimiterHandle {
                     resources.available -= amount as i64;
                 }
             }
+        }
+    }
+
+    pub(super) fn is_active_or_upcoming_validator(&self) -> bool {
+        let public_key = self.consumer_id.consensus_key.clone();
+        match public_key {
+            Some(key) => self.validator_matrix.is_active_or_upcoming_validator(&key),
+            None => false,
         }
     }
 }

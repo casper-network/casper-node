@@ -637,8 +637,7 @@ impl Display for ExecutableDeployItem {
                 name, entry_point, ..
             } => write!(
                 f,
-                "stored-contract-by-name: {}, entry-point: {}",
-                name, entry_point,
+                "stored-contract-by-name: {name}, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::StoredVersionedContractByHash {
                 hash,
@@ -667,15 +666,13 @@ impl Display for ExecutableDeployItem {
                 ..
             } => write!(
                 f,
-                "stored-versioned-contract: {}, version: {}, entry-point: {}",
-                name, ver, entry_point,
+                "stored-versioned-contract: {name}, version: {ver}, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::StoredVersionedContractByName {
                 name, entry_point, ..
             } => write!(
                 f,
-                "stored-versioned-contract: {}, version: latest, entry-point: {}",
-                name, entry_point,
+                "stored-versioned-contract: {name}, version: latest, entry-point: {entry_point}",
             ),
             ExecutableDeployItem::Transfer { .. } => write!(f, "transfer"),
         }
@@ -790,10 +787,12 @@ impl Distribution<ExecutableDeployItem> for Standard {
             5 => {
                 let amount = rng.gen_range(2_500_000_000_u64..1_000_000_000_000_000);
                 let mut transfer_args = RuntimeArgs::new();
-                transfer_args.insert_cl_value(
-                    ARG_AMOUNT,
-                    CLValue::from_t(U512::from(amount)).expect("should get CLValue from U512"),
-                );
+                transfer_args
+                    .insert_cl_value(
+                        ARG_AMOUNT,
+                        CLValue::from_t(U512::from(amount)).expect("should get CLValue from U512"),
+                    )
+                    .expect("should insert amount");
                 ExecutableDeployItem::Transfer {
                     args: transfer_args,
                 }

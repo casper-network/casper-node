@@ -38,14 +38,12 @@ impl Display for TransferFromStrError {
             TransferFromStrError::Hex(error) => {
                 write!(
                     formatter,
-                    "failed to decode address portion of transfer addr from hex: {}",
-                    error
+                    "failed to decode address portion of transfer addr from hex: {error}",
                 )
             }
             TransferFromStrError::Length(error) => write!(
                 formatter,
-                "address portion of transfer addr is wrong length: {}",
-                error
+                "address portion of transfer addr is wrong length: {error}",
             ),
         }
     }

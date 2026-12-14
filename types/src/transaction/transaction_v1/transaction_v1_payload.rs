@@ -354,7 +354,7 @@ impl ToBytes for TransactionV1Payload {
 
 impl FromBytes for TransactionV1Payload {
     fn from_bytes(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(6, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(6, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
 
         window.verify_index(INITIATOR_ADDR_FIELD_INDEX)?;

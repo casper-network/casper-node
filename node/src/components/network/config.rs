@@ -2,11 +2,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use super::EstimatorWeights;
 use casper_types::{ProtocolVersion, TimeDiff};
 use datasize::DataSize;
 use serde::{Deserialize, Serialize};
-
-use super::EstimatorWeights;
 
 /// Default binding address.
 ///
@@ -32,6 +31,12 @@ const DEFAULT_MAX_ADDR_PENDING_TIME: TimeDiff = TimeDiff::from_seconds(60);
 /// Default timeout during which the handshake needs to be completed.
 const DEFAULT_HANDSHAKE_TIMEOUT: TimeDiff = TimeDiff::from_seconds(20);
 
+const DEFAULT_PING_RESET_DURATION: TimeDiff = TimeDiff::from_millis(20);
+
+const DEFAULT_SEND_TIMEOUT: TimeDiff = TimeDiff::from_seconds(1);
+
+const DEFAULT_MAX_MESSAGE_LIMIT: usize = 100;
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -54,6 +59,11 @@ impl Default for Config {
             blocklist_retain_min_duration: TimeDiff::from_seconds(600),
             blocklist_retain_max_duration: TimeDiff::from_seconds(1600),
             identity: None,
+            max_concurrent_incoming_connections: 300,
+            disconnection_policy: DisconnectionPolicy::Disconnect,
+            ping_reset_duration: DEFAULT_PING_RESET_DURATION,
+            send_timeout: DEFAULT_SEND_TIMEOUT,
+            max_message_limit: DEFAULT_MAX_MESSAGE_LIMIT,
         }
     }
 }
@@ -69,6 +79,20 @@ pub struct IdentityConfig {
     pub secret_key: PathBuf,
     /// Path to a certificate authority certificate
     pub ca_certificate: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, DataSize)]
+#[serde(rename_all = "lowercase")]
+// Disallow unknown fields to ensure config files and command-line overrides contain valid keys.
+#[serde(deny_unknown_fields)]
+pub enum DisconnectionPolicy {
+    /// Do not disconnect from any peers if we have maxed out the concurrent connections.
+    NoDisconnect,
+    /// Disconnect from upto 20% of the peers picked at random if we have maxed out the concurrent
+    /// connections.
+    Disconnect,
+    /// Ban upto 20% of the peers picked at random if we have maxed out the concurrent connections.
+    Ban,
 }
 
 /// Network configuration.
@@ -123,6 +147,21 @@ pub struct Config {
     /// An identity will be automatically generated when starting up a node if this option is
     /// unspecified.
     pub identity: Option<IdentityConfig>,
+    /// The maximum number of concurrent incoming connections to be handled by the node.
+    pub max_concurrent_incoming_connections: u32,
+    /// The disconnection policy when the node has reached the max concurrent n
+    /// connections.
+    pub disconnection_policy: DisconnectionPolicy,
+    /// The amount of time after which the invalid ping counter is reset upon receiving
+    /// an invalid ping. This is to prevent honest connections from accruing too many
+    /// invalid pings over the lifetime of the connection.
+    pub ping_reset_duration: TimeDiff,
+    /// The amount of time an outgoing connection will wait for the outbound message
+    /// to be read by the receiver of the network message.
+    pub send_timeout: TimeDiff,
+    /// The maximum amount of messages that can be enqueued on an outbound
+    /// connection
+    pub max_message_limit: usize,
 }
 
 #[cfg(test)]
@@ -163,5 +202,25 @@ impl Config {
             gossip_interval: DEFAULT_TEST_GOSSIP_INTERVAL,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_min_and_max_blocklist_duration(mut self, min: u32, max: u32) -> Self {
+        self.blocklist_retain_max_duration = TimeDiff::from_seconds(max);
+        self.blocklist_retain_min_duration = TimeDiff::from_seconds(min);
+        self
+    }
+
+    pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
+        self.max_concurrent_incoming_connections = max_concurrent;
+        self
+    }
+
+    pub(crate) fn with_policy(mut self, disconnection_policy: DisconnectionPolicy) -> Self {
+        self.disconnection_policy = disconnection_policy;
+        self
+    }
+    pub(crate) fn with_ping_reset_duration(mut self, ping_reset_duration: u32) -> Self {
+        self.ping_reset_duration = TimeDiff::from_millis(ping_reset_duration as u64);
+        self
     }
 }

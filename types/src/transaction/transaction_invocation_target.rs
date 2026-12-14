@@ -360,7 +360,7 @@ impl ToBytes for TransactionInvocationTarget {
 
 impl FromBytes for TransactionInvocationTarget {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionInvocationTarget, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(4, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(4, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
@@ -453,7 +453,7 @@ impl Display for TransactionInvocationTarget {
                 write!(formatter, "invocable-entity({:10})", HexFmt(addr))
             }
             TransactionInvocationTarget::ByName(alias) => {
-                write!(formatter, "invocable-entity({})", alias)
+                write!(formatter, "invocable-entity({alias})")
             }
             TransactionInvocationTarget::ByPackageHash {
                 addr,
@@ -475,8 +475,7 @@ impl Display for TransactionInvocationTarget {
             } => {
                 write!(
                     formatter,
-                    "package({}, version {:?}, protocol_version_major {:?})",
-                    alias, version, protocol_version_major
+                    "package({alias}, version {version:?}, protocol_version_major {protocol_version_major:?})"
                 )
             }
         }

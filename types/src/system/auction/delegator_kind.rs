@@ -106,7 +106,7 @@ impl Display for DelegatorKind {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             DelegatorKind::PublicKey(pk) => {
-                write!(formatter, "{}", pk)
+                write!(formatter, "{pk}",)
             }
             DelegatorKind::Purse(addr) => {
                 write!(formatter, "{}", base16::encode_lower(addr))
@@ -175,7 +175,7 @@ impl Display for DelegatorKindError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             DelegatorKindError::DeserializationError(error) => {
-                write!(f, "Error when deserializing DelegatorKind: {}", error)
+                write!(f, "Error when deserializing DelegatorKind: {error}")
             }
         }
     }
@@ -192,14 +192,12 @@ impl TryFrom<HumanReadableDelegatorKind> for DelegatorKind {
             HumanReadableDelegatorKind::Purse(encoded) => {
                 let decoded = checksummed_hex::decode(encoded).map_err(|e| {
                     DelegatorKindError::DeserializationError(format!(
-                        "Failed to decode encoded URefAddr: {}",
-                        e
+                        "Failed to decode encoded URefAddr: {e}",
                     ))
                 })?;
                 let uref_addr = URefAddr::try_from(decoded.as_ref()).map_err(|e| {
                     DelegatorKindError::DeserializationError(format!(
-                        "Failed to build uref address: {}",
-                        e
+                        "Failed to build uref address: {e}",
                     ))
                 })?;
                 Ok(DelegatorKind::Purse(uref_addr))
@@ -224,7 +222,7 @@ impl<'de> Deserialize<'de> for DelegatorKind {
         if deserializer.is_human_readable() {
             let human_readable = HumanReadableDelegatorKind::deserialize(deserializer)?;
             DelegatorKind::try_from(human_readable)
-                .map_err(|error| SerdeError::custom(format!("{:?}", error)))
+                .map_err(|error| SerdeError::custom(format!("{error:?}")))
         } else {
             let non_human_readable = NonHumanReadableDelegatorKind::deserialize(deserializer)?;
             Ok(DelegatorKind::from(non_human_readable))

@@ -12,7 +12,7 @@ use casper_types::{
 };
 use datasize::DataSize;
 use prometheus::Registry;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, info, trace};
 
 use casper_storage::data_access_layer::{balance::BalanceHandling, BalanceRequest, ProofHandling};
 use casper_types::{
@@ -115,7 +115,7 @@ impl TransactionAcceptor {
         provenance: TransactionProvenance,
         maybe_block_hash: Option<BlockHash>,
     ) -> Effects<Event> {
-        trace!(%source, %input_transaction, "checking transaction before accepting");
+        info!(%source, %input_transaction, "checking transaction before accepting");
         let verification_start_timestamp = Timestamp::now();
         let maybe_meta_transaction = MetaTransaction::from_transaction(
             &input_transaction,
@@ -169,6 +169,15 @@ impl TransactionAcceptor {
             .map_err(Error::InvalidTransaction);
 
         if let Err(error) = is_config_compliant {
+            return self.reject_transaction(effect_builder, *event_metadata, error);
+        }
+
+        // Reject transactions carrying runtime args with duplicate names.
+        if let Err(error) = event_metadata
+            .meta_transaction
+            .ensure_no_duplicate_args()
+            .map_err(Error::InvalidTransaction)
+        {
             return self.reject_transaction(effect_builder, *event_metadata, error);
         }
 

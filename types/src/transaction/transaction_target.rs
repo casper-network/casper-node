@@ -121,7 +121,7 @@ impl ToBytes for TransactionRuntimeParams {
 
 impl FromBytes for TransactionRuntimeParams {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionRuntimeParams, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(3, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(3, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
@@ -162,8 +162,7 @@ impl Display for TransactionRuntimeParams {
                 seed,
             } => write!(
                 formatter,
-                "vm-casper-v2 {{ transferred_value: {}, seed: {:?} }}",
-                transferred_value, seed
+                "vm-casper-v2 {{ transferred_value: {transferred_value}, seed: {seed:?} }}",
             ),
         }
     }
@@ -329,7 +328,7 @@ impl ToBytes for TransactionTarget {
 
 impl FromBytes for TransactionTarget {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionTarget, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(6, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(6, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
@@ -386,7 +385,7 @@ impl Display for TransactionTarget {
         match self {
             TransactionTarget::Native => write!(formatter, "native"),
             TransactionTarget::Stored { id, runtime } => {
-                write!(formatter, "stored({}, {})", id, runtime,)
+                write!(formatter, "stored({id}, {runtime})")
             }
             TransactionTarget::Session {
                 is_install_upgrade,

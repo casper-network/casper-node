@@ -13,6 +13,7 @@ use crate::effect::{
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, From, Serialize)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     #[from]
     ContractRuntimeRequest(ContractRuntimeRequest),

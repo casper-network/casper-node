@@ -77,11 +77,11 @@ impl Display for FromStrError {
             FromStrError::MissingSuffix => write!(f, "no access rights as suffix"),
             FromStrError::InvalidAccessRights => write!(f, "invalid access rights"),
             FromStrError::Hex(error) => {
-                write!(f, "failed to decode address portion from hex: {}", error)
+                write!(f, "failed to decode address portion from hex: {error}")
             }
-            FromStrError::Int(error) => write!(f, "failed to parse an int: {}", error),
+            FromStrError::Int(error) => write!(f, "failed to parse an int: {error}"),
             FromStrError::Address(error) => {
-                write!(f, "address portion is the wrong length: {}", error)
+                write!(f, "address portion is the wrong length: {error}")
             }
         }
     }
@@ -240,7 +240,7 @@ impl Display for URef {
 
 impl Debug for URef {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 

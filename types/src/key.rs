@@ -450,69 +450,65 @@ impl From<contract_messages::FromStrError> for FromStrError {
 impl Display for FromStrError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            FromStrError::Account(error) => write!(f, "account-key from string error: {}", error),
-            FromStrError::Hash(error) => write!(f, "hash-key from string error: {}", error),
-            FromStrError::URef(error) => write!(f, "uref-key from string error: {}", error),
+            FromStrError::Account(error) => write!(f, "account-key from string error: {error}",),
+            FromStrError::Hash(error) => write!(f, "hash-key from string error: {error}",),
+            FromStrError::URef(error) => write!(f, "uref-key from string error: {error}",),
             FromStrError::Transfer(error) => {
-                write!(f, "legacy-transfer-key from string error: {}", error)
+                write!(f, "legacy-transfer-key from string error: {error}",)
             }
             FromStrError::DeployInfo(error) => {
-                write!(f, "deploy-info-key from string error: {}", error)
+                write!(f, "deploy-info-key from string error: {error}",)
             }
-            FromStrError::EraInfo(error) => write!(f, "era-info-key from string error: {}", error),
-            FromStrError::Balance(error) => write!(f, "balance-key from string error: {}", error),
-            FromStrError::Bid(error) => write!(f, "bid-key from string error: {}", error),
-            FromStrError::Withdraw(error) => write!(f, "withdraw-key from string error: {}", error),
+            FromStrError::EraInfo(error) => write!(f, "era-info-key from string error: {error}",),
+            FromStrError::Balance(error) => write!(f, "balance-key from string error: {error}",),
+            FromStrError::Bid(error) => write!(f, "bid-key from string error: {error}",),
+            FromStrError::Withdraw(error) => write!(f, "withdraw-key from string error: {error}",),
             FromStrError::Dictionary(error) => {
-                write!(f, "dictionary-key from string error: {}", error)
+                write!(f, "dictionary-key from string error: {error}",)
             }
             FromStrError::SystemEntityRegistry(error) => {
-                write!(
-                    f,
-                    "system-contract-registry-key from string error: {}",
-                    error
-                )
+                write!(f, "system-contract-registry-key from string error: {error}",)
             }
             FromStrError::EraSummary(error) => {
-                write!(f, "era-summary-key from string error: {}", error)
+                write!(f, "era-summary-key from string error: {error}",)
             }
             FromStrError::Unbond(error) => {
-                write!(f, "unbond-key from string error: {}", error)
+                write!(f, "unbond-key from string error: {error}",)
             }
             FromStrError::ChainspecRegistry(error) => {
-                write!(f, "chainspec-registry-key from string error: {}", error)
+                write!(f, "chainspec-registry-key from string error: {error}",)
             }
             FromStrError::ChecksumRegistry(error) => {
-                write!(f, "checksum-registry-key from string error: {}", error)
+                write!(f, "checksum-registry-key from string error: {error}",)
             }
-            FromStrError::BidAddr(error) => write!(f, "bid-addr-key from string error: {}", error),
-            FromStrError::Package(error) => write!(f, "package-key from string error: {}", error),
+            FromStrError::BidAddr(error) => write!(f, "bid-addr-key from string error: {error}",),
+            FromStrError::Package(error) => write!(f, "package-key from string error: {error}",),
             FromStrError::AddressableEntity(error) => {
-                write!(f, "addressable-entity-key from string error: {}", error)
+                write!(f, "addressable-entity-key from string error: {error}",)
             }
             FromStrError::ByteCode(error) => {
-                write!(f, "byte-code-key from string error: {}", error)
+                write!(f, "byte-code-key from string error: {error}",)
             }
             FromStrError::Message(error) => {
-                write!(f, "message-key from string error: {}", error)
+                write!(f, "message-key from string error: {error}",)
             }
             FromStrError::NamedKey(error) => {
-                write!(f, "named-key from string error: {}", error)
+                write!(f, "named-key from string error: {error}",)
             }
             FromStrError::BlockGlobal(error) => {
-                write!(f, "block-message-count-key form string error: {}", error)
+                write!(f, "block-message-count-key form string error: {error}",)
             }
             FromStrError::BalanceHold(error) => {
-                write!(f, "balance-hold from string error: {}", error)
+                write!(f, "balance-hold from string error: {error}",)
             }
             FromStrError::EntryPoint(error) => {
-                write!(f, "entry-point from string error: {}", error)
+                write!(f, "entry-point from string error: {error}",)
             }
             FromStrError::UnknownPrefix => write!(f, "unknown prefix for key"),
-            FromStrError::State(error) => write!(f, "state-key from string error: {}", error),
+            FromStrError::State(error) => write!(f, "state-key from string error: {error}",),
 
             FromStrError::RewardsHandling(error) => {
-                write!(f, "rewards-handling-key from string error: {}", error)
+                write!(f, "rewards-handling-key from string error: {error}")
             }
         }
     }
@@ -572,87 +568,80 @@ impl Key {
     pub fn to_formatted_string(self) -> String {
         match self {
             Key::Account(account_hash) => account_hash.to_formatted_string(),
-            Key::Hash(addr) => format!("{}{}", HASH_PREFIX, base16::encode_lower(&addr)),
+            Key::Hash(addr) => format!("{HASH_PREFIX}{}", base16::encode_lower(&addr)),
             Key::URef(uref) => uref.to_formatted_string(),
             Key::Transfer(transfer_v1_addr) => {
                 format!(
-                    "{}{}",
-                    TRANSFER_PREFIX,
+                    "{TRANSFER_PREFIX}{}",
                     base16::encode_lower(&transfer_v1_addr.value())
                 )
             }
             Key::DeployInfo(deploy_hash) => {
                 format!(
-                    "{}{}",
-                    DEPLOY_INFO_PREFIX,
+                    "{DEPLOY_INFO_PREFIX}{}",
                     base16::encode_lower(deploy_hash.as_ref())
                 )
             }
             Key::EraInfo(era_id) => {
-                format!("{}{}", ERA_INFO_PREFIX, era_id.value())
+                format!("{ERA_INFO_PREFIX}{}", era_id.value())
             }
             Key::Balance(uref_addr) => {
-                format!("{}{}", BALANCE_PREFIX, base16::encode_lower(&uref_addr))
+                format!("{BALANCE_PREFIX}{}", base16::encode_lower(&uref_addr))
             }
             Key::Bid(account_hash) => {
-                format!("{}{}", BID_PREFIX, base16::encode_lower(&account_hash))
+                format!("{BID_PREFIX}{}", base16::encode_lower(&account_hash))
             }
             Key::Withdraw(account_hash) => {
-                format!("{}{}", WITHDRAW_PREFIX, base16::encode_lower(&account_hash))
+                format!("{WITHDRAW_PREFIX}{}", base16::encode_lower(&account_hash))
             }
             Key::Dictionary(dictionary_addr) => {
                 format!(
-                    "{}{}",
-                    DICTIONARY_PREFIX,
+                    "{DICTIONARY_PREFIX}{}",
                     base16::encode_lower(&dictionary_addr)
                 )
             }
             Key::SystemEntityRegistry => {
                 format!(
-                    "{}{}",
-                    SYSTEM_ENTITY_REGISTRY_PREFIX,
+                    "{SYSTEM_ENTITY_REGISTRY_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
             Key::EraSummary => {
                 format!(
-                    "{}{}",
-                    ERA_SUMMARY_PREFIX,
+                    "{ERA_SUMMARY_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
             Key::Unbond(account_hash) => {
-                format!("{}{}", UNBOND_PREFIX, base16::encode_lower(&account_hash))
+                format!("{UNBOND_PREFIX}{}", base16::encode_lower(&account_hash))
             }
             Key::ChainspecRegistry => {
                 format!(
-                    "{}{}",
-                    CHAINSPEC_REGISTRY_PREFIX,
+                    "{CHAINSPEC_REGISTRY_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
             Key::ChecksumRegistry => {
                 format!(
-                    "{}{}",
-                    CHECKSUM_REGISTRY_PREFIX,
+                    "{CHECKSUM_REGISTRY_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
             Key::BidAddr(bid_addr) => {
-                format!("{}{}", BID_ADDR_PREFIX, bid_addr)
+                format!("{BID_ADDR_PREFIX}{bid_addr}")
             }
             Key::Message(message_addr) => message_addr.to_formatted_string(),
             Key::SmartContract(package_addr) => {
-                format!("{}{}", PACKAGE_PREFIX, base16::encode_lower(&package_addr))
+                format!("{PACKAGE_PREFIX}{}", base16::encode_lower(&package_addr))
             }
             Key::AddressableEntity(entity_addr) => {
-                format!("{}", entity_addr)
+                format!("{entity_addr}",)
             }
             Key::ByteCode(byte_code_addr) => {
-                format!("{}", byte_code_addr)
+                format!("{byte_code_addr}",)
             }
             Key::NamedKey(named_key) => {
-                format!("{}", named_key)
+                format!("{named_key}",)
             }
             Key::BlockGlobal(addr) => {
                 let prefix = match addr {
@@ -662,25 +651,23 @@ impl Key {
                     BlockGlobalAddr::AddressableEntity => BLOCK_GLOBAL_ADDRESSABLE_ENTITY_PREFIX,
                 };
                 format!(
-                    "{}{}",
-                    prefix,
+                    "{prefix}{}",
                     base16::encode_lower(&BLOCK_GLOBAL_PADDING_BYTES)
                 )
             }
             Key::BalanceHold(balance_hold_addr) => {
                 let tail = BalanceHoldAddr::to_formatted_string(&balance_hold_addr);
-                format!("{}{}", BALANCE_HOLD_PREFIX, tail)
+                format!("{BALANCE_HOLD_PREFIX}{tail}")
             }
             Key::State(entity_addr) => {
-                format!("{}{}", STATE_PREFIX, entity_addr)
+                format!("{STATE_PREFIX}{entity_addr}")
             }
             Key::EntryPoint(entry_point_addr) => {
-                format!("{}", entry_point_addr)
+                format!("{entry_point_addr}",)
             }
             Key::RewardsHandling => {
                 format!(
-                    "{}{}",
-                    REWARDS_HANDLING_PREFIX,
+                    "{REWARDS_HANDLING_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
@@ -767,6 +754,12 @@ impl Key {
                 .map_err(|err| FromStrError::BidAddr(err.to_string()))?;
             let tag = BidAddrTag::try_from_u8(tag_bytes[0])
                 .ok_or_else(|| FromStrError::BidAddr("failed to parse bid addr tag".to_string()))?;
+            if bytes.len() < BidAddr::VALIDATOR_BID_ADDR_LENGTH {
+                return Err(FromStrError::BidAddr(format!(
+                    "bytes should be at least {} long",
+                    BidAddr::VALIDATOR_BID_ADDR_LENGTH
+                )));
+            }
             let validator_bytes = <[u8; ACCOUNT_HASH_LENGTH]>::try_from(
                 bytes[1..BidAddr::VALIDATOR_BID_ADDR_LENGTH].as_ref(),
             )
@@ -1403,23 +1396,23 @@ impl Key {
 impl Display for Key {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            Key::Account(account_hash) => write!(f, "Key::Account({})", account_hash),
+            Key::Account(account_hash) => write!(f, "Key::Account({account_hash})",),
             Key::Hash(addr) => write!(f, "Key::Hash({})", base16::encode_lower(&addr)),
-            Key::URef(uref) => write!(f, "Key::{}", uref), /* Display impl for URef will append */
+            Key::URef(uref) => write!(f, "Key::{uref}"), /* Display impl for URef will append */
             Key::Transfer(transfer_v1_addr) => {
-                write!(f, "Key::Transfer({})", transfer_v1_addr)
+                write!(f, "Key::Transfer({transfer_v1_addr})",)
             }
             Key::DeployInfo(addr) => write!(
                 f,
                 "Key::DeployInfo({})",
                 base16::encode_lower(addr.as_ref())
             ),
-            Key::EraInfo(era_id) => write!(f, "Key::EraInfo({})", era_id),
+            Key::EraInfo(era_id) => write!(f, "Key::EraInfo({era_id})",),
             Key::Balance(uref_addr) => {
                 write!(f, "Key::Balance({})", base16::encode_lower(uref_addr))
             }
-            Key::Bid(account_hash) => write!(f, "Key::Bid({})", account_hash),
-            Key::Withdraw(account_hash) => write!(f, "Key::Withdraw({})", account_hash),
+            Key::Bid(account_hash) => write!(f, "Key::Bid({account_hash})",),
+            Key::Withdraw(account_hash) => write!(f, "Key::Withdraw({account_hash})",),
             Key::Dictionary(addr) => {
                 write!(f, "Key::Dictionary({})", base16::encode_lower(addr))
             }
@@ -1433,7 +1426,7 @@ impl Display for Key {
                 "Key::EraSummary({})",
                 base16::encode_lower(&PADDING_BYTES),
             ),
-            Key::Unbond(account_hash) => write!(f, "Key::Unbond({})", account_hash),
+            Key::Unbond(account_hash) => write!(f, "Key::Unbond({account_hash})",),
             Key::ChainspecRegistry => write!(
                 f,
                 "Key::ChainspecRegistry({})",
@@ -1446,9 +1439,9 @@ impl Display for Key {
                     base16::encode_lower(&PADDING_BYTES)
                 )
             }
-            Key::BidAddr(bid_addr) => write!(f, "Key::BidAddr({})", bid_addr),
+            Key::BidAddr(bid_addr) => write!(f, "Key::BidAddr({bid_addr})",),
             Key::Message(message_addr) => {
-                write!(f, "Key::Message({})", message_addr)
+                write!(f, "Key::Message({message_addr})",)
             }
             Key::SmartContract(package_addr) => {
                 write!(f, "Key::Package({})", base16::encode_lower(package_addr))
@@ -1460,27 +1453,26 @@ impl Display for Key {
                 base16::encode_lower(&entity_addr.value())
             ),
             Key::ByteCode(byte_code_addr) => {
-                write!(f, "Key::ByteCode({})", byte_code_addr)
+                write!(f, "Key::ByteCode({byte_code_addr})",)
             }
             Key::NamedKey(named_key_addr) => {
-                write!(f, "Key::NamedKey({})", named_key_addr)
+                write!(f, "Key::NamedKey({named_key_addr})",)
             }
             Key::BlockGlobal(addr) => {
                 write!(
                     f,
-                    "Key::BlockGlobal({}-{})",
-                    addr,
+                    "Key::BlockGlobal({addr}-{})",
                     base16::encode_lower(&BLOCK_GLOBAL_PADDING_BYTES)
                 )
             }
             Key::BalanceHold(balance_hold_addr) => {
-                write!(f, "Key::BalanceHold({})", balance_hold_addr)
+                write!(f, "Key::BalanceHold({balance_hold_addr})")
             }
             Key::EntryPoint(entry_point_addr) => {
-                write!(f, "Key::EntryPointAddr({})", entry_point_addr)
+                write!(f, "Key::EntryPointAddr({entry_point_addr})")
             }
             Key::State(entity_addr) => {
-                write!(f, "Key::State({})", entity_addr)
+                write!(f, "Key::State({entity_addr})")
             }
             Key::RewardsHandling => write!(
                 f,
@@ -1493,7 +1485,7 @@ impl Display for Key {
 
 impl Debug for Key {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -2669,6 +2661,21 @@ mod tests {
             "{}",
             bid_addr_err
         );
+    }
+
+    #[test]
+    fn should_not_panic_on_short_bid_addr_string() {
+        // Regression test: a bid-addr- formatted string with a non-empty but too-short payload
+        // used to panic on a slice index out of range instead of returning a parse error.
+        for hex in ["00", "0000", "01ab"] {
+            let string = format!("{}{}", BID_ADDR_PREFIX, hex);
+            let error = Key::from_formatted_str(&string).unwrap_err().to_string();
+            assert!(
+                error.starts_with("bid-addr-key from string error: "),
+                "{}",
+                error
+            );
+        }
     }
 
     #[test]

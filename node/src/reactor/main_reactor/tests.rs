@@ -1,15 +1,17 @@
 mod auction;
 mod binary_port;
-mod configs_override;
+pub(crate) mod configs_override;
 mod consensus_rules;
-mod fixture;
+pub(crate) mod fixture;
 mod gas_price;
-mod initial_stakes;
+pub(crate) mod initial_stakes;
+mod message_injection_scenario;
+mod message_injection_tests;
 mod network_general;
 mod rejoining_node;
 mod rewards;
 mod switch_blocks;
-mod transaction_scenario;
+pub(crate) mod transaction_scenario;
 mod transactions;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
