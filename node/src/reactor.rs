@@ -53,7 +53,7 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 use once_cell::sync::Lazy;
 use prometheus::{self, Histogram, HistogramOpts, IntCounter, IntGauge, Registry};
-use quanta::{Clock, IntoNanoseconds};
+use quanta::Clock;
 use serde::Serialize;
 use signal_hook::consts::signal::{SIGINT, SIGQUIT, SIGTERM};
 use stats_alloc::{Stats, INSTRUMENTED_SYSTEM};
@@ -612,7 +612,7 @@ where
         }
 
         // Dispatch the event, then execute the resulting effect.
-        let start = self.clock.start();
+        let start = self.clock.raw();
 
         let (effects, maybe_exit_code, queue_kind) = if event.is_control() {
             // We've received a control event, which will _not_ be handled by the reactor.
@@ -706,16 +706,16 @@ where
             )
         };
 
-        let end = self.clock.end();
+        let end = self.clock.raw();
 
         // Warn if processing took a long time, record to histogram.
         let delta = self.clock.delta(start, end);
         if delta > *DISPATCH_EVENT_THRESHOLD {
-            warn!(%event_desc, ns = delta.into_nanos(), "event took very long to dispatch");
+            warn!(%event_desc, ns = delta.as_nanos() as u64, "event took very long to dispatch");
         }
         self.metrics
             .event_dispatch_duration
-            .observe(delta.into_nanos() as f64);
+            .observe(delta.as_nanos() as f64);
 
         // Run effects, with the current event ID as the ancestor for resulting set of events.
         process_effects(

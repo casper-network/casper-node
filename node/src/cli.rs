@@ -3,9 +3,12 @@
 //! Most configuration is done via config files (see [`config`](../config/index.html) for details).
 
 pub mod arglang;
+mod config_ext_args;
 
 use std::{
     alloc::System,
+    env,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     str::FromStr,
@@ -13,10 +16,10 @@ use std::{
 };
 
 use anyhow::{self, bail, Context};
+use clap::{error::ErrorKind, CommandFactory, Parser};
 use prometheus::Registry;
 use regex::Regex;
 use stats_alloc::{StatsAlloc, INSTRUMENTED_SYSTEM};
-use structopt::StructOpt;
 use toml::{value::Table, Value};
 use tracing::{error, info};
 
@@ -39,9 +42,12 @@ use crate::{
 #[global_allocator]
 static ALLOC: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
+/// Environment variable holding configuration overrides, separated by `;`.
+const CONFIG_EXT_ENV_VAR: &str = "NODE_CONFIG";
+
 // Note: The docstring on `Cli` is the help shown when calling the binary with `--help`.
-#[derive(Debug, StructOpt)]
-#[structopt(version = crate::VERSION_STRING_COLOR.as_str())]
+#[derive(Debug, Parser)]
+#[command(version = crate::VERSION_STRING_COLOR.as_str())]
 #[allow(rustdoc::invalid_html_tags)]
 /// Casper blockchain node.
 pub enum Cli {
@@ -49,38 +55,37 @@ pub enum Cli {
     ///
     /// Loads the configuration values from the given configuration file or uses defaults if not
     /// given, then runs the reactor.
-    #[structopt(alias = "validator")]
+    #[command(alias = "validator")]
     Standard {
         /// Path to configuration file.
         config: PathBuf,
 
-        #[structopt(
-            short = "C",
-            long,
-            env = "NODE_CONFIG",
-            use_delimiter(true),
-            value_delimiter(";")
-        )]
+        // `Cli::parse_args` normalizes these arguments and appends the overrides from the
+        // environment, so clap's `env` support isn't used here.
+        #[arg(short = 'C', long, value_delimiter = ';')]
         /// Overrides and extensions for configuration file entries in the form
         /// <SECTION>.<KEY>=<VALUE>.  For example, '-C=node.chainspec_config_path=chainspec.toml'
+        ///
+        /// Overrides can also be given in the NODE_CONFIG environment variable, separated by ';'.
+        /// They are applied after the ones given on the command line.
         config_ext: Vec<ConfigExt>,
     },
     /// Migrate modified values from the old config as required after an upgrade.
     MigrateConfig {
         /// Path to configuration file of previous version of node.
-        #[structopt(long)]
+        #[arg(long)]
         old_config: PathBuf,
         /// Path to configuration file of this version of node.
-        #[structopt(long)]
+        #[arg(long)]
         new_config: PathBuf,
     },
     /// Migrate any stored data as required after an upgrade.
     MigrateData {
         /// Path to configuration file of previous version of node.
-        #[structopt(long)]
+        #[arg(long)]
         old_config: PathBuf,
         /// Path to configuration file of this version of node.
-        #[structopt(long)]
+        #[arg(long)]
         new_config: PathBuf,
     },
     /// Verify that a given config file can be parsed.
@@ -90,7 +95,7 @@ pub enum Cli {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 /// Command line extension to be applied to TOML-based config file values.
 pub struct ConfigExt {
     section: String,
@@ -151,7 +156,50 @@ impl FromStr for ConfigExt {
     }
 }
 
+/// Appends the overrides from the `NODE_CONFIG` environment variable, if set, after the ones given
+/// on the command line.
+fn append_env_config_ext(
+    config_ext: &mut Vec<ConfigExt>,
+    env_value: Option<&OsStr>,
+) -> anyhow::Result<()> {
+    let Some(env_value) = env_value else {
+        return Ok(());
+    };
+    let env_value = env_value
+        .to_str()
+        .with_context(|| format!("{} is not valid UTF-8", CONFIG_EXT_ENV_VAR))?;
+    for entry in config_ext_args::split_entries(env_value) {
+        let item = entry
+            .parse()
+            .with_context(|| format!("invalid entry '{}' in {}", entry, CONFIG_EXT_ENV_VAR))?;
+        config_ext.push(item);
+    }
+    Ok(())
+}
+
 impl Cli {
+    /// Parses the command line and the `NODE_CONFIG` environment variable, exiting on errors.
+    ///
+    /// Use this rather than `Cli::parse`: it applies the `-C` rules described in `config_ext_args`,
+    /// and appends the overrides from `NODE_CONFIG` after those from the command line.
+    pub fn parse_args() -> Self {
+        Self::try_parse_args(env::args_os(), env::var_os(CONFIG_EXT_ENV_VAR))
+            .unwrap_or_else(|error| error.exit())
+    }
+
+    fn try_parse_args<I>(args: I, env_config_ext: Option<OsString>) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
+        let mut cli = Self::try_parse_from(config_ext_args::normalize(args))?;
+        if let Cli::Standard { config_ext, .. } = &mut cli {
+            append_env_config_ext(config_ext, env_config_ext.as_deref()).map_err(|error| {
+                Self::command().error(ErrorKind::ValueValidation, format!("{:#}", error))
+            })?;
+        }
+        Ok(cli)
+    }
+
     /// Executes selected CLI command.
     pub async fn run(self) -> anyhow::Result<i32> {
         match self {
@@ -307,5 +355,168 @@ impl Cli {
         logging::init_with_config(&main_config.logging)?;
 
         Ok(WithDir::new(root, main_config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str], env_config_ext: Option<&str>) -> Result<Cli, clap::Error> {
+        Cli::try_parse_args(
+            args.iter().map(OsString::from),
+            env_config_ext.map(OsString::from),
+        )
+    }
+
+    /// Returns the config path and the overrides as `section.key=value` strings.
+    fn parse_standard(args: &[&str], env_config_ext: Option<&str>) -> (PathBuf, Vec<String>) {
+        match parse(args, env_config_ext).expect("should parse") {
+            Cli::Standard { config, config_ext } => (
+                config,
+                config_ext
+                    .iter()
+                    .map(|ext| format!("{}.{}={}", ext.section, ext.key, ext.value))
+                    .collect(),
+            ),
+            other => panic!("expected standard mode, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn should_parse_config_overrides() {
+        let (config, overrides) = parse_standard(
+            &[
+                "casper-node",
+                "validator",
+                "config.toml",
+                "-C",
+                "a.b=1;c.d=x",
+                "--config-ext=e.f=[1, 2]",
+            ],
+            None,
+        );
+        assert_eq!(config, PathBuf::from("config.toml"));
+        assert_eq!(overrides, ["a.b=1", "c.d=x", "e.f=[1, 2]"]);
+    }
+
+    #[test]
+    fn should_take_multiple_values_per_option() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["config.toml", "-C", "a.b=1", "c.d=2"],
+                &["a.b=1", "c.d=2"],
+            ),
+            (&["-C", "a.b=1;c.d=2", "config.toml"], &["a.b=1", "c.d=2"]),
+            (
+                &["-C", "a.b=1", "c.d=2;e.f=3", "config.toml"],
+                &["a.b=1", "c.d=2", "e.f=3"],
+            ),
+            (&["-C", "a.b=1;", "config.toml"], &["a.b=1"]),
+            (&["-C=a.b=1", "config.toml"], &["a.b=1"]),
+            (&["--config-ext=a.b=1", "config.toml"], &["a.b=1"]),
+            (
+                &["-C", "a.b=1", "-C", "c.d=2", "--", "config.toml"],
+                &["a.b=1", "c.d=2"],
+            ),
+            (&["config.toml", "-Ca.b=1;", "c.d=2"], &["a.b=1", "c.d=2"]),
+            (&["config.toml", "-C"], &[]),
+        ];
+        for (args, expected) in cases {
+            let args: Vec<_> = ["casper-node", "validator"]
+                .iter()
+                .chain(*args)
+                .copied()
+                .collect();
+            let (config, overrides) = parse_standard(&args, None);
+            assert_eq!(config, PathBuf::from("config.toml"), "{:?}", args);
+            assert_eq!(overrides, *expected, "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn should_reject_invalid_overrides() {
+        // The option consumes the config path, so it is missing.
+        assert!(parse(
+            &["casper-node", "validator", "-C", "a.b=1", "config.toml"],
+            None
+        )
+        .is_err());
+        // Only one value can follow the `=` form.
+        assert!(parse(
+            &[
+                "casper-node",
+                "validator",
+                "config.toml",
+                "-C=a.b=1",
+                "c.d=2"
+            ],
+            None
+        )
+        .is_err());
+        assert!(parse(
+            &["casper-node", "validator", "config.toml", "-C", "bad"],
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn should_apply_environment_overrides_after_command_line_ones() {
+        let args = ["casper-node", "validator", "config.toml", "-C", "a.b=1"];
+        let (_, overrides) = parse_standard(&args, Some("x.y=9;a.b=7"));
+        assert_eq!(overrides, ["a.b=1", "x.y=9", "a.b=7"]);
+
+        let (_, overrides) = parse_standard(&args[..3], Some("x.y=9;"));
+        assert_eq!(overrides, ["x.y=9"]);
+
+        let (_, overrides) = parse_standard(&args, Some(""));
+        assert_eq!(overrides, ["a.b=1"]);
+
+        assert!(parse(&args, Some("bad")).is_err());
+    }
+
+    #[test]
+    fn should_not_touch_other_subcommands() {
+        let args: Vec<OsString> = ["casper-node", "validate-config", "-C", "a.b=1;c.d=2"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(config_ext_args::normalize(args.clone()), args);
+
+        // `NODE_CONFIG` only applies to the standard subcommand.
+        let cli = parse(
+            &["casper-node", "validate-config", "config.toml"],
+            Some("bad"),
+        )
+        .expect("should parse");
+        assert!(
+            matches!(cli, Cli::ValidateConfig { config } if config == Path::new("config.toml"))
+        );
+    }
+
+    #[test]
+    fn should_parse_migration_subcommands() {
+        let cli = Cli::try_parse_from([
+            "casper-node",
+            "migrate-config",
+            "--old-config",
+            "old.toml",
+            "--new-config",
+            "new.toml",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli,
+            Cli::MigrateConfig { old_config, new_config }
+                if old_config == Path::new("old.toml") && new_config == Path::new("new.toml")
+        ));
+
+        assert!(Cli::try_parse_from(["casper-node", "migrate-data", "--old-config", "a"]).is_err());
     }
 }

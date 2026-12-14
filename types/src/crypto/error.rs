@@ -77,6 +77,12 @@ impl From<SignatureError> for Error {
     }
 }
 
+impl From<k256::ecdsa::Error> for Error {
+    fn from(_error: k256::ecdsa::Error) -> Self {
+        Error::SignatureError
+    }
+}
+
 #[cfg(any(feature = "std", feature = "testing", test))]
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {

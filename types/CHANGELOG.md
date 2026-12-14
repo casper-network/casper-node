@@ -18,6 +18,14 @@ All notable changes to this project will be documented in this file. The format 
   - new variant `EntryPointCalled`
   - new variant `Ret`
 
+### Changed
+
+- Upgraded `ed25519-dalek` to 3.0 (with `curve25519-dalek` 5.1): `PublicKey::Ed25519`, `SecretKey::Ed25519` and `Signature::Ed25519` now hold `ed25519-dalek` 3 types.
+
+### Security
+
+- Fixed RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend miscomputing scalar multiplications) by the `ed25519-dalek` upgrade.
+
 
 ## casper-types 7.0.0
 

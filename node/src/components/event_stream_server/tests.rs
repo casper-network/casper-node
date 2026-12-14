@@ -13,9 +13,8 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use futures::{join, StreamExt};
-use http::StatusCode;
 use pretty_assertions::assert_eq;
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use schemars::schema_for;
 use tempfile::TempDir;
 use tokio::{
@@ -809,18 +808,13 @@ async fn lagging_clients_should_be_disconnected() {
     let result_slow = subscribe_slow(&url, barrier, "client 1").await;
     fixture.stop_server().await;
 
-    // Ensure both slow clients' streams terminated with an `UnexpectedEof` error.
+    // Ensure both slow clients' streams terminated with an `UnexpectedEof` error.  The `io::Error`
+    // is wrapped by the HTTP client's own error types, so search the whole chain of sources.
     let check_error = |result: Result<(), reqwest::Error>| {
-        let kind = result
-            .unwrap_err()
-            .source()
-            .expect("reqwest::Error should have source")
-            .downcast_ref::<hyper::Error>()
-            .expect("reqwest::Error's source should be a hyper::Error")
-            .source()
-            .expect("hyper::Error should have source")
-            .downcast_ref::<io::Error>()
-            .expect("hyper::Error's source should be a std::io::Error")
+        let error = result.unwrap_err();
+        let kind = iter::successors(error.source(), |&source| source.source())
+            .find_map(|source| source.downcast_ref::<io::Error>())
+            .expect("reqwest::Error should have a std::io::Error source")
             .kind();
         assert!(matches!(kind, io::ErrorKind::UnexpectedEof));
     };

@@ -3,8 +3,8 @@ use std::{
     str::FromStr,
 };
 
+use clap::{Parser, Subcommand};
 use serde::Serialize;
-use structopt::StructOpt;
 use thiserror::Error;
 
 use super::StopAtSpec;
@@ -19,7 +19,7 @@ pub(super) enum Error {
     ShlexFailure,
     /// Not a valid command input.
     #[error(transparent)]
-    Invalid(#[from] structopt::clap::Error),
+    Invalid(#[from] clap::Error),
 }
 
 /// Output format information is sent back to the client it.
@@ -60,7 +60,7 @@ impl FromStr for OutputFormat {
 }
 
 /// Action to perform.
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Subcommand)]
 pub(super) enum Action {
     /// Retrieve the active diagnostics port session information.
     Session,
@@ -68,11 +68,11 @@ pub(super) enum Action {
     Set {
         /// Whether or not to omit command confirmation after every command sent. Defaults to off,
         /// meaning commands WILL send confirmations.
-        #[structopt(short, long)]
+        #[arg(short, long)]
         quiet: Option<bool>,
         /// Output format for any type of response, one of `interactive`, `json` or `bincode`.
         /// Defaults to `interactive`.
-        #[structopt(short, long)]
+        #[arg(short, long)]
         output: Option<OutputFormat>,
     },
     /// Show the current log filter configuration.
@@ -100,10 +100,10 @@ pub(super) enum Action {
         /// `block:next`."
         ///
         /// Returns the previously set stopping point, if any.
-        #[structopt(short, long, default_value)]
+        #[arg(short, long, default_value_t)]
         at: StopAtSpec,
         /// Ignore all further options to stop and clear any currently scheduled stops.
-        #[structopt(short, long)]
+        #[arg(short, long)]
         clear: bool,
     },
     /// Activate or clear a failpoint.
@@ -136,9 +136,9 @@ pub(super) enum Action {
 }
 
 /// A command to be performed on the node's diagnostic port.
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Parser)]
 pub(super) struct Command {
-    #[structopt(subcommand)]
+    #[command(subcommand)]
     pub(super) action: Action,
 }
 
@@ -147,13 +147,23 @@ impl Command {
     pub(super) fn from_line(line: &str) -> Result<Self, Error> {
         let mut parts = vec!["casper-diagnostics-port".to_owned()];
         parts.extend(shlex::split(line).ok_or(Error::ShlexFailure)?);
-        Ok(Self::from_iter_safe(parts)?)
+        Ok(Self::try_parse_from(parts)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::components::diagnostics_port::command::{Action, Command};
+    use clap::CommandFactory;
+
+    use crate::components::diagnostics_port::{
+        command::{Action, Command, OutputFormat},
+        StopAtSpec,
+    };
+
+    #[test]
+    fn command_definition_is_valid() {
+        Command::command().debug_assert();
+    }
 
     #[test]
     fn can_parse_simple_commands() {
@@ -162,5 +172,52 @@ mod tests {
 
         let cmd = Command::from_line("dump-queues").expect("command parsing failed");
         assert!(matches!(cmd.action, Action::DumpQueues));
+    }
+
+    #[test]
+    fn can_parse_commands_with_options() {
+        let cmd = Command::from_line("set -q true --output json").expect("command parsing failed");
+        assert!(matches!(
+            cmd.action,
+            Action::Set {
+                quiet: Some(true),
+                output: Some(OutputFormat::Json)
+            }
+        ));
+
+        let cmd = Command::from_line("set").expect("command parsing failed");
+        assert!(matches!(
+            cmd.action,
+            Action::Set {
+                quiet: None,
+                output: None
+            }
+        ));
+
+        let cmd = Command::from_line("stop").expect("command parsing failed");
+        assert!(matches!(
+            cmd.action,
+            Action::Stop {
+                at: StopAtSpec::NextBlock,
+                clear: false
+            }
+        ));
+
+        let cmd = Command::from_line("stop --at block:123 -c").expect("command parsing failed");
+        assert!(matches!(
+            cmd.action,
+            Action::Stop {
+                at: StopAtSpec::BlockHeight(123),
+                clear: true
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_commands() {
+        assert!(Command::from_line("no-such-command").is_err());
+        assert!(Command::from_line("set -q").is_err());
+        assert!(Command::from_line("set --output yaml").is_err());
+        assert!(Command::from_line("stop --at sometime").is_err());
     }
 }

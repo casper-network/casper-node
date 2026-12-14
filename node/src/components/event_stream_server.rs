@@ -33,7 +33,7 @@ use tokio::sync::{
     oneshot,
 };
 use tracing::{error, info, warn};
-use warp::Filter;
+use warp::{Filter, Reply};
 
 use casper_types::{InitiatorAddr, ProtocolVersion};
 
@@ -128,74 +128,37 @@ impl EventStreamServer {
 
         let (sse_data_sender, sse_data_receiver) = mpsc::unbounded_channel();
 
-        let listening_address = match self.config.cors_origin.as_str() {
-            "" => {
-                let (listening_address, server_with_shutdown) = warp::serve(sse_filter)
-                    .try_bind_with_graceful_shutdown(required_address, async {
-                        shutdown_receiver.await.ok();
-                    })
-                    .map_err(|error| ListeningError::Listen {
-                        address: required_address,
-                        error: Box::new(error),
-                    })?;
-
-                tokio::spawn(http_server::run(
-                    self.config.clone(),
-                    self.api_version,
-                    server_with_shutdown,
-                    server_shutdown_sender,
-                    sse_data_receiver,
-                    event_broadcaster,
-                    new_subscriber_info_receiver,
-                ));
-                listening_address
-            }
-            "*" => {
-                let (listening_address, server_with_shutdown) =
-                    warp::serve(sse_filter.with(warp::cors().allow_any_origin()))
-                        .try_bind_with_graceful_shutdown(required_address, async {
-                            shutdown_receiver.await.ok();
-                        })
-                        .map_err(|error| ListeningError::Listen {
-                            address: required_address,
-                            error: Box::new(error),
-                        })?;
-
-                tokio::spawn(http_server::run(
-                    self.config.clone(),
-                    self.api_version,
-                    server_with_shutdown,
-                    server_shutdown_sender,
-                    sse_data_receiver,
-                    event_broadcaster,
-                    new_subscriber_info_receiver,
-                ));
-                listening_address
-            }
-            _ => {
-                let (listening_address, server_with_shutdown) = warp::serve(
-                    sse_filter.with(warp::cors().allow_origin(self.config.cors_origin.as_str())),
-                )
-                .try_bind_with_graceful_shutdown(required_address, async {
-                    shutdown_receiver.await.ok();
-                })
-                .map_err(|error| ListeningError::Listen {
-                    address: required_address,
-                    error: Box::new(error),
-                })?;
-
-                tokio::spawn(http_server::run(
-                    self.config.clone(),
-                    self.api_version,
-                    server_with_shutdown,
-                    server_shutdown_sender,
-                    sse_data_receiver,
-                    event_broadcaster,
-                    new_subscriber_info_receiver,
-                ));
-                listening_address
-            }
+        let sse_filter = match self.config.cors_origin.as_str() {
+            "" => sse_filter,
+            "*" => sse_filter
+                .with(warp::cors().allow_any_origin())
+                .map(Reply::into_response)
+                .boxed(),
+            origin => sse_filter
+                .with(warp::cors().allow_origin(origin))
+                .map(Reply::into_response)
+                .boxed(),
         };
+
+        let listen_error = |error| ListeningError::Listen {
+            address: required_address,
+            error: Box::new(error),
+        };
+        let listener = utils::http_server::bind(required_address).map_err(listen_error)?;
+        let listening_address = listener.local_addr().map_err(listen_error)?;
+        let server_with_shutdown = utils::http_server::serve(listener, sse_filter, None, async {
+            shutdown_receiver.await.ok();
+        });
+
+        tokio::spawn(http_server::run(
+            self.config.clone(),
+            self.api_version,
+            server_with_shutdown,
+            server_shutdown_sender,
+            sse_data_receiver,
+            event_broadcaster,
+            new_subscriber_info_receiver,
+        ));
 
         info!(address=%listening_address, "started event stream server");
 

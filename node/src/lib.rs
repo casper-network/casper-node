@@ -44,7 +44,7 @@ use std::{
     sync::{atomic::AtomicUsize, Arc},
 };
 
-use ansi_term::Color::Red;
+use nu_ansi_term::Color::Red;
 use once_cell::sync::Lazy;
 #[cfg(not(test))]
 use rand::SeedableRng;
