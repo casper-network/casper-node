@@ -123,9 +123,11 @@ pattern visits every height in its window before repeating. BLOCKHASH retains
 its 256-block window; EIP-2935 retains its 8191-block window. A count of 8191
 means 8191 requests, which may revisit heights for BLOCKHASH.
 
-Native EIP-2935 calls are metered at 2,225 gas per lookup, about 2,600 gas per
-request in this harness, so 8191 requests no longer fit in one call. EIP-2935
-executor and batch cases therefore stop at 1024 requests per call. That fits
+Native EIP-2935 calls are metered at 2,225 gas for a lookup of a height the
+transaction has not looked up yet and 225 for a repeat, so `hot` requests are
+cheaper than `spread` ones. A `spread` request costs about 2,600 gas in this
+harness, so 8191 of them no longer fit in one call. EIP-2935 executor and batch
+cases therefore stop at 1024 requests per call. That fits
 both the 16,777,216-gas transaction cap and the 3.75M gas each call gets in an
 eight-call batch. The storage, cache, and concurrent-reader groups do not run
 EVM calls and keep the 8191 count.

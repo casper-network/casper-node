@@ -36,9 +36,10 @@ const HEIGHT: u64 = eip2935::HISTORY_BUFFER_LENGTH + 1;
 const BLOCK_GAS: u64 = 30_000_000;
 const SENDER: evm::Address = evm::Address::new([0x31; 20]);
 const LOOKUP_COUNTS: [usize; 3] = [1, 256, eip2935::HISTORY_BUFFER_LENGTH as usize];
-/// Native EIP-2935 lookups cost 2,225 gas each, about 2,600 per loop iteration here, so 8191
-/// lookups no longer fit in one transaction. 1024 lookups use about 2.7M gas, inside the 3.75M
-/// each transaction of the eight-transaction batch gets.
+/// A native EIP-2935 lookup of a height the transaction has not looked up yet costs 2,225 gas,
+/// about 2,600 per loop iteration here, so 8191 distinct lookups no longer fit in one
+/// transaction. Repeats cost 225. 1024 distinct lookups use about 2.7M gas, inside the 3.75M each
+/// transaction of the eight-transaction batch gets.
 const EIP2935_LOOKUP_COUNTS: [usize; 3] = [1, 256, 1024];
 const READER_COUNTS: [usize; 3] = [1, 4, 16];
 const TRANSACTION_COUNTS: [usize; 2] = [1, 8];

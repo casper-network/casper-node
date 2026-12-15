@@ -2,7 +2,8 @@
 //!
 //! Casper's precompile provider serves `CALL` and `STATICCALL` into these predeploys natively.
 //! `DELEGATECALL` and `CALLCODE` run the installed bytecode instead. Both routes must charge the
-//! same gas for the same request: the bytecode's cost, with its one `SLOAD` priced cold.
+//! same gas for the same request: the bytecode's cost, with its one `SLOAD` priced warm or cold
+//! as EIP-2929 prices any `SLOAD`.
 use super::*;
 
 /// Gas budget large enough for every request in this module.
@@ -17,12 +18,13 @@ fn empty_address() -> evm::Address {
 }
 
 /// Probe runtime: forwards `calldata[64..]` to the address in `calldata[32..64]` with
-/// `call_opcode` and a gas budget of `calldata[..32]`.
+/// `call_opcode` and a gas budget of `calldata[..32]`. With `warm_up`, it first makes the same
+/// call, unmeasured and with all available gas.
 ///
 /// Returns the first returned word, the gas consumed around the call, and the success flag.
 /// Memory is expanded before the measurement so the call itself expands nothing.
-fn probe_runtime(call_opcode: u8) -> Vec<u8> {
-    vec![
+fn probe_runtime(call_opcode: u8, warm_up: bool) -> Vec<u8> {
+    let mut code = vec![
         opcode::PUSH0,
         opcode::PUSH2,
         0x02,
@@ -37,7 +39,26 @@ fn probe_runtime(call_opcode: u8) -> Vec<u8> {
         64,
         opcode::PUSH0,
         opcode::CALLDATACOPY, // memory[..len] = calldata[64..]
-        opcode::GAS,          // [len, gas_before]
+    ];
+    if warm_up {
+        code.extend([
+            opcode::PUSH1,
+            32, // return size
+            opcode::PUSH2,
+            0x01,
+            0x80,          // return offset
+            opcode::DUP3,  // argument size
+            opcode::PUSH0, // argument offset
+            opcode::PUSH1,
+            32,
+            opcode::CALLDATALOAD, // target
+            opcode::GAS,
+            call_opcode,
+            opcode::POP, // [len]
+        ]);
+    }
+    code.extend([
+        opcode::GAS, // [len, gas_before]
         opcode::PUSH1,
         32, // return size
         opcode::PUSH2,
@@ -69,7 +90,8 @@ fn probe_runtime(call_opcode: u8) -> Vec<u8> {
         0x01,
         0x80,
         opcode::RETURN,
-    ]
+    ]);
+    code
 }
 
 struct Probed {
@@ -84,13 +106,18 @@ fn probe(
     data_access_layer: &DataAccessLayer<LmdbGlobalState>,
     state: &TrackingCopy<LmdbGlobalStateView>,
     call_opcode: u8,
+    warm_up: bool,
     target: evm::Address,
     budget: u64,
     block_number: u64,
     input: &[u8],
 ) -> Probed {
     let mut view = state.fork();
-    seed_evm_code(&mut view, probe_address(), probe_runtime(call_opcode));
+    seed_evm_code(
+        &mut view,
+        probe_address(),
+        probe_runtime(call_opcode, warm_up),
+    );
     let calldata = [&word(budget)[..], &address_word(target)[..], input].concat();
     let mut request = call_request(
         evm::Address::ZERO,
@@ -140,9 +167,36 @@ struct Case {
     output: Option<Vec<u8>>,
 }
 
+fn block_hash_case(
+    name: &'static str,
+    block_number: u64,
+    input: &[u8],
+    cost: u64,
+    output: Option<Vec<u8>>,
+) -> Case {
+    Case {
+        name,
+        block_number,
+        input: input.to_vec(),
+        cost,
+        output,
+    }
+}
+
+fn beacon_roots_case(name: &'static str, input: &[u8], cost: u64) -> Case {
+    Case {
+        name,
+        block_number: 2,
+        input: input.to_vec(),
+        cost,
+        output: None,
+    }
+}
+
 /// Checks that the native route and the installed bytecode charge `case.cost` and burn the
-/// whole budget when given one gas less.
-fn assert_charges(target: evm::Address, cases: &[Case]) {
+/// whole budget when given one gas less. With `warm_up`, each measured call follows the same
+/// call in the same transaction.
+fn assert_charges(target: evm::Address, warm_up: bool, cases: &[Case]) {
     let executor = executor(EvmSpec::Osaka);
     let (state, data_access_layer, _tempdir) = system_contract_state();
     // DELEGATECALL runs the installed bytecode; STATICCALL is served natively.
@@ -156,6 +210,7 @@ fn assert_charges(target: evm::Address, cases: &[Case]) {
                 &data_access_layer,
                 &state,
                 call_opcode,
+                warm_up,
                 target,
                 budget,
                 block_number,
@@ -197,15 +252,10 @@ fn eip2935_direct_calls_charge_the_installed_bytecode_cost() {
     above_u64[0] = 1;
     // Dispatch and length check 42, revert tail 5, window checks 32 and 27, then
     // PUSH2 3 + SWAP1 3 + MOD 5 + cold SLOAD 2,100 + PUSH0 2 + MSTORE 6 + PUSH1 3 + PUSH0 2.
-    let case = |name, block_number, input: &[u8], cost, output| Case {
-        name,
-        block_number,
-        input: input.to_vec(),
-        cost,
-        output,
-    };
+    let case = block_hash_case;
     assert_charges(
         eip2935::BLOCK_HASH_HISTORY_ADDRESS,
+        false,
         &[
             case(
                 "stored header",
@@ -237,16 +287,12 @@ fn eip2935_direct_calls_charge_the_installed_bytecode_cost() {
 fn eip4788_direct_calls_revert_at_the_installed_bytecode_cost() {
     // Casper never writes the ring buffer, so the bytecode reverts for every request:
     // dispatch and length check 42, then revert 4; or the zero-timestamp check 25 and revert 5;
-    // or the timestamp check with one cold SLOAD 2,133 and revert 4.
-    let case = |name, input: &[u8], cost| Case {
-        name,
-        block_number: 2,
-        input: input.to_vec(),
-        cost,
-        output: None,
-    };
+    // or the zero-timestamp check 25, the slot computation and timestamp comparison 33 with one
+    // cold SLOAD 2,100, and revert 4.
+    let case = beacon_roots_case;
     assert_charges(
         eip4788::BEACON_ROOTS_ADDRESS,
+        false,
         &[
             case("empty input", &[], 46),
             case("short input", &[0; 31], 46),
@@ -255,6 +301,129 @@ fn eip4788_direct_calls_revert_at_the_installed_bytecode_cost() {
             case("block timestamp", &word(block().timestamp), 2_204),
             case("largest timestamp", &[0xff; 32], 2_204),
         ],
+    );
+}
+
+#[test]
+fn eip2935_repeat_lookups_charge_the_warm_sload_price() {
+    let window = eip2935::HISTORY_BUFFER_LENGTH;
+    let stored_hash = block_header(1).block_hash().as_ref().to_vec();
+    // The earlier lookup of the same height warmed the slot the lookup reads, so its SLOAD
+    // costs 100 instead of 2,100: 125 + 100. Rejected requests read no slot.
+    let case = block_hash_case;
+    assert_charges(
+        eip2935::BLOCK_HASH_HISTORY_ADDRESS,
+        true,
+        &[
+            case("stored header", 2, &word(1), 225, Some(stored_hash.clone())),
+            case("missing header", 2, &word(0), 225, Some(vec![0; 32])),
+            case(
+                "oldest height",
+                window + 1,
+                &word(1),
+                225,
+                Some(stored_hash),
+            ),
+            case("short input", 2, &[0; 31], 47, None),
+            case("current height", 2, &word(2), 79, None),
+            case("expired height", window + 2, &word(1), 106, None),
+        ],
+    );
+}
+
+#[test]
+fn eip4788_repeat_calls_stay_cold_because_they_revert() {
+    // Every call reverts, and the revert undoes the warm access its SLOAD recorded, so the
+    // next call reads a cold slot again.
+    let case = beacon_roots_case;
+    assert_charges(
+        eip4788::BEACON_ROOTS_ADDRESS,
+        true,
+        &[
+            case("short input", &[0; 31], 46),
+            case("zero timestamp", &word(0), 72),
+            case("block timestamp", &word(block().timestamp), 2_204),
+        ],
+    );
+}
+
+/// Executes a signed EIP-2930 call at block 2 whose access list names `listed_slot` of
+/// `target`, and returns the status, the output and the gas used beyond the intrinsic gas.
+fn access_listed_call(
+    target: evm::Address,
+    input: AbiWord,
+    listed_slot: u64,
+) -> (ExecutionStatus, Vec<u8>, u64) {
+    let executor = executor(EvmSpec::Osaka);
+    let (state, data_access_layer, _tempdir) = system_contract_state();
+    let tx = TxEip2930 {
+        chain_id: 7,
+        nonce: 0,
+        gas_price: 1,
+        gas_limit: 1_000_000,
+        to: TxKind::Call(to_alloy_address(target)),
+        value: U256::ZERO,
+        input: input.to_vec().into(),
+        access_list: AccessList(vec![AccessListItem {
+            address: to_alloy_address(target),
+            storage_keys: vec![B256::from(word(listed_slot))],
+        }]),
+    };
+    let signature = secp256k1::sign_message(B256::from(SIGNING_SECRET), tx.signature_hash())
+        .expect("transaction signing should succeed");
+    let envelope: TxEnvelope = tx.into_signed(signature).into();
+    let transaction = EvmTransaction::from_signed_rlp(
+        envelope.encoded_2718(),
+        Timestamp::zero(),
+        casper_types::TimeDiff::from_seconds(60),
+    )
+    .expect("transaction should decode");
+
+    let mut view = state.fork();
+    seed_evm_balance(&mut view, transaction.from(), U512::from(1_000_000_000u64));
+    let mut request_block = block();
+    request_block.number = 2;
+    let outcome = executor
+        .execute(
+            &data_access_layer,
+            &mut view,
+            ExecuteRequest {
+                block: request_block,
+                kind: ExecuteKind::Transaction(Box::new(transaction)),
+            },
+        )
+        .expect("transaction should execute");
+    // 21,000 base gas, the calldata, and the 2,400 per-address and 1,900 per-storage-key
+    // access-list prepayments.
+    let intrinsic = 21_000 + input_gas(&input) + 2_400 + 1_900;
+    (outcome.status, outcome.output, outcome.gas_used - intrinsic)
+}
+
+#[test]
+fn access_listed_slots_charge_the_warm_sload_price() {
+    let stored_hash = block_header(1).block_hash().as_ref().to_vec();
+    let address = eip2935::BLOCK_HASH_HISTORY_ADDRESS;
+    // A lookup of height 1 reads slot 1.
+    assert_eq!(
+        access_listed_call(address, word(1), 1),
+        (ExecutionStatus::Success, stored_hash.clone(), 225)
+    );
+    assert_eq!(
+        access_listed_call(address, word(1), 2),
+        (ExecutionStatus::Success, stored_hash, 2_225)
+    );
+
+    // A call for a timestamp reads slot `timestamp % 8191`.
+    let window = eip4788::HISTORY_BUFFER_LENGTH;
+    let timestamp = block().timestamp;
+    let address = eip4788::BEACON_ROOTS_ADDRESS;
+    assert_eq!(
+        access_listed_call(address, word(timestamp), timestamp % window),
+        (ExecutionStatus::Revert, Vec::new(), 204)
+    );
+    assert_eq!(
+        access_listed_call(address, word(timestamp), timestamp % window + 1),
+        (ExecutionStatus::Revert, Vec::new(), 2_204)
     );
 }
 

@@ -54,28 +54,47 @@ impl EvmSpec {
     }
 }
 
-/// EIP-2929 price of a cold `SLOAD`.
-const COLD_SLOAD_COST: u64 = 2_100;
-
+// Each value sums Osaka opcode prices along one path through the installed bytecode, for a caller
+// other than the system address. Both bytecodes start with the same 42 gas: 21 to compare the
+// caller with the system address and 21 to check the input length.
 const OSAKA_SYSTEM_CONTRACT_COSTS: EvmSystemContractCosts = EvmSystemContractCosts {
+    // 42, then 5 to revert.
     block_hash_history_invalid_input: 47,
+    // 42, 32 to compare the height with the block number, then 5 to revert.
     block_hash_history_future_block: 79,
+    // 42 + 32, 27 to check the 8,191-block window, then 5 to revert.
     block_hash_history_expired_block: 106,
-    block_hash_history_lookup: 125 + COLD_SLOAD_COST,
+    // 42 + 32 + 27, then 24 to compute the slot and return the value read from it.
+    block_hash_history_lookup: 125,
+    // 42, then 4 to revert.
     beacon_roots_invalid_input: 46,
+    // 42, 25 to test for timestamp zero, then 5 to revert.
     beacon_roots_zero_timestamp: 72,
-    beacon_roots_unknown_timestamp: 104 + COLD_SLOAD_COST,
+    // 42 + 25, 33 to compute the slot and compare the timestamp stored there with the input,
+    // then 4 to revert.
+    beacon_roots_unknown_timestamp: 104,
 };
 
 /// Gas charged for `CALL` and `STATICCALL` into the natively served EIP-2935 and EIP-4788
-/// predeploys.
+/// predeploys, apart from the storage read.
 ///
-/// Each cost is what the EIP's runtime bytecode, as installed, charges for the same outcome, so
-/// a native call costs the same as a `DELEGATECALL` that runs the bytecode. The bytecode's one
-/// `SLOAD` is always charged the cold price, 2,100 gas: a repeat lookup in the same transaction
-/// gets no warm-access discount.
+/// Each cost is what the EIP's runtime bytecode, as installed, charges for the same outcome
+/// besides its one `SLOAD`, so a native call costs the same as a `DELEGATECALL` that runs the
+/// bytecode. A request that reaches the `SLOAD`, an EIP-2935 lookup or an EIP-4788 request for a
+/// nonzero timestamp, also pays for it at the EIP-2929 price the executor's EVM charges any
+/// `SLOAD`: warm when the transaction already accessed the slot, cold otherwise.
 ///
-/// The active [`EvmSpec`] selects the schedule. These values are not derived from benchmarks.
+/// This follows the Gas costs section of EIP-2935
+/// (<https://eips.ethereum.org/EIPS/eip-2935#gas-costs>): calls to the history contract follow
+/// normal EVM execution semantics, and the first call pays to warm the account and storage slots
+/// it accesses. EIP-4788 states no gas rules for reads, so its calls are charged the same way.
+///
+/// The values are fixed sums of opcode prices along each path through the bytecode, worked out
+/// once; nothing computes them from the bytecode at runtime. A fork that reprices any of those
+/// opcodes needs its own schedule, which is why the active [`EvmSpec`] selects it. The executor's
+/// tests run the installed bytecode through `DELEGATECALL` and assert that it charges what the
+/// native call charges, so a schedule that no longer matches fails them. The values are not
+/// derived from benchmarks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EvmSystemContractCosts {
     /// EIP-2935 request whose input is not one 32-byte word.
@@ -84,13 +103,15 @@ pub struct EvmSystemContractCosts {
     pub block_hash_history_future_block: u64,
     /// EIP-2935 request for a block older than the 8,191-block window.
     pub block_hash_history_expired_block: u64,
-    /// EIP-2935 lookup inside the window, whether or not the header is stored.
+    /// EIP-2935 lookup inside the window, whether or not the header is stored, besides its
+    /// `SLOAD`.
     pub block_hash_history_lookup: u64,
     /// EIP-4788 request whose input is not one 32-byte word.
     pub beacon_roots_invalid_input: u64,
     /// EIP-4788 request for timestamp zero.
     pub beacon_roots_zero_timestamp: u64,
-    /// EIP-4788 request for any other timestamp. Casper records no beacon roots, so it reverts.
+    /// EIP-4788 request for any other timestamp, besides its `SLOAD`. Casper records no beacon
+    /// roots, so it reverts.
     pub beacon_roots_unknown_timestamp: u64,
 }
 

@@ -210,22 +210,52 @@ system call or populate the standard contract-storage ring.
 `DELEGATECALL` and `CALLCODE` into either predeploy run the installed bytecode;
 only direct `CALL` and `STATICCALL` are served natively. A native call is
 charged what the installed EIP bytecode charges for the same outcome, before
-any block-store read:
+any block-store read. This follows the
+[Gas costs section of EIP-2935][eip-2935-gas-costs]: calls to the history
+contract follow normal EVM execution semantics, and the first call pays to warm
+the account and storage slots it accesses. EIP-4788 states no gas rules for
+reads, so its calls are charged the same way:
 
 | Request | EIP-2935 | EIP-4788 |
 | --- | ---: | ---: |
 | Input is not one 32-byte word | 47, revert | 46, revert |
 | Height at or after the current block, or timestamp zero | 79, revert | 72, revert |
 | Height older than 8,191 blocks | 106, revert | — |
-| Height in the window, or any other timestamp | 2,225, block hash or zero | 2,204, revert |
+| Height in the window, or any other timestamp | 125 + `SLOAD`, block hash or zero | 104 + `SLOAD`, revert |
 
-The bytecode's one `SLOAD` is always charged the cold price, 2,100 gas
-([EIP-2929][eip-2929]): a repeated lookup in the same transaction pays the
-cold price again, where the bytecode would pay 100. A call whose gas cannot
-cover the cost halts with `OutOfGas(Precompile)` and consumes its gas, as
-`revm`'s precompiles do. The active `[evm].spec` selects the schedule
-(`EvmSpec::system_contract_costs`). These values are not yet derived from
-benchmarks on minimum validator hardware.
+The `SLOAD` is the bytecode's one read of the predeploy's ring slot,
+`height % 8191` or `timestamp % 8191`, priced as [EIP-2929][eip-2929] prices
+any `SLOAD`: 2,100 gas when cold, or 100 when the transaction has already
+accessed the slot, through an earlier call or its access list. The native call
+loads the slot through `revm`'s journal, so warmth follows the same rules as for
+the bytecode: a successful EIP-2935 lookup leaves its slot warm for the rest of
+the transaction, and a reverting call undoes that. A first lookup of a height
+therefore costs 2,225 and a repeat 225. Every EIP-4788 call reverts, so it costs
+2,204 unless its slot is in the transaction's access list (204).
+
+The load exists to record the warm access; the value read is ignored, and the
+answer still comes from the block store. `revm`'s journal cannot warm a slot
+without loading it, so a call whose slot is cold reads it from Global State as a
+cold `SLOAD` does, and the cold surcharge pays for that read. The
+slot is always empty: no Casper code path writes the predeploys' storage, since
+direct calls are served natively and `DELEGATECALL` and `CALLCODE` run the
+bytecode against the caller's storage. A warm slot is served from the journal
+without a read.
+
+Charging follows `revm`'s `SLOAD`: the warm price is charged before the slot is
+loaded, and the 2,000-gas cold surcharge after it, if the slot was cold. A call
+that cannot cover the warm price reads nothing; one that cannot cover the cold
+surcharge does not load a cold slot; neither reads the block store. Either halts
+with `OutOfGas(Precompile)` and consumes its gas, as `revm`'s precompiles do.
+The non-`SLOAD` costs are fixed sums of Osaka opcode prices along each path
+through the bytecode, broken down per path in `types/src/chainspec/evm.rs`.
+Nothing computes them from the bytecode at runtime, so a fork that reprices any
+of those opcodes needs its own schedule. The active `[evm].spec` selects it
+(`EvmSpec::system_contract_costs`), and `revm`'s gas parameters for that spec
+price the `SLOAD`. Executor tests run the installed bytecode through
+`DELEGATECALL` and assert that it charges what the native call charges, so a
+schedule that no longer matches fails them. These values are not yet derived
+from benchmarks on minimum validator hardware.
 
 The highest-priority smart-contract-visible gaps are request predeploy
 decisions for [EIP-7002][eip-7002] and
@@ -977,9 +1007,11 @@ intercepts direct `CALL` and `STATICCALL` operations, validates the standard
 A valid but absent header returns zero. Current, future, too-old, and malformed
 requests revert. Block-store errors fail execution.
 
-The native lookup does not execute the installed runtime bytecode or charge its
-instruction and `SLOAD` gas. Normal call and address-access costs still apply,
-and the address is not pre-warmed. `DELEGATECALL` and `CALLCODE` continue to
+The native lookup does not execute the installed runtime bytecode, but charges
+what it charges, including its warm or cold `SLOAD` (see
+[Gas for native system-contract calls](#gas-for-native-system-contract-calls)).
+Normal call and address-access costs still apply, and the address is not
+pre-warmed. `DELEGATECALL` and `CALLCODE` continue to
 execute the deployed bytecode against their alternate storage context, while
 `EXTCODE*` observes the exact standard runtime.
 
@@ -1493,6 +1525,7 @@ cargo build -p casper-sidecar
 [eip-7516]: https://eips.ethereum.org/EIPS/eip-7516
 [eip-2537]: https://eips.ethereum.org/EIPS/eip-2537
 [eip-2935]: https://eips.ethereum.org/EIPS/eip-2935
+[eip-2935-gas-costs]: https://eips.ethereum.org/EIPS/eip-2935#gas-costs
 [eip-4788]: https://eips.ethereum.org/EIPS/eip-4788
 [eip-6110]: https://eips.ethereum.org/EIPS/eip-6110
 [eip-7002]: https://eips.ethereum.org/EIPS/eip-7002
