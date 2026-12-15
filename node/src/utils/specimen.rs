@@ -24,13 +24,14 @@ use casper_types::{
     AccessRights, Approval, ApprovalsHash, AsymmetricType, Block, BlockHash, BlockHeader,
     BlockHeaderV1, BlockHeaderV2, BlockHeaderWithSignatures, BlockSignatures, BlockSignaturesV2,
     BlockV2, ChainNameDigest, ChunkWithProof, Deploy, DeployHash, DeployId, Digest, EraEndV1,
-    EraEndV2, EraId, EraReport, ExecutableDeployItem, FinalitySignature, FinalitySignatureId,
-    FinalitySignatureV2, InitiatorAddr, PackageHash, PricingMode, ProtocolVersion,
-    RewardedSignatures, RuntimeArgs, SecretKey, SemVer, SingleBlockRewardedSignatures, TimeDiff,
-    Timestamp, Transaction, TransactionArgs, TransactionEntryPoint, TransactionHash, TransactionId,
-    TransactionRuntimeParams, TransactionScheduling, TransactionTarget, TransactionV1,
-    TransactionV1Hash, TransactionV1Payload, URef, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID,
-    KEY_HASH_LENGTH, MINT_LANE_ID, U512,
+    EraEndV2, EraId, EraReport, EvmTransactionHash, ExecutableDeployItem, FinalitySignature,
+    FinalitySignatureId, FinalitySignatureV2, InitiatorAddr, PackageHash, PricingMode,
+    ProtocolVersion, RewardedSignatures, RuntimeArgs, SecretKey, SemVer,
+    SingleBlockRewardedSignatures, TimeDiff, Timestamp, Transaction, TransactionArgs,
+    TransactionEntryPoint, TransactionHash, TransactionId, TransactionRuntimeParams,
+    TransactionScheduling, TransactionTarget, TransactionV1, TransactionV1Hash,
+    TransactionV1Payload, URef, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID, KEY_HASH_LENGTH,
+    MINT_LANE_ID, U512,
 };
 
 use crate::{
@@ -40,11 +41,11 @@ use crate::{
     },
     protocol::Message,
     types::{
-        BatchedTransaction, BlockExecutionResultsOrChunk, BlockPayload, FinalizedBlock,
-        InternalEraReport, LegacyDeploy, SyncLeap, TrieOrChunk,
+        BlockExecutionResultsOrChunk, BlockPayload, FinalizedBlock, InternalEraReport,
+        LegacyDeploy, SyncLeap, TrieOrChunk,
     },
 };
-use casper_storage::block_store::types::ApprovalsHashes;
+use casper_storage::block_store::types::{ApprovalsHashes, BlockExtensions};
 
 /// The largest valid unicode codepoint that can be encoded to UTF-8.
 pub(crate) const HIGHEST_UNICODE_CODEPOINT: char = '\u{10FFFF}';
@@ -1058,21 +1059,24 @@ impl LargestSpecimen for TransactionV1 {
 
 impl LargestSpecimen for TransactionId {
     fn largest_specimen<E: SizeEstimator>(estimator: &E, cache: &mut Cache) -> Self {
-        let deploy_hash =
-            TransactionHash::Deploy(LargestSpecimen::largest_specimen(estimator, cache));
-        let v1_hash = TransactionHash::V1(LargestSpecimen::largest_specimen(estimator, cache));
-
-        let deploy = TransactionId::new(
-            deploy_hash,
+        TransactionId::new(
             LargestSpecimen::largest_specimen(estimator, cache),
-        );
-        let v1 = TransactionId::new(v1_hash, LargestSpecimen::largest_specimen(estimator, cache));
+            LargestSpecimen::largest_specimen(estimator, cache),
+        )
+    }
+}
 
-        if estimator.estimate(&deploy) >= estimator.estimate(&v1) {
-            deploy
-        } else {
-            v1
-        }
+impl<E> LargeUniqueSequence<E> for TransactionHash
+where
+    E: SizeEstimator,
+{
+    /// All transaction hashes serialize to the same size, so the variant is arbitrary; these are
+    /// hashes of EVM transactions, the only ones with a subjective expiration.
+    fn large_unique_sequence(estimator: &E, count: usize, cache: &mut Cache) -> BTreeSet<Self> {
+        Digest::large_unique_sequence(estimator, count, cache)
+            .into_iter()
+            .map(|digest| TransactionHash::Evm(EvmTransactionHash::from(digest)))
+            .collect()
     }
 }
 
@@ -1197,7 +1201,7 @@ pub(crate) fn largest_get_request<E: SizeEstimator>(estimator: &E, cache: &mut C
             Tag::BlockExecutionResults => Message::new_get_request::<BlockExecutionResultsOrChunk>(
                 &LargestSpecimen::largest_specimen(estimator, cache),
             ),
-            Tag::BatchedTransaction => Message::new_get_request::<BatchedTransaction>(
+            Tag::BlockExtensions => Message::new_get_request::<BlockExtensions>(
                 &LargestSpecimen::largest_specimen(estimator, cache),
             ),
         }
@@ -1238,7 +1242,7 @@ pub(crate) fn largest_get_response<E: SizeEstimator>(estimator: &E, cache: &mut 
                     &LargestSpecimen::largest_specimen(estimator, cache),
                 )
             }
-            Tag::BatchedTransaction => Message::new_get_response::<BatchedTransaction>(
+            Tag::BlockExtensions => Message::new_get_response::<BlockExtensions>(
                 &LargestSpecimen::largest_specimen(estimator, cache),
             ),
         }

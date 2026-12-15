@@ -40,21 +40,23 @@ impl MetaTransaction {
         }
     }
 
-    /// Timestamp.
-    pub(crate) fn timestamp(&self) -> Timestamp {
+    /// Timestamp, or `None` for a transaction with a subjective expiration, whose signed payload
+    /// carries no timestamp.
+    pub(crate) fn timestamp(&self) -> Option<Timestamp> {
         match self {
-            MetaTransaction::Deploy(meta_deploy) => meta_deploy.deploy().header().timestamp(),
-            MetaTransaction::Evm(evm) => evm.timestamp(),
-            MetaTransaction::V1(v1) => v1.timestamp(),
+            MetaTransaction::Deploy(meta_deploy) => Some(meta_deploy.deploy().header().timestamp()),
+            MetaTransaction::Evm(_) => None,
+            MetaTransaction::V1(v1) => Some(v1.timestamp()),
         }
     }
 
-    /// Time to live.
-    pub(crate) fn ttl(&self) -> TimeDiff {
+    /// Time to live, or `None` for a transaction with a subjective expiration, whose signed payload
+    /// carries no TTL.
+    pub(crate) fn ttl(&self) -> Option<TimeDiff> {
         match self {
-            MetaTransaction::Deploy(meta_deploy) => meta_deploy.deploy().header().ttl(),
-            MetaTransaction::Evm(evm) => evm.ttl(),
-            MetaTransaction::V1(v1) => v1.ttl(),
+            MetaTransaction::Deploy(meta_deploy) => Some(meta_deploy.deploy().header().ttl()),
+            MetaTransaction::Evm(_) => None,
+            MetaTransaction::V1(v1) => Some(v1.ttl()),
         }
     }
 
@@ -583,8 +585,8 @@ mod tests {
         .expect("EVM transaction metadata should be created");
 
         assert_eq!(meta.hash(), transaction.hash());
-        assert_eq!(meta.timestamp(), evm_transaction.timestamp());
-        assert_eq!(meta.ttl(), evm_transaction.ttl());
+        assert_eq!(meta.timestamp(), None);
+        assert_eq!(meta.ttl(), None);
         assert_eq!(
             meta.approvals(),
             evm_transaction.approval().cloned().into_iter().collect()
@@ -613,7 +615,11 @@ mod tests {
             expected_initiator_addr
         );
 
-        let header = TransactionHeader::from(&evm_transaction);
+        let header = TransactionHeader::evm(
+            &evm_transaction,
+            Timestamp::zero(),
+            TimeDiff::from_seconds(60),
+        );
         let TransactionHeader::Evm(metadata) = header else {
             panic!("expected EVM transaction header");
         };
@@ -1118,8 +1124,6 @@ mod tests {
         value: casper_types::U256,
     ) -> EvmTransaction {
         EvmTransaction::new_unsigned_call(
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
             chain_id,
             evm::Address::new([1u8; 20]),
             Some(evm::Address::new([2u8; 20])),
@@ -1234,12 +1238,8 @@ mod tests {
     }
 
     fn signed_transaction(envelope: TxEnvelope) -> EvmTransaction {
-        EvmTransaction::from_signed_rlp(
-            envelope.encoded_2718(),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        )
-        .expect("EVM transaction should decode")
+        EvmTransaction::from_signed_rlp(envelope.encoded_2718())
+            .expect("EVM transaction should decode")
     }
 }
 

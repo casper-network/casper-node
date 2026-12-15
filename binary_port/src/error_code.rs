@@ -394,15 +394,12 @@ pub enum ErrorCode {
     /// The response envelope exceeds the configured binary message size limit.
     #[error("response exceeds the binary message size limit")]
     ResponseTooLarge = 125,
-    /// EVM transaction nonce is further ahead of the account nonce than the chainspec allows.
-    #[error("the EVM transaction nonce is too far ahead of the account nonce")]
-    InvalidTransactionEvmNonceTooFarAhead = 126,
     /// EVM transaction gas price is below the configured base fee.
     #[error("the EVM transaction gas price is below the base fee")]
-    InvalidTransactionEvmGasPriceBelowBaseFee = 127,
+    InvalidTransactionEvmGasPriceBelowBaseFee = 126,
     /// EVM transaction does not include a chain ID.
     #[error("the EVM transaction is missing a chain ID")]
-    InvalidTransactionEvmMissingChainId = 128,
+    InvalidTransactionEvmMissingChainId = 127,
 }
 
 impl TryFrom<u16> for ErrorCode {
@@ -432,9 +429,6 @@ impl From<InvalidTransaction> for ErrorCode {
             InvalidTransaction::V1(invalid_transaction) => ErrorCode::from(invalid_transaction),
             InvalidTransaction::Evm(EvmTransactionError::InvalidNonce { .. }) => {
                 ErrorCode::InvalidTransactionEvmInvalidNonce
-            }
-            InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead { .. }) => {
-                ErrorCode::InvalidTransactionEvmNonceTooFarAhead
             }
             InvalidTransaction::Evm(EvmTransactionError::GasPriceBelowBaseFee { .. }) => {
                 ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
@@ -656,7 +650,7 @@ mod tests {
             ErrorCode::InvalidTransactionEvmMissingChainId
         );
         assert_eq!(
-            ErrorCode::try_from(128u16).unwrap(),
+            ErrorCode::try_from(127u16).unwrap(),
             ErrorCode::InvalidTransactionEvmMissingChainId
         );
     }
@@ -672,7 +666,7 @@ mod tests {
             ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
         );
         assert_eq!(
-            ErrorCode::try_from(127u16).unwrap(),
+            ErrorCode::try_from(126u16).unwrap(),
             ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
         );
     }
@@ -745,19 +739,6 @@ mod tests {
             ErrorCode::from(error),
             ErrorCode::InvalidTransactionEvmInvalidNonce
         );
-    }
-
-    #[test]
-    fn evm_nonce_too_far_ahead_has_specific_error_code() {
-        let error = InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead {
-            current: 0,
-            actual: 17,
-            max_nonce_gap: 16,
-        });
-        let code = ErrorCode::from(error);
-
-        assert_eq!(code, ErrorCode::InvalidTransactionEvmNonceTooFarAhead);
-        assert_eq!(code as u16, 126);
     }
 
     #[test]

@@ -250,8 +250,11 @@ fn register_executable_block() {
     );
     // Set the builder's state to `HaveStrictFinalitySignatures`.
     let expected_txns = vec![Transaction::random(&mut rng)];
-    let executable_block =
-        ExecutableBlock::from_block_and_transactions(block.clone(), expected_txns.clone());
+    let executable_block = ExecutableBlock::from_block_and_transactions(
+        block.clone(),
+        expected_txns.clone(),
+        Default::default(),
+    );
     builder.acquisition_state = BlockAcquisitionState::HaveStrictFinalitySignatures(
         Box::new(block.clone().into()),
         signature_acquisition.clone(),
@@ -328,6 +331,7 @@ fn register_block_execution() {
     let executable_block = Box::new(ExecutableBlock::from_block_and_transactions(
         block.clone(),
         vec![Transaction::random(&mut rng)],
+        Default::default(),
     ));
     builder.acquisition_state =
         BlockAcquisitionState::HaveExecutableBlock(Box::new(block.into()), executable_block, false);

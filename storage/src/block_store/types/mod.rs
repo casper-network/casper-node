@@ -1,6 +1,8 @@
 mod approvals_hashes;
+mod block_extensions;
 mod block_hash_height_and_era;
 mod deploy_metadata_v1;
+mod transaction_extensions;
 mod transaction_header;
 mod transfers;
 
@@ -10,8 +12,14 @@ use std::{
 };
 
 pub use approvals_hashes::{ApprovalsHashes, ApprovalsHashesValidationError};
+pub use block_extensions::{
+    compute_canonical_expirations_checksum, has_subjective_expiration, BlockExtensions,
+    BlockExtensionsV1, BlockExtensionsValidationError, CanonicalExpirations,
+    CANONICAL_EXPIRATIONS_CHECKSUM_NAME,
+};
 pub use block_hash_height_and_era::BlockHashHeightAndEra;
 use casper_types::{execution::ExecutionResult, Approval, BlockHash, TransactionHash, Transfer};
+pub use transaction_extensions::{TransactionExtensions, TransactionExtensionsV1};
 
 pub(crate) use approvals_hashes::LegacyApprovalsHashes;
 pub(crate) use deploy_metadata_v1::DeployMetadataV1;

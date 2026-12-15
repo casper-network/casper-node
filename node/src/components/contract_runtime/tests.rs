@@ -290,6 +290,7 @@ async fn block_hash_history_guard_only_applies_to_evm_blocks() {
             PublicKey::System,
         ),
         vec![],
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(non_evm_block))
@@ -344,8 +345,6 @@ async fn block_hash_history_guard_only_applies_to_evm_blocks() {
     // The EVM block at height 257 requires headers in 0..257, so it must be refused even though
     // the complete 256-block BLOCKHASH window is present.
     let transaction = Transaction::from_evm(EvmTransaction::new_unsigned_call(
-        Timestamp::now(),
-        TimeDiff::from_seconds(60),
         1,
         evm::Address::new([1; 20]),
         Some(evm::Address::new([2; 20])),
@@ -364,6 +363,7 @@ async fn block_hash_history_guard_only_applies_to_evm_blocks() {
             PublicKey::System,
         ),
         vec![transaction],
+        Default::default(),
     );
 
     runner
@@ -472,6 +472,7 @@ async fn should_not_set_shared_pre_state_to_lower_block_height() {
             PublicKey::System,
         ),
         vec![],
+        Default::default(),
     );
 
     runner
@@ -492,6 +493,7 @@ async fn should_not_set_shared_pre_state_to_lower_block_height() {
             PublicKey::System,
         ),
         vec![],
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_1))
@@ -578,6 +580,7 @@ async fn should_not_set_shared_pre_state_to_lower_block_height() {
             PublicKey::System,
         ),
         txns,
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_2))
@@ -758,6 +761,7 @@ async fn should_correctly_manage_entity_version_calls() {
             proposer.clone(),
         ),
         vec![],
+        Default::default(),
     );
 
     runner
@@ -778,6 +782,7 @@ async fn should_correctly_manage_entity_version_calls() {
             proposer.clone(),
         ),
         vec![],
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_1))
@@ -832,6 +837,7 @@ async fn should_correctly_manage_entity_version_calls() {
             proposer.clone(),
         ),
         vec![installer_transaction],
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_2))
@@ -917,6 +923,7 @@ async fn should_correctly_manage_entity_version_calls() {
             proposer.clone(),
         ),
         vec![upgrader_transaction],
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_2))
@@ -1040,6 +1047,7 @@ async fn should_correctly_manage_entity_version_calls() {
             proposer.clone(),
         ),
         txns.clone(),
+        Default::default(),
     );
     runner
         .process_injected_effects(execute_block(block_3))

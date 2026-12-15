@@ -9,7 +9,9 @@ use std::{
 use datasize::DataSize;
 use tracing::debug;
 
-use casper_storage::block_store::types::ApprovalsHashes;
+use casper_storage::block_store::types::{
+    has_subjective_expiration, ApprovalsHashes, BlockExtensions,
+};
 use casper_types::{TransactionHash, TransactionId};
 
 use super::block_acquisition::Acceptance;
@@ -18,6 +20,7 @@ use super::block_acquisition::Acceptance;
 pub(crate) enum Error {
     AcquisitionByIdNotPossible,
     EncounteredNonVacantTransactionState,
+    MissingBlockExtensions,
 }
 
 impl Display for Error {
@@ -26,6 +29,12 @@ impl Display for Error {
             Error::AcquisitionByIdNotPossible => write!(f, "acquisition by id is not possible"),
             Error::EncounteredNonVacantTransactionState => {
                 write!(f, "encountered non vacant transaction state")
+            }
+            Error::MissingBlockExtensions => {
+                write!(
+                    f,
+                    "missing extensions of block with transactions with a subjective expiration"
+                )
             }
         }
     }
@@ -51,6 +60,34 @@ impl TransactionAcquisition {
         TransactionAcquisition::ByHash(Acquisition::new(transaction_hashes, need_execution_result))
     }
 
+    /// Returns `true` if the transactions are still to be acquired by hash, include transactions
+    /// with a subjective expiration, and the block's extensions, holding the timestamps and TTLs
+    /// those transactions were included with, have not been acquired yet.
+    pub(super) fn needs_block_extensions(&self) -> bool {
+        match self {
+            TransactionAcquisition::ByHash(acquisition) => acquisition.needs_block_extensions(),
+            TransactionAcquisition::ById(_) => false,
+        }
+    }
+
+    /// Records that the block's extensions, which must already have been verified against the
+    /// block and stored, have been acquired.
+    pub(super) fn apply_block_extensions(
+        &mut self,
+        _block_extensions: &BlockExtensions,
+    ) -> Result<(), Error> {
+        match self {
+            TransactionAcquisition::ByHash(acquisition) => {
+                acquisition.has_block_extensions = true;
+                Ok(())
+            }
+            TransactionAcquisition::ById(_) => {
+                debug!("TransactionAcquisition: attempt to apply block extensions on a transaction acquired by ID");
+                Err(Error::AcquisitionByIdNotPossible)
+            }
+        }
+    }
+
     pub(super) fn apply_transaction(
         &mut self,
         transaction_id: TransactionId,
@@ -71,6 +108,12 @@ impl TransactionAcquisition {
     ) -> Result<(), Error> {
         let new_acquisition = match self {
             TransactionAcquisition::ByHash(acquisition) => {
+                // The block's extensions are acquired first, so that by the time its transactions
+                // are, this node records the timestamps and TTLs its transactions with a subjective
+                // expiration were included with.
+                if acquisition.needs_block_extensions() {
+                    return Err(Error::MissingBlockExtensions);
+                }
                 let mut new_txn_ids = vec![];
                 for ((transaction_hash, txn_state), approvals_hash) in acquisition
                     .inner
@@ -80,23 +123,14 @@ impl TransactionAcquisition {
                     if !matches!(txn_state, TransactionState::Vacant) {
                         return Err(Error::EncounteredNonVacantTransactionState);
                     };
-                    let txn_id = match (transaction_hash, approvals_hash) {
-                        (TransactionHash::Deploy(deploy_hash), deploy_approvals_hash) => {
-                            TransactionId::new(deploy_hash.into(), deploy_approvals_hash)
-                        }
-                        (TransactionHash::V1(transaction_v1_hash), txn_v1_approvals_hash) => {
-                            TransactionId::new(transaction_v1_hash.into(), txn_v1_approvals_hash)
-                        }
-                        (TransactionHash::Evm(transaction_hash), approvals_hash) => {
-                            TransactionId::new(transaction_hash.into(), approvals_hash)
-                        }
-                    };
+                    let txn_id = TransactionId::new(transaction_hash, approvals_hash);
                     new_txn_ids.push((txn_id, TransactionState::Vacant));
                 }
 
                 TransactionAcquisition::ById(Acquisition {
                     inner: new_txn_ids,
                     need_execution_result: acquisition.need_execution_result,
+                    has_block_extensions: acquisition.has_block_extensions,
                 })
             }
             TransactionAcquisition::ById(_) => {
@@ -128,6 +162,16 @@ impl TransactionAcquisition {
     }
 }
 
+impl Acquisition<TransactionHash> {
+    fn needs_block_extensions(&self) -> bool {
+        !self.has_block_extensions
+            && self
+                .inner
+                .iter()
+                .any(|(transaction_hash, _)| has_subjective_expiration(transaction_hash))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, DataSize, Debug, Default)]
 pub(super) enum TransactionState {
     #[default]
@@ -139,6 +183,8 @@ pub(super) enum TransactionState {
 pub(super) struct Acquisition<T> {
     inner: Vec<(T, TransactionState)>,
     need_execution_result: bool,
+    /// Whether the block's extensions have been acquired.
+    has_block_extensions: bool,
 }
 
 impl<T: Copy + Ord> Acquisition<T> {
@@ -150,6 +196,7 @@ impl<T: Copy + Ord> Acquisition<T> {
         Acquisition {
             inner,
             need_execution_result,
+            has_block_extensions: false,
         }
     }
 
