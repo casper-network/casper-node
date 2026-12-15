@@ -90,8 +90,8 @@ use crate::{
     protocol::Message,
     types::{
         subjective_ttl, BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId,
-        BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, Reservation,
-        SyncLeap, SyncLeapIdentifier, TransactionReservation, VariantMismatch,
+        BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap,
+        SyncLeapIdentifier, VariantMismatch,
     },
     utils::{display_error, WithDir},
 };
@@ -830,12 +830,6 @@ impl Storage {
                         .read_transactions_with_finalized_approvals(transaction_hashes)?,
                 )
                 .ignore(),
-            StorageRequest::GetTransactionReservations {
-                transaction_hashes,
-                responder,
-            } => responder
-                .respond(self.get_transaction_reservations(&transaction_hashes)?)
-                .ignore(),
             StorageRequest::GetLegacyDeploy {
                 deploy_hash,
                 responder,
@@ -1090,25 +1084,6 @@ impl Storage {
         self.block_store
             .read_switch_block_by_era(*era_id)
             .map_err(FatalStorageError::from)
-    }
-
-    fn get_transaction_reservations(
-        &self,
-        transaction_hashes: &[TransactionHash],
-    ) -> Result<Vec<TransactionReservation>, FatalStorageError> {
-        let mut reservations = vec![];
-        for transaction_hash in transaction_hashes {
-            let Some(transaction) = self.block_store.read_transaction(*transaction_hash)? else {
-                continue;
-            };
-            if let Some(reservation) = Reservation::of_transaction(&transaction) {
-                reservations.push(TransactionReservation {
-                    transaction_hash: *transaction_hash,
-                    reservation,
-                });
-            }
-        }
-        Ok(reservations)
     }
 
     /// Records `timestamp` as when this node first learned about a transaction with a subjective

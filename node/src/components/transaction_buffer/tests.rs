@@ -11,8 +11,8 @@ use crate::{
     reactor::{EventQueueHandle, QueueKind, Scheduler},
     testing::LARGE_WASM_LANE_ID,
     types::{
-        transaction::reservation::test_utils::{evm_address, signed_evm_transaction},
-        BlockPayload, NonceMismatch, Reservation,
+        transaction::hold::test_utils::{evm_address, signed_evm_transaction},
+        BlockPayload, Hold, NonceMismatch,
     },
     types::{transaction::transaction_v1_builder::TransactionV1Builder, FinalizedBlock},
     utils,
@@ -1864,24 +1864,6 @@ async fn run_effects(
                         .collect();
                     responder.respond(found).await;
                 }
-                ReactorEvent::Storage(StorageRequest::GetTransactionReservations {
-                    transaction_hashes,
-                    responder,
-                }) => {
-                    let reservations = transaction_hashes
-                        .iter()
-                        .filter_map(|transaction_hash| {
-                            let transaction = stored
-                                .iter()
-                                .find(|transaction| transaction.hash() == *transaction_hash)?;
-                            Some(TransactionReservation {
-                                transaction_hash: *transaction_hash,
-                                reservation: Reservation::of_transaction(transaction)?,
-                            })
-                        })
-                        .collect();
-                    responder.respond(reservations).await;
-                }
                 ReactorEvent::ContractRuntime(ContractRuntimeRequest::Query {
                     request,
                     responder,
@@ -2020,7 +2002,7 @@ async fn check_evm_nonces_at(
     state_nonces: &HashMap<evm::Address, u64>,
 ) -> Result<(), Box<InvalidProposalError>> {
     // As the block validator finds them: from the transactions it fetched, in block order.
-    let reservations = proposed_block
+    let account_holds = proposed_block
         .value()
         .all_transaction_hashes()
         .filter_map(|transaction_hash| {
@@ -2029,9 +2011,9 @@ async fn check_evm_nonces_at(
                 .find(|transaction| transaction.hash() == transaction_hash)
                 .expect("proposed transaction should be stored");
             let evm_transaction = transaction.as_evm()?;
-            Some(ProposedReservation {
+            Some(ProposedHold {
                 transaction_hash,
-                reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+                account_hold: Some(Hold::of_evm_transaction(evm_transaction)),
                 nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
             })
         })
@@ -2040,7 +2022,7 @@ async fn check_evm_nonces_at(
     let event = Event::Request(TransactionBufferRequest::CheckEvmNonces {
         proposed_block,
         proposed_block_height,
-        reservations,
+        account_holds,
         responder: Responder::without_shutdown(sender),
     });
     handle_fully(
@@ -2073,7 +2055,7 @@ async fn should_hold_accounts_of_checked_proposal() {
     let now = Timestamp::now();
     let later = now.saturating_add(TimeDiff::from_millis(1));
     // The second transaction competes with the first for sender 1's nonce. Account 2, an authority
-    // of the first transaction, isn't reserved, so the third, which it sends, doesn't conflict.
+    // of the first transaction, isn't held, so the third, which it sends, doesn't conflict.
     let first = evm_transaction(1, 0, &[(2, 0)], 0);
     let second = evm_transaction(1, 0, &[], 1);
     let third = evm_transaction(2, 0, &[], 0);
@@ -2130,10 +2112,7 @@ async fn should_hold_accounts_of_checked_proposal() {
     )
     .await
     .expect_err("should conflict");
-    assert!(matches!(
-        *error,
-        InvalidProposalError::ReservationConflict { .. }
-    ));
+    assert!(matches!(*error, InvalidProposalError::HoldConflict { .. }));
     assert!(error.is_subjective());
     assert!(!is_held(&buffer, &second.hash()));
     // Neither the held transaction nor the competing one is proposed by this node.
@@ -2154,7 +2133,7 @@ async fn should_hold_accounts_of_checked_proposal() {
         &nonces,
     )
     .await
-    .expect("an authority of an in-flight transaction should not be reserved");
+    .expect("an authority of an in-flight transaction should not be held");
 }
 
 /// A hold is taken before missing nonces are read from global state, so a proposal checked in the
@@ -2168,13 +2147,13 @@ async fn should_hold_accounts_while_reading_nonces() {
     let now = Timestamp::now();
     let transaction = evm_transaction(1, 0, &[], 0);
     let competing = evm_transaction(1, 0, &[], 1);
-    let reservations = |transaction: &Transaction| {
+    let account_holds = |transaction: &Transaction| {
         let Transaction::Evm(evm_transaction) = transaction else {
             panic!("should be an EVM transaction");
         };
-        ProposedReservation {
+        ProposedHold {
             transaction_hash: transaction.hash(),
-            reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+            account_hold: Some(Hold::of_evm_transaction(evm_transaction)),
             nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
         }
     };
@@ -2183,7 +2162,7 @@ async fn should_hold_accounts_while_reading_nonces() {
         let check = Box::new(ProposalCheck {
             timestamp,
             height: 1,
-            reservations: vec![reservations(transaction)],
+            account_holds: vec![account_holds(transaction)],
             transaction_hashes: vec![transaction.hash()],
             taken: vec![],
             held: vec![],
@@ -2194,14 +2173,14 @@ async fn should_hold_accounts_while_reading_nonces() {
     };
 
     let (first, _first_receiver) = check(&transaction, now);
-    let pending = buffer.check_evm_reservations(effect_builder, first);
+    let pending = buffer.check_evm_holds(effect_builder, first);
     assert!(buffer.in_flight.contains(&transaction.hash()));
     // The transaction in flight is held too, so this node doesn't propose it meanwhile.
     assert!(is_held(&buffer, &transaction.hash()));
 
     let later = now.saturating_add(TimeDiff::from_millis(1));
     let (second, receiver) = check(&competing, later);
-    for effect in buffer.check_evm_reservations(effect_builder, second) {
+    for effect in buffer.check_evm_holds(effect_builder, second) {
         let _ = effect.await;
     }
     let error = receiver.await.unwrap().expect_err("should conflict");
@@ -2242,7 +2221,7 @@ async fn should_not_ban_for_nonce_of_already_executed_proposal() {
 }
 
 #[test]
-fn should_not_propose_evm_account_reserved_by_in_flight_transaction() {
+fn should_not_propose_evm_account_held_by_in_flight_transaction() {
     let mut rng = TestRng::new();
     let sender = evm_address(1);
     let mut transaction_buffer = initialized_evm_buffer(20);
@@ -2309,7 +2288,7 @@ fn should_propose_evm_transaction_whose_authority_is_in_flight() {
     );
 
     // Sender 1's transaction carries an authorization by account 2, which is in flight. Only a
-    // transaction's sender is reserved, so it is proposed nonetheless.
+    // transaction's sender is held, so it is proposed nonetheless.
     let delegating = evm_transaction(1, 0, &[(2, 1)], 0);
     register_at(&mut transaction_buffer, &delegating, now);
     let later = now.saturating_add(TimeDiff::from_millis(1));
@@ -2317,11 +2296,11 @@ fn should_propose_evm_transaction_whose_authority_is_in_flight() {
         propose(&mut transaction_buffer, later),
         vec![delegating.hash()]
     );
-    let reservation = transaction_buffer
+    let account_hold = transaction_buffer
         .in_flight
         .get(&delegating.hash())
-        .expect("should be reserved");
-    assert_eq!(reservation, Reservation::Account(evm_account(1)));
+        .expect("should be held");
+    assert_eq!(account_hold, Hold::Account(evm_account(1)));
 
     execute_block(
         &mut rng,
@@ -2335,7 +2314,7 @@ fn should_propose_evm_transaction_whose_authority_is_in_flight() {
 }
 
 #[tokio::test]
-async fn should_release_reservation_of_abandoned_proposal() {
+async fn should_release_account_hold_of_abandoned_proposal() {
     let mut rng = TestRng::new();
     let (reactor, effect_builder) = mock_effect_builder();
     let mut transaction_buffer = initialized_evm_buffer(20);
@@ -2467,7 +2446,7 @@ async fn should_reject_second_proposal_of_transaction_in_flight_and_follow_the_f
 }
 
 #[tokio::test]
-async fn should_hold_reservation_of_finalized_transaction_until_executed() {
+async fn should_keep_account_hold_of_finalized_transaction_until_executed() {
     let mut rng = TestRng::new();
     let (reactor, effect_builder) = mock_effect_builder();
     let mut transaction_buffer = initialized_evm_buffer(20);
@@ -2517,7 +2496,7 @@ async fn should_hold_reservation_of_finalized_transaction_until_executed() {
 }
 
 #[tokio::test]
-async fn should_recreate_evm_reservations_from_in_flight_proposals_after_restart() {
+async fn should_recreate_evm_account_holds_from_in_flight_proposals_after_restart() {
     let mut rng = TestRng::new();
     let (reactor, effect_builder) = mock_effect_builder();
     let now = Timestamp::now();
@@ -2571,17 +2550,17 @@ async fn should_recreate_evm_reservations_from_in_flight_proposals_after_restart
         .await;
     }
 
-    let reservation = transaction_buffer
+    let account_hold = transaction_buffer
         .in_flight
         .get(&proposed.hash())
-        .expect("proposal's reservation should be recreated");
-    // Only the sender's account is reserved, not those of its authorizations.
-    assert_eq!(reservation, Reservation::Account(evm_account(1)));
+        .expect("proposal's account hold should be recreated");
+    // Only the sender's account is held, not those of its authorizations.
+    assert_eq!(account_hold, Hold::Account(evm_account(1)));
     assert!(transaction_buffer
         .in_flight
         .contains(&finalized_unexecuted.hash()));
 
-    // A proposal colliding with the recreated reservations is rejected, without blaming its
+    // A proposal colliding with the recreated account holds is rejected, without blaming its
     // proposer.
     let colliding = evm_transaction(1, 0, &[], 1);
     let error = check_evm_nonces(
@@ -2595,10 +2574,7 @@ async fn should_recreate_evm_reservations_from_in_flight_proposals_after_restart
     )
     .await
     .expect_err("should collide");
-    assert!(matches!(
-        *error,
-        InvalidProposalError::ReservationConflict { .. }
-    ));
+    assert!(matches!(*error, InvalidProposalError::HoldConflict { .. }));
     assert!(error.is_subjective());
 
     // Nor does this node propose a transaction touching those accounts.
@@ -2612,7 +2588,7 @@ async fn should_recreate_evm_reservations_from_in_flight_proposals_after_restart
 }
 
 #[tokio::test]
-async fn should_not_reserve_replayed_finalized_block_which_already_executed() {
+async fn should_not_hold_accounts_of_replayed_finalized_block_which_already_executed() {
     let mut rng = TestRng::new();
     let (reactor, effect_builder) = mock_effect_builder();
     let now = Timestamp::now();
@@ -2646,7 +2622,7 @@ async fn should_not_reserve_replayed_finalized_block_which_already_executed() {
         &HashMap::new(),
     )
     .await;
-    // Nor does a replayed proposal of it reserve anything.
+    // Nor does a replayed proposal of it hold anything.
     handle_fully(
         &mut rng,
         &mut transaction_buffer,
@@ -2668,7 +2644,7 @@ async fn should_accept_proposal_consuming_next_evm_nonces() {
     transaction_buffer
         .evm_nonce_cache
         .reset_tip(executed_tip(0));
-    // The authorizations' nonces are not checked, and their authorities are not reserved: account
+    // The authorizations' nonces are not checked, and their authorities are not held: account
     // 2, an authority of the first transaction, sends the second with its next nonce.
     let t0 = evm_transaction(1, 3, &[(2, 7)], 0);
     let t1 = evm_transaction(2, 7, &[(1, 4)], 0);
@@ -2722,14 +2698,14 @@ async fn should_reject_without_ban_proposal_referring_to_an_account_twice() {
     .await
     .expect_err("should be invalid");
     match *error {
-        InvalidProposalError::ReservationConflict {
+        InvalidProposalError::HoldConflict {
             transaction_hash,
             account,
-            reserved_by,
+            held_by,
         } => {
             assert_eq!(transaction_hash, t1.hash());
             assert_eq!(account, evm_account(1));
-            assert_eq!(reserved_by, t0.hash());
+            assert_eq!(held_by, t0.hash());
         }
         ref other => panic!("unexpected error {other:?}"),
     }
@@ -2909,7 +2885,7 @@ fn should_treat_evm_transaction_without_record_as_received_now() {
     );
 }
 
-/// A proposal failing the check gives up both the reservations and the holds the check took,
+/// A proposal failing the check gives up both the account holds and the holds the check took,
 /// including those of its transactions which were valid themselves.
 #[tokio::test]
 async fn should_release_holds_of_proposal_failing_the_check() {
@@ -3090,16 +3066,16 @@ fn assert_blocked_by_lock(
 ) {
     let error = result.expect_err("a locked sender should block the incoming transaction");
     match *error {
-        InvalidProposalError::ReservationConflict {
+        InvalidProposalError::HoldConflict {
             transaction_hash,
             account,
-            reserved_by,
+            held_by,
         } => {
             assert_eq!(transaction_hash, incoming.hash());
             assert_eq!(account, evm_account(sender));
-            assert_eq!(reserved_by, locked_by.hash());
+            assert_eq!(held_by, locked_by.hash());
         }
-        ref other => panic!("expected a reservation conflict, got {other:?}"),
+        ref other => panic!("expected a hold conflict, got {other:?}"),
     }
     assert!(error.is_subjective(), "a lock conflict should not ban");
     assert!(!transaction_buffer.in_flight.contains(&incoming.hash()));

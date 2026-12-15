@@ -18,8 +18,8 @@ use crate::{
     effect::{requests::BlockValidationResult, Responder},
     types::{
         appendable_block::{AddError, AppendableBlock},
-        may_reserve, subjective_ttl, InvalidProposalError, NodeId, ProposedReservation,
-        ProposedReservations, TransactionFootprint,
+        may_hold, subjective_ttl, InvalidProposalError, NodeId, ProposedHold, ProposedHolds,
+        TransactionFootprint,
     },
 };
 
@@ -122,20 +122,20 @@ pub(super) enum BlockValidationState {
         missing_signatures: HashSet<FinalitySignatureId>,
         /// The set of peers which each claim to hold all the transactions.
         holders: HashMap<NodeId, HolderState>,
-        /// The proposal's transactions which may reserve resources, in block order.
-        reserving_transactions: Vec<TransactionHash>,
-        /// The reservations of those of `reserving_transactions` added so far which reserve
-        /// resources or consume account nonces.
-        reservations: HashMap<TransactionHash, ProposedReservation>,
+        /// The proposal's transactions which may take holds, in block order.
+        holding_transactions: Vec<TransactionHash>,
+        /// The account holds of those of `holding_transactions` added so far which hold
+        /// accounts or consume account nonces.
+        account_holds: HashMap<TransactionHash, ProposedHold>,
         /// A list of responders that are awaiting an answer.
         responders: Vec<Responder<BlockValidationResult>>,
     },
     /// The proposed block with the given timestamp is valid.
     Valid {
         timestamp: Timestamp,
-        /// The proposal's transactions which reserve resources or consume account nonces, in
+        /// The proposal's transactions which hold accounts or consume account nonces, in
         /// block order.
-        reservations: ProposedReservations,
+        account_holds: ProposedHolds,
     },
     /// The proposed block with the given timestamp is invalid, and the validation error.
     ///
@@ -149,15 +149,15 @@ pub(super) enum BlockValidationState {
     },
 }
 
-/// Returns the reservations of `reserving_transactions`, in their order, taking them from
-/// `reservations`.
+/// Returns the account holds of `holding_transactions`, in their order, taking them from
+/// `account_holds`.
 fn in_block_order(
-    reserving_transactions: &[TransactionHash],
-    reservations: &mut HashMap<TransactionHash, ProposedReservation>,
-) -> ProposedReservations {
-    reserving_transactions
+    holding_transactions: &[TransactionHash],
+    account_holds: &mut HashMap<TransactionHash, ProposedHold>,
+) -> ProposedHolds {
+    holding_transactions
         .iter()
-        .filter_map(|transaction_hash| reservations.remove(transaction_hash))
+        .filter_map(|transaction_hash| account_holds.remove(transaction_hash))
         .collect()
 }
 
@@ -180,7 +180,7 @@ impl BlockValidationState {
         if transaction_count == 0 && missing_signatures.is_empty() {
             let state = BlockValidationState::Valid {
                 timestamp: proposed_block.timestamp(),
-                reservations: vec![],
+                account_holds: vec![],
             };
             return (state, Some(responder));
         }
@@ -324,12 +324,12 @@ impl BlockValidationState {
             missing_transactions,
             missing_signatures,
             holders: iter::once((sender, HolderState::Unasked)).collect(),
-            reserving_transactions: proposed_block
+            holding_transactions: proposed_block
                 .value()
                 .all_transaction_hashes()
-                .filter(may_reserve)
+                .filter(may_hold)
                 .collect(),
-            reservations: HashMap::new(),
+            account_holds: HashMap::new(),
             responders: vec![responder],
         };
 
@@ -383,10 +383,10 @@ impl BlockValidationState {
                 responders.push(responder);
                 AddResponderResult::Added
             }
-            BlockValidationState::Valid { reservations, .. } => {
+            BlockValidationState::Valid { account_holds, .. } => {
                 AddResponderResult::ValidationCompleted {
                     responder,
-                    response_to_send: Ok(reservations.clone()),
+                    response_to_send: Ok(account_holds.clone()),
                 }
             }
             BlockValidationState::Invalid { error, .. } => {
@@ -516,8 +516,8 @@ impl BlockValidationState {
                 appendable_block,
                 missing_transactions,
                 missing_signatures,
-                reserving_transactions,
-                reservations,
+                holding_transactions,
+                account_holds,
                 responders,
                 ..
             } => {
@@ -589,14 +589,14 @@ impl BlockValidationState {
                     Ok(_) => {
                         // Kept for checking the proposal against the transactions in flight and
                         // the accounts' nonces once it is otherwise valid.
-                        let reservation = footprint.reservation();
+                        let account_hold = footprint.account_hold();
                         let nonce_use = footprint.nonce_use();
-                        if reservation.is_some() || nonce_use.is_some() {
-                            reservations.insert(
+                        if account_hold.is_some() || nonce_use.is_some() {
+                            account_holds.insert(
                                 *transaction_hash,
-                                ProposedReservation {
+                                ProposedHold {
                                     transaction_hash: *transaction_hash,
-                                    reservation,
+                                    account_hold,
                                     nonce_use,
                                 },
                             );
@@ -617,7 +617,7 @@ impl BlockValidationState {
                         );
                         let new_state = BlockValidationState::Valid {
                             timestamp: appendable_block.timestamp(),
-                            reservations: in_block_order(reserving_transactions, reservations),
+                            account_holds: in_block_order(holding_transactions, account_holds),
                         };
                         (new_state, mem::take(responders))
                     }
@@ -650,8 +650,8 @@ impl BlockValidationState {
                 appendable_block,
                 missing_transactions,
                 missing_signatures,
-                reserving_transactions,
-                reservations,
+                holding_transactions,
+                account_holds,
                 responders,
                 ..
             } => {
@@ -663,7 +663,7 @@ impl BlockValidationState {
                     );
                     let new_state = BlockValidationState::Valid {
                         timestamp: appendable_block.timestamp(),
-                        reservations: in_block_order(reserving_transactions, reservations),
+                        account_holds: in_block_order(holding_transactions, account_holds),
                     };
                     (new_state, mem::take(responders))
                 } else {
@@ -1259,7 +1259,7 @@ mod tests {
     fn should_not_add_responder_if_valid() {
         let mut state = BlockValidationState::Valid {
             timestamp: Timestamp::from(1000),
-            reservations: vec![],
+            account_holds: vec![],
         };
         let add_responder_result = state.add_responder(new_responder());
         assert!(matches!(
@@ -1458,7 +1458,7 @@ mod tests {
     fn start_fetching_should_return_validation_succeeded_if_valid() {
         let mut state = BlockValidationState::Valid {
             timestamp: Timestamp::from(1000),
-            reservations: vec![],
+            account_holds: vec![],
         };
         let maybe_start_fetching = state.start_fetching();
         assert_eq!(

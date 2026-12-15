@@ -605,7 +605,7 @@ transaction buffer.
 ## Multiple Transactions Per Sender
 
 A sender may have several EVM transactions pending, but only one of them may be
-in flight at a time. Only a transaction's sender is reserved: the accounts of
+in flight at a time. Only a transaction's sender is held: the accounts of
 its EIP-7702 authorization list are not.
 
 - **Admission.** The acceptor checks nonces against the latest executed state

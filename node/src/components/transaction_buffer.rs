@@ -43,8 +43,8 @@ use crate::{
     storage::Storage,
     types::{
         appendable_block::{AddError, AppendableBlock},
-        may_reserve, AccountAddress, FinalizedBlock, InvalidProposalError, NonceChain, NonceUse,
-        ProposedReservation, ProposedReservations, TransactionFootprint, TransactionReservation,
+        may_hold, AccountAddress, FinalizedBlock, Hold, InvalidProposalError, NonceChain, NonceUse,
+        ProposedHold, ProposedHolds, TransactionFootprint,
     },
     NodeRng,
 };
@@ -52,7 +52,7 @@ pub(crate) use config::Config;
 pub(crate) use event::{Event, EvmNonceWrites};
 use event::{FetchedNonces, ProposalCheck};
 use evm_nonce_cache::{EvmNonceCache, ExecutedTip};
-use in_flight::{Conflict, InFlightReservations};
+use in_flight::{Conflict, InFlightHolds};
 
 use crate::effect::{requests::ContractRuntimeRequest, Responder};
 use metrics::Metrics;
@@ -68,10 +68,10 @@ const COMPONENT_NAME: &str = "transaction_buffer";
 ///
 /// An EVM transaction is only proposed if it is valid at its position in the block:
 ///
-/// * Its sender's account, the only one it reserves, may not be reserved by another in-flight
-///   transaction (see [`InFlightReservations`]), whatever the nonces. The account's nonce can't be
+/// * Its sender's account, the only one it holds, may not be held by another in-flight
+///   transaction (see [`InFlightHolds`]), whatever the nonces. The account's nonce can't be
 ///   known until that transaction's block has executed.
-/// * Its sender's account may not be reserved by a transaction placed earlier in the block.
+/// * Its sender's account may not be held by a transaction placed earlier in the block.
 /// * Its nonce must be its sender's next one: the sender's nonce in the state of the highest
 ///   executed block (see [`EvmNonceCache`]), advanced past the EVM transactions placed earlier in
 ///   the block (see [`NonceChain`]). Block validation checks the same. Its authorizations' nonces
@@ -119,8 +119,8 @@ pub(crate) struct TransactionBuffer {
     hold: BTreeMap<Timestamp, HashSet<TransactionHash>>,
     // Transaction hashes that should not be proposed, ever.
     dead: HashSet<TransactionHash>,
-    // The resources reserved by transactions in flight.
-    in_flight: InFlightReservations,
+    // The accounts held by transactions in flight.
+    in_flight: InFlightHolds,
     // The heights of blocks this node saw finalized which have not executed yet. When such a block
     // executes, each of its EVM transactions must still hold its sender's account.
     finalized_heights: BTreeSet<u64>,
@@ -145,7 +145,7 @@ impl TransactionBuffer {
             buffer: HashMap::new(),
             hold: BTreeMap::new(),
             dead: HashSet::new(),
-            in_flight: InFlightReservations::default(),
+            in_flight: InFlightHolds::default(),
             finalized_heights: BTreeSet::new(),
             evm_nonce_cache: EvmNonceCache::new(
                 cfg.evm_nonce_cache_capacity,
@@ -367,12 +367,12 @@ impl TransactionBuffer {
             .ignore()
     }
 
-    /// Records the reservations of the transactions of a proposal at `proposal_timestamp`, or of
+    /// Records the account holds of the transactions of a proposal at `proposal_timestamp`, or of
     /// the finalized block at `finalized_height`.
     ///
     /// Transactions whose bodies the buffer doesn't hold are read from storage first, e.g. after a
     /// restart, when the consensus protocol replays the proposals it had accepted.
-    fn reserve_transactions<REv>(
+    fn record_account_holds<REv>(
         &mut self,
         effect_builder: EffectBuilder<REv>,
         proposal_timestamp: Timestamp,
@@ -391,22 +391,22 @@ impl TransactionBuffer {
             {
                 continue;
             }
-            let maybe_reservation = self
+            let maybe_account_hold = self
                 .buffer
                 .get(&transaction_hash)
                 .and_then(|(_, maybe_footprint)| maybe_footprint.as_ref())
-                .map(|footprint| footprint.reservation());
-            match maybe_reservation {
+                .map(|footprint| footprint.account_hold());
+            match maybe_account_hold {
                 Some(None) => {}
-                Some(Some(reservation)) => {
-                    self.in_flight.reserve(
+                Some(Some(account_hold)) => {
+                    self.in_flight.hold(
                         transaction_hash,
-                        reservation,
+                        account_hold,
                         proposal_timestamp,
                         finalized_height,
                     );
                 }
-                None if may_reserve(&transaction_hash) => missing.push(transaction_hash),
+                None if may_hold(&transaction_hash) => missing.push(transaction_hash),
                 None => {}
             }
         }
@@ -414,26 +414,29 @@ impl TransactionBuffer {
             return Effects::new();
         }
         effect_builder
-            .get_transaction_reservations_from_storage(missing)
-            .event(move |reservations| Event::TransactionsToReserveLoaded {
+            .get_transactions_from_storage(missing)
+            .event(move |transactions| Event::AccountHoldsLoaded {
                 proposal_timestamp,
                 finalized_height,
-                reservations,
+                // Transactions not stored are skipped.
+                account_holds: transactions
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(transaction, _approvals)| {
+                        Some((transaction.hash(), Hold::of_transaction(&transaction)?))
+                    })
+                    .collect(),
             })
     }
 
-    /// Records the reservations of transactions read from storage.
-    fn reserve_loaded_transactions(
+    /// Records the account holds of transactions read from storage.
+    fn record_loaded_account_holds(
         &mut self,
         proposal_timestamp: Timestamp,
         finalized_height: Option<u64>,
-        reservations: Vec<TransactionReservation>,
+        account_holds: Vec<(TransactionHash, Hold)>,
     ) {
-        for TransactionReservation {
-            transaction_hash,
-            reservation,
-        } in reservations
-        {
+        for (transaction_hash, account_hold) in account_holds {
             // The transaction's block may have executed while it was being read.
             if self
                 .in_flight
@@ -442,9 +445,9 @@ impl TransactionBuffer {
             {
                 continue;
             }
-            self.in_flight.reserve(
+            self.in_flight.hold(
                 transaction_hash,
-                reservation,
+                account_hold,
                 proposal_timestamp,
                 finalized_height,
             );
@@ -482,17 +485,17 @@ impl TransactionBuffer {
     /// In block order, no transaction may refer to an account which is in flight, whatever the
     /// nonces, i.e. one referred to by another transaction this node considers in flight, or by an
     /// earlier transaction of the proposal, which would be in flight alongside it. Either is a
-    /// `ReservationConflict`. Nor may a transaction itself be in
+    /// `HoldConflict`. Nor may a transaction itself be in
     /// flight for another block: at most one of the blocks including it can be finalized, and this
     /// node holds it for the one it accepted first. That is a `TransactionInFlight`. Both are
     /// subjective, so the proposal is rejected without banning its proposer.
     ///
-    /// Otherwise the reservations are taken in this same step, so that no other proposal can pass
+    /// Otherwise the account holds are taken in this same step, so that no other proposal can pass
     /// this check, and this node doesn't propose a transaction, with any of the accounts. The
     /// transactions themselves are put on hold for the proposal's timestamp in the same step, so
     /// that this node doesn't propose them either while they are in flight. Both are given up
     /// again if the nonces then turn out invalid. Nonces not cached are read from global state.
-    fn check_evm_reservations<REv>(
+    fn check_evm_holds<REv>(
         &mut self,
         effect_builder: EffectBuilder<REv>,
         mut check: Box<ProposalCheck>,
@@ -503,20 +506,20 @@ impl TransactionBuffer {
         // The transaction of the proposal referring to each account so far.
         let mut proposal_users: HashMap<AccountAddress, TransactionHash> = HashMap::new();
         let mut maybe_conflict = None;
-        for ProposedReservation {
+        for ProposedHold {
             transaction_hash,
-            reservation,
+            account_hold,
             ..
-        } in &check.reservations
+        } in &check.account_holds
         {
-            let Some(reservation) = *reservation else {
+            let Some(account_hold) = *account_hold else {
                 continue;
             };
-            let account = *reservation.account();
+            let account = *account_hold.account();
             maybe_conflict = match proposal_users.entry(account) {
                 hash_map::Entry::Occupied(entry) => Some(Conflict::Account {
                     account,
-                    reserved_by: *entry.get(),
+                    held_by: *entry.get(),
                 }),
                 hash_map::Entry::Vacant(entry) => {
                     let _ = entry.insert(*transaction_hash);
@@ -525,16 +528,13 @@ impl TransactionBuffer {
             }
             .or_else(|| {
                 self.in_flight
-                    .conflict(transaction_hash, reservation, check.timestamp)
+                    .conflict(transaction_hash, account_hold, check.timestamp)
             })
             .map(|conflict| match conflict {
-                Conflict::Account {
-                    account,
-                    reserved_by,
-                } => InvalidProposalError::ReservationConflict {
+                Conflict::Account { account, held_by } => InvalidProposalError::HoldConflict {
                     transaction_hash: *transaction_hash,
                     account,
-                    reserved_by,
+                    held_by,
                 },
                 Conflict::Transaction { held_for } => InvalidProposalError::TransactionInFlight {
                     transaction_hash: *transaction_hash,
@@ -548,7 +548,7 @@ impl TransactionBuffer {
         if let Some(conflict) = maybe_conflict {
             return self.finish_proposal_check(*check, Err(Box::new(conflict)));
         }
-        let Some(first) = check.reservations.first() else {
+        let Some(first) = check.account_holds.first() else {
             return self.finish_proposal_check(*check, Ok(()));
         };
         let Some(tip) = self.evm_nonce_cache.tip() else {
@@ -557,16 +557,16 @@ impl TransactionBuffer {
             };
             return self.finish_proposal_check(*check, Err(Box::new(error)));
         };
-        for ProposedReservation {
+        for ProposedHold {
             transaction_hash,
-            reservation,
+            account_hold,
             ..
-        } in &check.reservations
+        } in &check.account_holds
         {
-            if let Some(reservation) = *reservation {
+            if let Some(account_hold) = *account_hold {
                 if self
                     .in_flight
-                    .take(*transaction_hash, reservation, check.timestamp)
+                    .take(*transaction_hash, account_hold, check.timestamp)
                 {
                     check.taken.push(*transaction_hash);
                 }
@@ -578,21 +578,21 @@ impl TransactionBuffer {
         self.update_all_metrics();
         // Only the accounts whose nonces the proposal consumes need their nonces checked.
         let accounts: BTreeSet<AccountAddress> = check
-            .reservations
+            .account_holds
             .iter()
             .filter_map(|proposed| proposed.nonce_use)
             .map(|nonce_use| nonce_use.account)
             .collect();
         let missing = self.evm_nonce_cache.missing(&accounts);
         if missing.is_empty() {
-            let result = self.check_evm_nonce_chain(&check.reservations, &HashMap::new());
+            let result = self.check_evm_nonce_chain(&check.account_holds, &HashMap::new());
             return self.finish_proposal_check(*check, result);
         }
         fetch_evm_nonces(effect_builder, tip, missing)
             .event(move |nonces| Event::ProposalEvmNoncesFetched { tip, nonces, check })
     }
 
-    /// Responds with the result of a proposal check, giving up the reservations and holds it took
+    /// Responds with the result of a proposal check, giving up the account holds and holds it took
     /// if the proposal is invalid.
     ///
     /// This check is the last step of validating a proposal, so if it passes this node votes for
@@ -646,7 +646,7 @@ impl TransactionBuffer {
         const MAX_ATTEMPTS: u8 = 3;
 
         let transaction_hash = check
-            .reservations
+            .account_holds
             .first()
             .map(|proposed| proposed.transaction_hash)
             .expect("nonces are only fetched for a non-empty block");
@@ -663,18 +663,18 @@ impl TransactionBuffer {
             tip,
             fetched.iter().map(|(account, nonce)| (*account, *nonce)),
         ) {
-            // A block executed meanwhile, changing the reservations and the state to check
+            // A block executed meanwhile, changing the account holds and the state to check
             // against: start over.
             if check.attempt + 1 < MAX_ATTEMPTS {
                 for transaction_hash in mem::take(&mut check.taken) {
                     self.in_flight.give_up(&transaction_hash, check.timestamp);
                 }
                 check.attempt += 1;
-                return self.check_evm_reservations(effect_builder, check);
+                return self.check_evm_holds(effect_builder, check);
             }
             return self.finish_proposal_check(*check, Err(Box::new(unavailable)));
         }
-        let result = self.check_evm_nonce_chain(&check.reservations, &fetched);
+        let result = self.check_evm_nonce_chain(&check.account_holds, &fetched);
         self.finish_proposal_check(*check, result)
     }
 
@@ -685,11 +685,11 @@ impl TransactionBuffer {
     /// the cache.
     fn check_evm_nonce_chain(
         &mut self,
-        reservations: &ProposedReservations,
+        account_holds: &ProposedHolds,
         fetched: &HashMap<AccountAddress, u64>,
     ) -> Result<(), Box<InvalidProposalError>> {
         let mut chain = NonceChain::default();
-        for proposed in reservations {
+        for proposed in account_holds {
             let Some(nonce_use) = proposed.nonce_use else {
                 continue;
             };
@@ -773,7 +773,7 @@ impl TransactionBuffer {
         }
     }
 
-    /// Update holds and in-flight reservations considering a new proposed block, which this node
+    /// Update holds and in-flight account holds considering a new proposed block, which this node
     /// made or accepted as valid.
     fn register_block_proposed<REv>(
         &mut self,
@@ -813,7 +813,7 @@ impl TransactionBuffer {
                 .unwrap_or(i64::MIN),
         );
         let transaction_hashes = proposed_block.value().all_transaction_hashes().collect();
-        self.reserve_transactions(effect_builder, *timestamp, None, transaction_hashes)
+        self.record_account_holds(effect_builder, *timestamp, None, transaction_hashes)
     }
 
     /// Puts `transaction_hash` on hold for a proposed block at `timestamp`.
@@ -875,10 +875,10 @@ impl TransactionBuffer {
 
     /// Update buffer and holds considering a new block, which has executed.
     ///
-    /// The block's transactions are dead and their holds lapse; the resources its transactions,
-    /// of any kind, reserved are released, as are those of blocks finalized at or below it and of
-    /// proposals it shows were abandoned. `evm_nonce_writes` move the EVM nonce cache to the state
-    /// after it.
+    /// The block's transactions are dead and their holds lapse; the account holds of its
+    /// transactions, of any kind, are released, as are those of blocks finalized at or below it
+    /// and of proposals it shows were abandoned. `evm_nonce_writes` move the EVM nonce cache to the
+    /// state after it.
     ///
     /// If this node saw the block finalized, each of its EVM transactions must still hold its
     /// sender's account: it was locked when the block was proposed or finalized at the latest, and
@@ -903,7 +903,7 @@ impl TransactionBuffer {
             .split_off(&block_height.saturating_add(1));
         self.register_transactions(timestamp, block.all_transactions());
         // The cache moves to the state after the block in the same step as the block's
-        // reservations are released, so a released account's nonce is never read from an older
+        // account holds are released, so a released account's nonce is never read from an older
         // state.
         self.evm_nonce_cache.apply_executed_block(
             ExecutedTip {
@@ -935,7 +935,7 @@ impl TransactionBuffer {
         }
         block
             .all_transactions()
-            .filter(|transaction_hash| may_reserve(transaction_hash))
+            .filter(|transaction_hash| may_hold(transaction_hash))
             .filter(|transaction_hash| !self.in_flight.holds_account(transaction_hash))
             .copied()
             .collect()
@@ -966,8 +966,8 @@ impl TransactionBuffer {
 
     /// Update buffer and holds considering new finalized block.
     ///
-    /// The resources its transactions reserve stay reserved until it has executed, and the
-    /// reservations of abandoned proposals lapse.
+    /// The account holds of its transactions stay until it has executed, and the account holds
+    /// of abandoned proposals lapse.
     fn register_block_finalized<REv>(
         &mut self,
         effect_builder: EffectBuilder<REv>,
@@ -980,7 +980,7 @@ impl TransactionBuffer {
         let timestamp = finalized_block.timestamp;
         debug!(%timestamp, "TransactionBuffer: register_block_finalized({}) timestamp finalized", block_height);
         // After a restart the consensus protocol may replay blocks which have already executed:
-        // `reserve_transactions` skips their transactions.
+        // `record_account_holds` skips their transactions.
         let transaction_hashes = finalized_block.all_transactions().copied().collect();
         // After a restart the consensus protocol may replay blocks which have already executed.
         if self
@@ -991,7 +991,7 @@ impl TransactionBuffer {
             let _ = self.finalized_heights.insert(block_height);
         }
         self.register_transactions(timestamp, finalized_block.all_transactions());
-        let effects = self.reserve_transactions(
+        let effects = self.record_account_holds(
             effect_builder,
             timestamp,
             Some(block_height),
@@ -1018,7 +1018,7 @@ impl TransactionBuffer {
     }
 
     /// Returns the cached nonces of the accounts of transactions proposable at `timestamp` which
-    /// reserve no account another in-flight transaction has reserved.
+    /// hold no account another in-flight transaction holds.
     fn cached_evm_nonces(
         &mut self,
         current_era_gas_price: u8,
@@ -1042,7 +1042,7 @@ impl TransactionBuffer {
             .iter()
             .filter_map(|(transaction_hash, (_, maybe_footprint))| {
                 let footprint = maybe_footprint.as_ref()?;
-                let reservation = footprint.reservation()?;
+                let account_hold = footprint.account_hold()?;
                 if footprint.gas_price_tolerance() < current_era_gas_price
                     || self.dead.contains(transaction_hash)
                     || self
@@ -1054,7 +1054,7 @@ impl TransactionBuffer {
                 }
                 if self
                     .in_flight
-                    .conflict(transaction_hash, reservation, timestamp)
+                    .conflict(transaction_hash, account_hold, timestamp)
                     .is_some()
                 {
                     return None;
@@ -1064,7 +1064,7 @@ impl TransactionBuffer {
             .collect()
     }
 
-    /// Returns whether the transaction of `footprint`, which reserves resources or consumes an
+    /// Returns whether the transaction of `footprint`, which holds an account or consumes an
     /// account nonce, can be added to a proposal at `timestamp` at its current position.
     fn evm_proposability(
         &self,
@@ -1072,16 +1072,16 @@ impl TransactionBuffer {
         footprint: &TransactionFootprint,
         state_nonces: &HashMap<AccountAddress, u64>,
         nonce_chain: &NonceChain,
-        reserved_accounts: &HashSet<AccountAddress>,
+        held_accounts: &HashSet<AccountAddress>,
     ) -> EvmProposability {
         let transaction_hash = &footprint.transaction_hash();
-        let reserved_account = footprint
-            .reservation()
-            .map(|reservation| *reservation.account());
+        let held_account = footprint
+            .account_hold()
+            .map(|account_hold| *account_hold.account());
         let nonce_use = footprint.nonce_use();
-        if let Some(conflict) = footprint.reservation().and_then(|reservation| {
+        if let Some(conflict) = footprint.account_hold().and_then(|account_hold| {
             self.in_flight
-                .conflict(transaction_hash, reservation, timestamp)
+                .conflict(transaction_hash, account_hold, timestamp)
         }) {
             debug!(
                 %transaction_hash, ?conflict,
@@ -1105,12 +1105,10 @@ impl TransactionBuffer {
                 }
             }
         }
-        if let Some(account) =
-            reserved_account.filter(|account| reserved_accounts.contains(account))
-        {
+        if let Some(account) = held_account.filter(|account| held_accounts.contains(account)) {
             debug!(
                 %transaction_hash, %account,
-                "TransactionBuffer: account reserved by a transaction placed earlier in the block"
+                "TransactionBuffer: account held by a transaction placed earlier in the block"
             );
             return EvmProposability::NotNow;
         }
@@ -1211,10 +1209,10 @@ impl TransactionBuffer {
         // reads missing nonces from global state beforehand.
         let state_nonces = self.cached_evm_nonces(current_era_gas_price, timestamp);
         let mut evm_nonce_chain = NonceChain::default();
-        // The accounts reserved by the transactions placed in the block.
-        let mut reserved_accounts: HashSet<AccountAddress> = HashSet::new();
+        // The accounts held by the transactions placed in the block.
+        let mut held_accounts: HashSet<AccountAddress> = HashSet::new();
         let mut consumed_evm_transactions = vec![];
-        let mut proposed_evm_reservations = vec![];
+        let mut proposed_evm_holds = vec![];
 
         let mut buckets = self.buckets(current_era_gas_price);
         let mut payload_hashes_queue: VecDeque<_> = buckets.keys().cloned().collect();
@@ -1261,15 +1259,15 @@ impl TransactionBuffer {
                 }
                 continue;
             }
-            let reservation = footprint.reservation();
+            let account_hold = footprint.account_hold();
             let nonce_use = footprint.nonce_use();
-            if reservation.is_some() || nonce_use.is_some() {
+            if account_hold.is_some() || nonce_use.is_some() {
                 match self.evm_proposability(
                     timestamp,
                     footprint,
                     &state_nonces,
                     &evm_nonce_chain,
-                    &reserved_accounts,
+                    &held_accounts,
                 ) {
                     EvmProposability::Proposable => {}
                     EvmProposability::Consumed => {
@@ -1291,9 +1289,9 @@ impl TransactionBuffer {
                     if let Some(nonce_use) = nonce_use {
                         evm_nonce_chain.advance(nonce_use);
                     }
-                    if let Some(reservation) = reservation {
-                        let _ = reserved_accounts.insert(*reservation.account());
-                        proposed_evm_reservations.push((transaction_hash, reservation));
+                    if let Some(account_hold) = account_hold {
+                        let _ = held_accounts.insert(*account_hold.account());
+                        proposed_evm_holds.push((transaction_hash, account_hold));
                     }
                 }
                 Err(error) => {
@@ -1389,9 +1387,9 @@ impl TransactionBuffer {
             self.dead.insert(transaction_hash);
         }
         // This node's own proposal puts its EVM transactions in flight.
-        for (transaction_hash, reservation) in proposed_evm_reservations {
+        for (transaction_hash, account_hold) in proposed_evm_holds {
             self.in_flight
-                .reserve(transaction_hash, reservation, timestamp, None);
+                .hold(transaction_hash, account_hold, timestamp, None);
         }
 
         // Put a hold on all proposed transactions / transfers and update metrics
@@ -1602,7 +1600,7 @@ where
                     | Event::Expire
                     | Event::UpdateEraGasPrice { .. }
                     | Event::GetGasPriceResult(_, _, _, _, _)
-                    | Event::TransactionsToReserveLoaded { .. }
+                    | Event::AccountHoldsLoaded { .. }
                     | Event::AppendableBlockEvmNoncesFetched { .. }
                     | Event::ProposalEvmNoncesFetched { .. } => {
                         warn!(
@@ -1665,14 +1663,14 @@ where
                 Event::Request(TransactionBufferRequest::CheckEvmNonces {
                     proposed_block,
                     proposed_block_height,
-                    reservations,
+                    account_holds,
                     responder,
-                }) => self.check_evm_reservations(
+                }) => self.check_evm_holds(
                     effect_builder,
                     Box::new(ProposalCheck {
                         timestamp: proposed_block.context().timestamp(),
                         height: proposed_block_height,
-                        reservations,
+                        account_holds,
                         transaction_hashes: proposed_block
                             .value()
                             .all_transaction_hashes()
@@ -1704,15 +1702,15 @@ where
                 Event::ProposalEvmNoncesFetched { tip, nonces, check } => {
                     self.handle_proposal_evm_nonces_fetched(effect_builder, tip, nonces, check)
                 }
-                Event::TransactionsToReserveLoaded {
+                Event::AccountHoldsLoaded {
                     proposal_timestamp,
                     finalized_height,
-                    reservations,
+                    account_holds,
                 } => {
-                    self.reserve_loaded_transactions(
+                    self.record_loaded_account_holds(
                         proposal_timestamp,
                         finalized_height,
-                        reservations,
+                        account_holds,
                     );
                     Effects::new()
                 }

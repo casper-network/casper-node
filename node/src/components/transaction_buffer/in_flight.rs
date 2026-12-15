@@ -1,4 +1,4 @@
-//! The resources reserved by transactions in flight.
+//! The accounts held by transactions in flight.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use casper_types::{Timestamp, TransactionHash};
 
-use crate::types::{AccountAddress, Reservation};
+use crate::types::{AccountAddress, Hold};
 
 /// The block a transaction in flight is held for.
 #[derive(Clone, Copy, PartialEq, Eq, DataSize, Debug)]
@@ -33,17 +33,17 @@ impl HeldFor {
 
 #[derive(DataSize, Debug)]
 struct InFlight {
-    reservation: Reservation,
+    account_hold: Hold,
     held_for: HeldFor,
 }
 
 /// Why a transaction can't be included in a proposal while other transactions are in flight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Conflict {
-    /// Another transaction in flight reserves the same account.
+    /// Another transaction in flight holds the same account.
     Account {
         account: AccountAddress,
-        reserved_by: TransactionHash,
+        held_by: TransactionHash,
     },
     /// The transaction itself is in flight, held for a block with another timestamp. At most one
     /// of the blocks including it can be finalized, so this node accepts only one of them while
@@ -51,7 +51,7 @@ pub(super) enum Conflict {
     Transaction { held_for: Timestamp },
 }
 
-/// The resources reserved by transactions in flight: in a block which was proposed, by this node
+/// The accounts held by transactions in flight: in a block which was proposed, by this node
 /// or by another one whose proposal this node accepted, or in a finalized block which has not
 /// executed yet.
 ///
@@ -63,24 +63,24 @@ pub(super) enum Conflict {
 /// That block is not necessarily the one which is finalized with the transaction. If another
 /// proposal including it is finalized instead, the transaction is then held for that block. If a
 /// block with a timestamp at or after that of the proposal it is held for is finalized without it,
-/// that proposal was abandoned, and its reservation is released. Once the finalized block it is
-/// held for has executed, so is the reservation.
+/// that proposal was abandoned, and its account hold is released. Once the finalized block it is
+/// held for has executed, so is the account hold.
 #[derive(DataSize, Debug, Default)]
-pub(super) struct InFlightReservations {
+pub(super) struct InFlightHolds {
     by_transaction: HashMap<TransactionHash, InFlight>,
     by_account: BTreeMap<AccountAddress, BTreeSet<TransactionHash>>,
 }
 
-impl InFlightReservations {
-    /// Records the `reservation` of `transaction_hash`, which was included in a proposal at
+impl InFlightHolds {
+    /// Records the `account_hold` of `transaction_hash`, which was included in a proposal at
     /// `proposal_timestamp`, and in the finalized block at `finalized_height`, if any.
     ///
     /// If the transaction is already in flight, this records the inclusion as
-    /// [`InFlightReservations::include`] does.
-    pub(super) fn reserve(
+    /// [`InFlightHolds::include`] does.
+    pub(super) fn hold(
         &mut self,
         transaction_hash: TransactionHash,
-        reservation: Reservation,
+        account_hold: Hold,
         proposal_timestamp: Timestamp,
         finalized_height: Option<u64>,
     ) {
@@ -89,7 +89,7 @@ impl InFlightReservations {
         }
         let _ = self
             .by_account
-            .entry(*reservation.account())
+            .entry(*account_hold.account())
             .or_default()
             .insert(transaction_hash);
         let held_for = match finalized_height {
@@ -102,31 +102,31 @@ impl InFlightReservations {
         let _ = self.by_transaction.insert(
             transaction_hash,
             InFlight {
-                reservation,
+                account_hold,
                 held_for,
             },
         );
     }
 
-    /// Takes the `reservation` of `transaction_hash` for a proposal at `proposal_timestamp` which
-    /// is still being checked, and which [`InFlightReservations::conflict`] found no conflict for.
+    /// Takes the `account_hold` of `transaction_hash` for a proposal at `proposal_timestamp` which
+    /// is still being checked, and which [`InFlightHolds::conflict`] found no conflict for.
     ///
     /// Returns `false` if the transaction was already in flight, for this proposal, in which case
-    /// it must not be given up by [`InFlightReservations::give_up`] if the check fails.
+    /// it must not be given up by [`InFlightHolds::give_up`] if the check fails.
     pub(super) fn take(
         &mut self,
         transaction_hash: TransactionHash,
-        reservation: Reservation,
+        account_hold: Hold,
         proposal_timestamp: Timestamp,
     ) -> bool {
         if self.by_transaction.contains_key(&transaction_hash) {
             return false;
         }
-        self.reserve(transaction_hash, reservation, proposal_timestamp, None);
+        self.hold(transaction_hash, account_hold, proposal_timestamp, None);
         true
     }
 
-    /// Gives up the reservation taken for a proposal at `proposal_timestamp` which turned out
+    /// Gives up the account hold taken for a proposal at `proposal_timestamp` which turned out
     /// invalid. It stays held if the transaction is now held for another block.
     pub(super) fn give_up(
         &mut self,
@@ -199,12 +199,12 @@ impl InFlightReservations {
         true
     }
 
-    /// Releases the reservation of a transaction, e.g. once it has executed.
+    /// Releases the account hold of a transaction, e.g. once it has executed.
     pub(super) fn release(&mut self, transaction_hash: &TransactionHash) {
         let Some(in_flight) = self.by_transaction.remove(transaction_hash) else {
             return;
         };
-        let account = in_flight.reservation.account();
+        let account = in_flight.account_hold.account();
         if let Some(holders) = self.by_account.get_mut(account) {
             let _ = holders.remove(transaction_hash);
             if holders.is_empty() {
@@ -213,7 +213,7 @@ impl InFlightReservations {
         }
     }
 
-    /// Releases the reservation of transactions held for a proposal with a timestamp no later
+    /// Releases the account holds of transactions held for a proposal with a timestamp no later
     /// than `finalized_timestamp`, the timestamp of a finalized block which didn't include them:
     /// that proposal was abandoned.
     ///
@@ -232,13 +232,13 @@ impl InFlightReservations {
         for transaction_hash in abandoned {
             debug!(
                 %transaction_hash,
-                "TransactionBuffer: releasing reservation of abandoned proposal"
+                "TransactionBuffer: releasing account hold of abandoned proposal"
             );
             self.release(&transaction_hash);
         }
     }
 
-    /// Releases the reservation of transactions held for finalized blocks at or below
+    /// Releases the account holds of transactions held for finalized blocks at or below
     /// `executed_height`, the height of an executed block: those blocks have executed too.
     pub(super) fn release_executed(&mut self, executed_height: u64) {
         let executed: Vec<TransactionHash> = self
@@ -255,14 +255,14 @@ impl InFlightReservations {
         }
     }
 
-    /// Returns why `transaction_hash`, which reserves `reservation`, can't be included in a
+    /// Returns why `transaction_hash`, which takes `account_hold`, can't be included in a
     /// proposal at `proposal_timestamp`, if it can't: because another transaction in flight
-    /// reserves the same account, or because the transaction itself is in flight, held for a block
+    /// holds the same account, or because the transaction itself is in flight, held for a block
     /// with another timestamp.
     pub(super) fn conflict(
         &self,
         transaction_hash: &TransactionHash,
-        reservation: Reservation,
+        account_hold: Hold,
         proposal_timestamp: Timestamp,
     ) -> Option<Conflict> {
         if let Some(in_flight) = self.by_transaction.get(transaction_hash) {
@@ -271,35 +271,35 @@ impl InFlightReservations {
                 return Some(Conflict::Transaction { held_for });
             }
         }
-        let account = *reservation.account();
-        let reserved_by = self
+        let account = *account_hold.account();
+        let held_by = self
             .by_account
             .get(&account)?
             .iter()
             .find(|holder| *holder != transaction_hash)?;
         Some(Conflict::Account {
             account,
-            reserved_by: *reserved_by,
+            held_by: *held_by,
         })
     }
 
-    /// Whether `transaction_hash` is in flight and holds the account it reserves.
+    /// Whether `transaction_hash` is in flight and still holds its account.
     pub(super) fn holds_account(&self, transaction_hash: &TransactionHash) -> bool {
         self.by_transaction
             .get(transaction_hash)
             .is_some_and(|in_flight| {
                 self.by_account
-                    .get(in_flight.reservation.account())
+                    .get(in_flight.account_hold.account())
                     .is_some_and(|holders| holders.contains(transaction_hash))
             })
     }
 
-    /// Returns the reservation of `transaction_hash`, if in flight.
+    /// Returns the account hold of `transaction_hash`, if in flight.
     #[cfg(test)]
-    pub(super) fn get(&self, transaction_hash: &TransactionHash) -> Option<Reservation> {
+    pub(super) fn get(&self, transaction_hash: &TransactionHash) -> Option<Hold> {
         self.by_transaction
             .get(transaction_hash)
-            .map(|in_flight| in_flight.reservation)
+            .map(|in_flight| in_flight.account_hold)
     }
 
     /// Whether `transaction_hash` is in flight.
@@ -324,8 +324,8 @@ mod tests {
         AccountAddress::Evm(evm::Address::new([byte; evm::ADDRESS_LENGTH]))
     }
 
-    fn lock(byte: u8) -> Reservation {
-        Reservation::Account(account(byte))
+    fn account_hold(byte: u8) -> Hold {
+        Hold::Account(account(byte))
     }
 
     #[test]
@@ -335,29 +335,29 @@ mod tests {
         let t1 = t0.saturating_add(TimeDiff::from_millis(1));
         let first = TransactionHash::random(&mut rng);
         let second = TransactionHash::random(&mut rng);
-        let mut in_flight = InFlightReservations::default();
-        in_flight.reserve(first, lock(2), t0, None);
+        let mut in_flight = InFlightHolds::default();
+        in_flight.hold(first, account_hold(2), t0, None);
 
         // The transaction itself, in the proposal it is held for.
-        assert_eq!(in_flight.conflict(&first, lock(2), t0), None);
+        assert_eq!(in_flight.conflict(&first, account_hold(2), t0), None);
         // The transaction itself, in another proposal.
         assert_eq!(
-            in_flight.conflict(&first, lock(2), t1),
+            in_flight.conflict(&first, account_hold(2), t1),
             Some(Conflict::Transaction { held_for: t0 })
         );
         // Another transaction with the same account.
         assert_eq!(
-            in_flight.conflict(&second, lock(2), t0),
+            in_flight.conflict(&second, account_hold(2), t0),
             Some(Conflict::Account {
                 account: account(2),
-                reserved_by: first
+                held_by: first
             })
         );
-        assert_eq!(in_flight.conflict(&second, lock(3), t1), None);
+        assert_eq!(in_flight.conflict(&second, account_hold(3), t1), None);
 
         in_flight.release(&first);
-        assert_eq!(in_flight.conflict(&first, lock(2), t1), None);
-        assert_eq!(in_flight.conflict(&second, lock(2), t0), None);
+        assert_eq!(in_flight.conflict(&first, account_hold(2), t1), None);
+        assert_eq!(in_flight.conflict(&second, account_hold(2), t0), None);
         assert_eq!(in_flight.len(), 0);
         assert!(in_flight.by_account.is_empty());
     }
@@ -368,11 +368,11 @@ mod tests {
         let t0 = Timestamp::zero();
         let t1 = t0.saturating_add(TimeDiff::from_millis(1));
         let transaction = TransactionHash::random(&mut rng);
-        let mut in_flight = InFlightReservations::default();
+        let mut in_flight = InFlightHolds::default();
 
-        assert!(in_flight.take(transaction, lock(1), t0));
+        assert!(in_flight.take(transaction, account_hold(1), t0));
         // Already held for this proposal: nothing more is taken.
-        assert!(!in_flight.take(transaction, lock(1), t0));
+        assert!(!in_flight.take(transaction, account_hold(1), t0));
         // Giving up another proposal doesn't release it.
         in_flight.give_up(&transaction, t1);
         assert!(in_flight.contains(&transaction));
@@ -381,7 +381,7 @@ mod tests {
         assert!(in_flight.by_account.is_empty());
 
         // Once finalized, it stays held.
-        assert!(in_flight.take(transaction, lock(1), t0));
+        assert!(in_flight.take(transaction, account_hold(1), t0));
         assert!(in_flight.include(&transaction, t0, Some(5)));
         in_flight.give_up(&transaction, t0);
         assert!(in_flight.contains(&transaction));
@@ -395,18 +395,18 @@ mod tests {
         let t1 = t0.saturating_add(TimeDiff::from_millis(1));
         let t2 = t1.saturating_add(TimeDiff::from_millis(1));
         let transaction = TransactionHash::random(&mut rng);
-        let mut in_flight = InFlightReservations::default();
-        in_flight.reserve(transaction, lock(1), t0, None);
+        let mut in_flight = InFlightHolds::default();
+        in_flight.hold(transaction, account_hold(1), t0, None);
 
         // Another proposal including it, which this node rejected, is finalized.
         assert!(in_flight.include(&transaction, t1, Some(5)));
         assert_eq!(
-            in_flight.conflict(&transaction, lock(1), t1),
+            in_flight.conflict(&transaction, account_hold(1), t1),
             None,
             "should be held for the finalized block"
         );
         assert_eq!(
-            in_flight.conflict(&transaction, lock(1), t0),
+            in_flight.conflict(&transaction, account_hold(1), t0),
             Some(Conflict::Transaction { held_for: t1 })
         );
 
@@ -427,8 +427,8 @@ mod tests {
         let t1 = t0.saturating_add(TimeDiff::from_millis(1));
         let t2 = t1.saturating_add(TimeDiff::from_millis(1));
         let transaction = TransactionHash::random(&mut rng);
-        let mut in_flight = InFlightReservations::default();
-        in_flight.reserve(transaction, lock(1), t2, None);
+        let mut in_flight = InFlightHolds::default();
+        in_flight.hold(transaction, account_hold(1), t2, None);
         assert!(in_flight.include(&transaction, t0, None));
 
         in_flight.release_abandoned(t1);
@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn should_release_only_abandoned_unfinalized_reservations() {
+    fn should_release_only_abandoned_unfinalized_account_holds() {
         let mut rng = TestRng::new();
         let t0 = Timestamp::zero();
         let t1 = t0.saturating_add(TimeDiff::from_millis(1));
@@ -446,10 +446,10 @@ mod tests {
         let proposed = TransactionHash::random(&mut rng);
         let later = TransactionHash::random(&mut rng);
         let finalized = TransactionHash::random(&mut rng);
-        let mut in_flight = InFlightReservations::default();
-        in_flight.reserve(proposed, lock(1), t0, None);
-        in_flight.reserve(later, lock(2), t2, None);
-        in_flight.reserve(finalized, lock(3), t0, Some(5));
+        let mut in_flight = InFlightHolds::default();
+        in_flight.hold(proposed, account_hold(1), t0, None);
+        in_flight.hold(later, account_hold(2), t2, None);
+        in_flight.hold(finalized, account_hold(3), t0, Some(5));
         assert!(!in_flight.include(&TransactionHash::random(&mut rng), t2, Some(5)));
 
         in_flight.release_abandoned(t1);

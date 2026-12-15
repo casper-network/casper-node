@@ -28,9 +28,7 @@ use crate::{
     effect::requests::StorageRequest,
     reactor::{EventQueueHandle, QueueKind, Scheduler},
     testing::LARGE_WASM_LANE_ID,
-    types::{
-        subjective_ttl, BlockPayload, NonceUse, ProposedReservation, Reservation, ValidatorMatrix,
-    },
+    types::{subjective_ttl, BlockPayload, Hold, NonceUse, ProposedHold, ValidatorMatrix},
     utils::{self, Loadable},
 };
 
@@ -1230,22 +1228,22 @@ async fn should_accept_evm_transaction_live_by_both_subjective_expirations() {
     .expect("the EVM transaction should be accepted");
 }
 
-/// A valid proposal's EVM transaction is returned with the account it reserves and the nonce it
+/// A valid proposal's EVM transaction is returned with the account it holds and the nonce it
 /// consumes, for checking against the transactions in flight and the accounts' nonces.
 #[tokio::test]
-async fn should_return_reservations_of_valid_evm_proposal() {
+async fn should_return_account_holds_of_valid_evm_proposal() {
     let mut rng = TestRng::new();
     let timestamp = Timestamp::from(100_000);
     let context = evm_validation_context(&mut rng);
     let transaction = valid_evm_transaction(&context.chainspec);
     let evm_hash = evm_hash_of(&transaction);
     let evm_transaction = transaction.as_evm().expect("should be an EVM transaction");
-    let expected = vec![ProposedReservation {
+    let expected = vec![ProposedHold {
         transaction_hash: evm_hash,
-        reservation: Some(Reservation::of_evm_transaction(evm_transaction)),
+        account_hold: Some(Hold::of_evm_transaction(evm_transaction)),
         nonce_use: Some(NonceUse::of_evm_transaction(evm_transaction)),
     }];
-    let reservations = validate_evm_proposal_with_canonical_expirations(
+    let account_holds = validate_evm_proposal_with_canonical_expirations(
         &mut rng,
         context,
         timestamp,
@@ -1257,7 +1255,7 @@ async fn should_return_reservations_of_valid_evm_proposal() {
     )
     .await
     .expect("the EVM transaction should be accepted");
-    assert_eq!(reservations, expected);
+    assert_eq!(account_holds, expected);
 }
 
 /// An EVM transaction is fetched by its `TransactionId`, which doesn't depend on the timestamp and

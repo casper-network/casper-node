@@ -1,7 +1,7 @@
-//! Resources a transaction reserves while it is in flight, i.e. the accounts it locks, and checking
-//! that a sequence of transactions consumes account nonces in order.
+//! Holds a transaction takes while it is in flight, i.e. the accounts it locks, and checking that
+//! a sequence of transactions consumes account nonces in order.
 //!
-//! Reservations are not tied to a transaction kind: an account is an [`AccountAddress`], which for
+//! Holds are not tied to a transaction kind: an account is an [`AccountAddress`], which for
 //! now is only an EVM account.
 
 use std::{
@@ -17,7 +17,7 @@ use casper_types::{
     Transaction, TransactionHash,
 };
 
-/// An account whose resources a transaction may reserve.
+/// An account a transaction may hold.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, DataSize, Serialize, Deserialize,
 )]
@@ -34,62 +34,52 @@ impl Display for AccountAddress {
     }
 }
 
-/// A resource a transaction reserves while it is in flight. A transaction reserves at most one.
+/// A hold a transaction takes while it is in flight. A transaction takes at most one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, DataSize, Serialize, Deserialize)]
-pub(crate) enum Reservation {
+pub(crate) enum Hold {
     /// The transaction locks `account`: while it is in flight, no other transaction referring to
     /// the account may be proposed or accepted in a proposal, whatever its nonce.
     Account(AccountAddress),
 }
 
-impl Reservation {
-    /// The account whose resource is reserved.
+impl Hold {
+    /// The account which is held.
     pub(crate) fn account(&self) -> &AccountAddress {
         match self {
-            Reservation::Account(account) => account,
+            Hold::Account(account) => account,
         }
     }
 
-    /// Returns the reservation of an EVM transaction: its sender's account.
+    /// Returns the hold of an EVM transaction: on its sender's account.
     ///
-    pub(crate) fn of_evm_transaction(transaction: &EvmTransaction) -> Reservation {
-        Reservation::Account(AccountAddress::Evm(transaction.from()))
+    pub(crate) fn of_evm_transaction(transaction: &EvmTransaction) -> Hold {
+        Hold::Account(AccountAddress::Evm(transaction.from()))
     }
 
-    /// Returns the resource `transaction` reserves while in flight, if any. For now only EVM
-    /// transactions reserve one.
-    pub(crate) fn of_transaction(transaction: &Transaction) -> Option<Reservation> {
+    /// Returns the hold `transaction` takes while in flight, if any. For now only EVM
+    /// transactions take one.
+    pub(crate) fn of_transaction(transaction: &Transaction) -> Option<Hold> {
         transaction.as_evm().map(Self::of_evm_transaction)
     }
 }
 
-/// A proposed block's transaction which reserves resources or consumes an account nonce.
+/// A proposed block's transaction which holds an account or consumes an account nonce.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, DataSize)]
-pub(crate) struct ProposedReservation {
+pub(crate) struct ProposedHold {
     pub(crate) transaction_hash: TransactionHash,
-    /// The resource the transaction reserves, i.e. the account it locks, if any.
-    pub(crate) reservation: Option<Reservation>,
+    /// The hold the transaction takes, i.e. the account it locks, if any.
+    pub(crate) account_hold: Option<Hold>,
     /// The nonce the transaction consumes, which must be its account's next one, if any.
     pub(crate) nonce_use: Option<NonceUse>,
 }
 
-/// A proposed block's transactions which reserve resources or consume account nonces, in block
+/// A proposed block's transactions which hold accounts or consume account nonces, in block
 /// order.
-pub(crate) type ProposedReservations = Vec<ProposedReservation>;
-
-/// The resource a stored transaction reserves, read from storage without the rest of the
-/// transaction.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, DataSize)]
-pub(crate) struct TransactionReservation {
-    /// The transaction.
-    pub(crate) transaction_hash: TransactionHash,
-    /// The resource it reserves.
-    pub(crate) reservation: Reservation,
-}
+pub(crate) type ProposedHolds = Vec<ProposedHold>;
 
 /// The nonce of an account a transaction consumes, which must be the account's next one.
 ///
-/// This is independent of the transaction's [`Reservation`]s: the account is locked whatever the
+/// This is independent of the transaction's [`Hold`]s: the account is locked whatever the
 /// nonce, and the nonce is only checked to be the account's next one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, DataSize, Serialize, Deserialize)]
 pub(crate) struct NonceUse {
@@ -110,9 +100,9 @@ impl NonceUse {
     }
 }
 
-/// Whether the transaction with this hash may reserve resources, so that its reservations must be
-/// looked up when it is not otherwise known. For now only EVM transactions reserve any.
-pub(crate) fn may_reserve(transaction_hash: &TransactionHash) -> bool {
+/// Whether the transaction with this hash may take a hold, so that its hold must be looked up
+/// when it is not otherwise known. For now only EVM transactions take any.
+pub(crate) fn may_hold(transaction_hash: &TransactionHash) -> bool {
     matches!(transaction_hash, TransactionHash::Evm(_))
 }
 
@@ -354,19 +344,19 @@ mod tests {
     }
 
     #[test]
-    fn should_reserve_only_sender_account() {
+    fn should_hold_only_sender_account() {
         let transaction = test_utils::signed_evm_transaction(1, 3, &[], 0);
         assert_eq!(
-            Reservation::of_evm_transaction(&transaction),
-            Reservation::Account(account(1))
+            Hold::of_evm_transaction(&transaction),
+            Hold::Account(account(1))
         );
         assert_eq!(NonceUse::of_evm_transaction(&transaction), nonce_use(1, 3));
     }
 
     #[test]
-    fn should_reserve_nothing_for_authorizations() {
+    fn should_hold_nothing_for_authorizations() {
         // Whatever their nonces, and whether or not their signatures recover, the accounts of an
-        // authorization list reserve nothing: only the sender's account is reserved, and only its
+        // authorization list are not held: only the sender's account is held, and only its
         // nonce is consumed.
         for authorizations in [
             &[(2, 7), (1, 4), (2, 8)][..],
@@ -376,8 +366,8 @@ mod tests {
         ] {
             let transaction = test_utils::signed_evm_transaction(1, 3, authorizations, 0);
             assert_eq!(
-                Reservation::of_evm_transaction(&transaction),
-                Reservation::Account(account(1)),
+                Hold::of_evm_transaction(&transaction),
+                Hold::Account(account(1)),
                 "{authorizations:?}"
             );
             assert_eq!(
@@ -388,8 +378,8 @@ mod tests {
         }
         let transaction = test_utils::evm_transaction_with_unrecoverable_authorization(1, 3);
         assert_eq!(
-            Reservation::of_evm_transaction(&transaction),
-            Reservation::Account(account(1))
+            Hold::of_evm_transaction(&transaction),
+            Hold::Account(account(1))
         );
     }
 

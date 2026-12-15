@@ -38,9 +38,8 @@ pub(crate) use node_id::NodeId;
 pub use status_feed::{ChainspecInfo, GetStatusResult, StatusFeed};
 pub(crate) use sync_leap::{GlobalStatesMetadata, SyncLeap, SyncLeapIdentifier};
 pub(crate) use transaction::{
-    may_reserve, subjective_ttl, AccountAddress, LegacyDeploy, MetaTransaction, NonceChain,
-    NonceMismatch, NonceUse, ProposedReservation, ProposedReservations, Reservation,
-    TransactionFootprint, TransactionReservation,
+    may_hold, subjective_ttl, AccountAddress, Hold, LegacyDeploy, MetaTransaction, NonceChain,
+    NonceMismatch, NonceUse, ProposedHold, ProposedHolds, TransactionFootprint,
 };
 pub(crate) use validator_matrix::{EraValidatorWeights, SignatureWeight, ValidatorMatrix};
 pub use value_or_chunk::{

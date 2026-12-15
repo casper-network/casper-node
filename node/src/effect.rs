@@ -161,8 +161,7 @@ use crate::{
     types::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, FinalizedBlock,
-        InvalidProposalError, LegacyDeploy, MetaBlock, MetaBlockState, NodeId,
-        ProposedReservations, TransactionReservation,
+        InvalidProposalError, LegacyDeploy, MetaBlock, MetaBlockState, NodeId, ProposedHolds,
     },
     utils::{fmt_limit::FmtLimit, SharedFlag, Source},
 };
@@ -1619,25 +1618,6 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
-    /// Gets the resources the stored transactions with the given hashes reserve, without loading
-    /// the transactions themselves into the event.
-    pub(crate) async fn get_transaction_reservations_from_storage(
-        self,
-        transaction_hashes: Vec<TransactionHash>,
-    ) -> Vec<TransactionReservation>
-    where
-        REv: From<StorageRequest>,
-    {
-        self.make_request(
-            |responder| StorageRequest::GetTransactionReservations {
-                transaction_hashes,
-                responder,
-            },
-            QueueKind::FromStorage,
-        )
-        .await
-    }
-
     /// Gets the requested transaction and its execution info from storage by TransactionHash.
     pub(crate) async fn get_transaction_and_exec_info_from_storage(
         self,
@@ -1854,7 +1834,7 @@ impl<REv> EffectBuilder<REv> {
         self,
         proposed_block: ProposedBlock<ClContext>,
         proposed_block_height: u64,
-        reservations: ProposedReservations,
+        account_holds: ProposedHolds,
     ) -> Result<(), Box<InvalidProposalError>>
     where
         REv: From<TransactionBufferRequest>,
@@ -1863,7 +1843,7 @@ impl<REv> EffectBuilder<REv> {
             |responder| TransactionBufferRequest::CheckEvmNonces {
                 proposed_block,
                 proposed_block_height,
-                reservations,
+                account_holds,
                 responder,
             },
             QueueKind::Consensus,

@@ -53,7 +53,7 @@ use casper_types::{
 };
 
 use super::*;
-use crate::types::transaction::reservation::test_utils::{evm_address, signed_evm_transaction_for};
+use crate::types::transaction::hold::test_utils::{evm_address, signed_evm_transaction_for};
 use crate::{
     components::{
         network::Identity as NetworkIdentity,

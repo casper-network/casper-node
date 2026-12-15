@@ -15,8 +15,8 @@ use crate::{
     components::consensus::{ClContext, ProposedBlock},
     effect::{requests::TransactionBufferRequest, Responder},
     types::{
-        appendable_block::AppendableBlock, AccountAddress, FinalizedBlock, InvalidProposalError,
-        ProposedReservations, TransactionReservation,
+        appendable_block::AppendableBlock, AccountAddress, FinalizedBlock, Hold,
+        InvalidProposalError, ProposedHolds,
     },
 };
 
@@ -29,17 +29,17 @@ pub(crate) type EvmNonceWrites = Option<BTreeMap<evm::Address, u64>>;
 /// account whose nonce could not be read.
 pub(crate) type FetchedNonces = Vec<(AccountAddress, Option<u64>)>;
 
-/// An ongoing check of a proposed block's reservations and EVM nonces.
+/// An ongoing check of a proposed block's account holds and EVM nonces.
 #[derive(Debug, DataSize)]
 pub(crate) struct ProposalCheck {
     /// The timestamp of the proposed block.
     pub(super) timestamp: Timestamp,
     /// The height of the proposed block.
     pub(super) height: u64,
-    pub(super) reservations: ProposedReservations,
+    pub(super) account_holds: ProposedHolds,
     /// All the transactions of the proposed block, held once it passes the check.
     pub(super) transaction_hashes: Vec<TransactionHash>,
-    /// The transactions whose reservations this check took, to be given up if it fails.
+    /// The transactions whose account holds this check took, to be given up if it fails.
     pub(super) taken: Vec<TransactionHash>,
     /// The transactions this check put on hold for the proposed block, to be released if it fails.
     pub(super) held: Vec<TransactionHash>,
@@ -76,13 +76,13 @@ pub(crate) enum Event {
         Timestamp,
         Responder<AppendableBlock>,
     ),
-    /// The reservations of transactions of a proposed or finalized block which the buffer held no
-    /// body of, read from storage so that they can be recorded.
-    TransactionsToReserveLoaded {
+    /// The account holds of transactions of a proposed or finalized block which the buffer held no
+    /// body of, taken from the transactions read from storage so that they can be recorded.
+    AccountHoldsLoaded {
         proposal_timestamp: Timestamp,
         /// The height of the block, if it is finalized.
         finalized_height: Option<u64>,
-        reservations: Vec<TransactionReservation>,
+        account_holds: Vec<(TransactionHash, Hold)>,
     },
     /// Nonces read from global state for proposing a block.
     AppendableBlockEvmNoncesFetched {
@@ -153,11 +153,11 @@ impl Display for Event {
             Event::GetGasPriceResult(_, era_id, _, _, _) => {
                 write!(formatter, "retrieving gas price for era {}", era_id)
             }
-            Event::TransactionsToReserveLoaded { reservations, .. } => {
+            Event::AccountHoldsLoaded { account_holds, .. } => {
                 write!(
                     formatter,
-                    "{} transaction reservations loaded to record",
-                    reservations.len()
+                    "{} account holds loaded to record",
+                    account_holds.len()
                 )
             }
             Event::AppendableBlockEvmNoncesFetched { nonces, .. } => {

@@ -41,8 +41,8 @@ use crate::{
     },
     fatal,
     types::{
-        BlockWithMetadata, InvalidProposalError, NodeId, ProposedReservations,
-        TransactionFootprint, ValidatorMatrix,
+        BlockWithMetadata, InvalidProposalError, NodeId, ProposedHolds, TransactionFootprint,
+        ValidatorMatrix,
     },
     NodeRng,
 };
@@ -506,8 +506,8 @@ impl BlockValidator {
                 debug!("no transactions - block validation complete");
                 debug_assert!(maybe_responder.is_some());
                 // A proposal is only valid as soon as validation starts if it has no
-                // transactions, so it reserves nothing.
-                respond_valid(&ProposedReservations::new(), maybe_responder)
+                // transactions, so it holds nothing.
+                respond_valid(&ProposedHolds::new(), maybe_responder)
             }
             MaybeStartFetching::ValidationFailed => {
                 debug_assert!(maybe_responder.is_some());
@@ -648,8 +648,8 @@ impl BlockValidator {
                             BlockValidationState::Invalid { error, .. } => {
                                 respond_invalid(error.clone(), responders)
                             }
-                            BlockValidationState::Valid { reservations, .. } => {
-                                respond_valid(reservations, responders)
+                            BlockValidationState::Valid { account_holds, .. } => {
+                                respond_valid(account_holds, responders)
                             }
                         };
                         effects.extend(ret);
@@ -765,8 +765,8 @@ impl BlockValidator {
                             BlockValidationState::Invalid { error, .. } => {
                                 respond_invalid(error.clone(), responders)
                             }
-                            BlockValidationState::Valid { reservations, .. } => {
-                                respond_valid(reservations, responders)
+                            BlockValidationState::Valid { account_holds, .. } => {
+                                respond_valid(account_holds, responders)
                             }
                         };
                         effects.extend(ret);
@@ -907,12 +907,12 @@ where
 }
 
 fn respond_valid(
-    reservations: &ProposedReservations,
+    account_holds: &ProposedHolds,
     responders: impl IntoIterator<Item = Responder<BlockValidationResult>>,
 ) -> Effects<Event> {
     responders
         .into_iter()
-        .flat_map(|responder| responder.respond(Ok(reservations.clone())).ignore())
+        .flat_map(|responder| responder.respond(Ok(account_holds.clone())).ignore())
         .collect()
 }
 

@@ -52,17 +52,17 @@ pub(crate) enum InvalidProposalError {
         /// When the transaction expired by this node's record.
         expired_at: Timestamp,
     },
-    /// A transaction in the proposal refers to an account (e.g. as sender or authority) which is
-    /// already in flight: referred to by a transaction this node considers in flight, or by an
+    /// A transaction in the proposal sends from an account which is already held: by a
+    /// transaction this node considers in flight, or by an
     /// earlier transaction in the same proposal, which would be in flight alongside it. An account
     /// may be referred to by only one in-flight transaction at a time.
     ///
     /// Which transactions are in flight is this node's own view, so the proposal is rejected
     /// without treating the proposer as misbehaving. See [`InvalidProposalError::is_subjective`].
-    ReservationConflict {
+    HoldConflict {
         transaction_hash: TransactionHash,
         account: AccountAddress,
-        reserved_by: TransactionHash,
+        held_by: TransactionHash,
     },
     /// A transaction in the proposal is already in flight, held for another proposal or a
     /// finalized block, with another timestamp. At most one of the blocks including it can be
@@ -109,7 +109,7 @@ impl InvalidProposalError {
     pub(crate) fn is_subjective(&self) -> bool {
         match self {
             InvalidProposalError::SubjectivelyExpiredTransaction { .. }
-            | InvalidProposalError::ReservationConflict { .. }
+            | InvalidProposalError::HoldConflict { .. }
             | InvalidProposalError::TransactionInFlight { .. }
             | InvalidProposalError::EvmNonceUnavailable { .. } => true,
             InvalidProposalError::Appendable(_)

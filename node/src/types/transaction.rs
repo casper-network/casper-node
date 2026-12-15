@@ -1,16 +1,16 @@
 pub(crate) mod arg_handling;
 mod deploy;
+pub(crate) mod hold;
 mod meta_transaction;
-pub(crate) mod reservation;
 mod transaction_footprint;
 pub(crate) use deploy::LegacyDeploy;
+pub(crate) use hold::{
+    may_hold, AccountAddress, Hold, NonceChain, NonceMismatch, NonceUse, ProposedHold,
+    ProposedHolds,
+};
 #[cfg(test)]
 pub(crate) use meta_transaction::calculate_transaction_lane_for_transaction;
 pub(crate) use meta_transaction::MetaTransaction;
-pub(crate) use reservation::{
-    may_reserve, AccountAddress, NonceChain, NonceMismatch, NonceUse, ProposedReservation,
-    ProposedReservations, Reservation, TransactionReservation,
-};
 pub(crate) use transaction_footprint::TransactionFootprint;
 
 use casper_types::{EvmConfig, TimeDiff, TransactionHash};

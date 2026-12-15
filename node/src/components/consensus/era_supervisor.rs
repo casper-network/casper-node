@@ -1612,8 +1612,8 @@ where
     // valid, put the accounts of its EVM transactions on hold, provided none of them already is,
     // and check that the transactions consume their accounts' next nonces.
     let maybe_error = match validation_result {
-        Ok(reservations) if !reservations.is_empty() => effect_builder
-            .check_proposed_evm_nonces(proposed_block.clone(), proposed_block_height, reservations)
+        Ok(account_holds) if !account_holds.is_empty() => effect_builder
+            .check_proposed_evm_nonces(proposed_block.clone(), proposed_block_height, account_holds)
             .await
             .err(),
         Ok(_) => None,

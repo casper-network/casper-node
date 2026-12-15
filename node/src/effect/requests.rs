@@ -59,8 +59,7 @@ use crate::{
     types::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, InvalidProposalError,
-        LegacyDeploy, MetaBlockState, NodeId, ProposedReservations, StatusFeed,
-        TransactionReservation,
+        LegacyDeploy, MetaBlockState, NodeId, ProposedHolds, StatusFeed,
     },
     utils::Source,
 };
@@ -423,12 +422,6 @@ pub(crate) enum StorageRequest {
         transaction_hashes: Vec<TransactionHash>,
         responder: Responder<Vec<Option<TransactionWithApprovals>>>,
     },
-    /// Retrieve the resources the stored transactions with the given hashes reserve, skipping
-    /// those not stored or reserving nothing.
-    GetTransactionReservations {
-        transaction_hashes: Vec<TransactionHash>,
-        responder: Responder<Vec<TransactionReservation>>,
-    },
     /// Retrieve legacy deploy with given hash.
     GetLegacyDeploy {
         deploy_hash: DeployHash,
@@ -637,15 +630,6 @@ impl Display for StorageRequest {
                     DisplayIter::new(transaction_hashes.iter())
                 )
             }
-            StorageRequest::GetTransactionReservations {
-                transaction_hashes, ..
-            } => {
-                write!(
-                    formatter,
-                    "get reservations of {}",
-                    DisplayIter::new(transaction_hashes.iter())
-                )
-            }
             StorageRequest::GetLegacyDeploy { deploy_hash, .. } => {
                 write!(formatter, "get legacy deploy {}", deploy_hash)
             }
@@ -809,10 +793,10 @@ pub(crate) enum TransactionBufferRequest {
         #[serde(skip_serializing)]
         proposed_block: ProposedBlock<ClContext>,
         proposed_block_height: u64,
-        /// The proposed block's transactions which reserve resources or consume account nonces,
+        /// The proposed block's transactions which hold accounts or consume account nonces,
         /// in block order, as found by the block validator.
         #[serde(skip_serializing)]
-        reservations: ProposedReservations,
+        account_holds: ProposedHolds,
         responder: Responder<Result<(), Box<InvalidProposalError>>>,
     },
 }
@@ -1135,9 +1119,9 @@ impl Display for SyncGlobalStateRequest {
     }
 }
 
-/// The result of validating a proposed block: if valid, its transactions which reserve resources
+/// The result of validating a proposed block: if valid, its transactions which hold accounts
 /// or consume account nonces, in block order.
-pub(crate) type BlockValidationResult = Result<ProposedReservations, Box<InvalidProposalError>>;
+pub(crate) type BlockValidationResult = Result<ProposedHolds, Box<InvalidProposalError>>;
 
 /// A block validator request.
 #[derive(Debug, DataSize)]

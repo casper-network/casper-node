@@ -1,4 +1,4 @@
-use crate::types::{subjective_ttl, AccountAddress, MetaTransaction, NonceUse, Reservation};
+use crate::types::{subjective_ttl, AccountAddress, Hold, MetaTransaction, NonceUse};
 use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
     evm, Approval, Chainspec, Digest, Gas, InvalidTransaction, InvalidTransactionV1, TimeDiff,
@@ -38,8 +38,8 @@ pub(crate) struct TransactionFootprint {
     /// The sender and nonce of an EVM transaction, used to keep a sender's transactions in
     /// nonce order when assembling a proposal.
     evm_sender_nonce: Option<(evm::Address, u64)>,
-    /// The resource the transaction needs reserved before execution, if any.
-    reservation: Option<Reservation>,
+    /// The hold the transaction needs before execution, if any.
+    account_hold: Option<Hold>,
 }
 
 impl TransactionFootprint {
@@ -95,10 +95,10 @@ impl TransactionFootprint {
             }),
         };
         let approvals = transaction.approvals();
-        let (evm_sender_nonce, reservation) = match transaction.as_evm() {
+        let (evm_sender_nonce, account_hold) = match transaction.as_evm() {
             Some(evm_transaction) => (
                 Some((evm_transaction.from(), evm_transaction.nonce())),
-                Some(Reservation::of_evm_transaction(evm_transaction)),
+                Some(Hold::of_evm_transaction(evm_transaction)),
             ),
             None => (None, None),
         };
@@ -113,7 +113,7 @@ impl TransactionFootprint {
             ttl,
             approvals,
             evm_sender_nonce,
-            reservation,
+            account_hold,
         })
     }
 
@@ -182,9 +182,9 @@ impl TransactionFootprint {
         self.evm_sender_nonce
     }
 
-    /// The resource the transaction reserves while in flight, if any.
-    pub(crate) fn reservation(&self) -> Option<Reservation> {
-        self.reservation
+    /// The hold the transaction takes while in flight, if any.
+    pub(crate) fn account_hold(&self) -> Option<Hold> {
+        self.account_hold
     }
 
     /// The nonce of an account the transaction consumes, which must be the account's next one,
@@ -271,7 +271,7 @@ impl TransactionFootprint {
             ttl,
             approvals,
             evm_sender_nonce: None,
-            reservation: None,
+            account_hold: None,
         }
     }
 
@@ -285,7 +285,7 @@ impl TransactionFootprint {
         let mut footprint = Self::random_of_lane(lane_id, rng);
         footprint.gas_price_tolerance = u8::MAX;
         footprint.evm_sender_nonce = Some((sender, nonce));
-        footprint.reservation = Some(Reservation::Account(AccountAddress::Evm(sender)));
+        footprint.account_hold = Some(Hold::Account(AccountAddress::Evm(sender)));
         footprint
     }
 
