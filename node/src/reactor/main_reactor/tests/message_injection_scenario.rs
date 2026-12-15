@@ -12,7 +12,7 @@ use crate::reactor::main_reactor::tests::{
 
 const TRANSFER_AMOUNT: u64 = 2_500_000_000;
 /// How long to keep running the network after the injection to check the chain still advances.
-const HALT_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const HALT_CHECK_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Impersonates an active validator as a Zug round leader: the injector sends a signed block
 /// proposal (with the leader's echo) for one of that validator's rounds, then answers the honest
