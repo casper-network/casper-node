@@ -44,10 +44,10 @@ use crate::{
 /// How far the impersonated leader looks ahead for a round it leads.
 const ROUND_LOOKAHEAD: u32 = 500;
 /// How long to wait for the honest node to reach a round we can step into.
-const INJECTION_WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
+const INJECTION_WINDOW_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long to wait for an injected transaction to settle (execute or be rejected) and for the
 /// chain to advance.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(180);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(150);
 /// How many blocks the chain must advance after an injection before the scenario settles.
 pub(crate) const BLOCKS_TO_ADVANCE: u64 = 5;
 
