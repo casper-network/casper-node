@@ -615,7 +615,10 @@ fn decode_address(output: &[u8]) -> evm::Address {
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
-    assert!(hex.len() % 2 == 0, "hex input must have an even length");
+    assert!(
+        hex.len().is_multiple_of(2),
+        "hex input must have an even length"
+    );
     (0..hex.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
