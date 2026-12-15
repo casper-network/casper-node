@@ -117,6 +117,19 @@ pub enum BlockExecutionError {
     /// Failed to compute the execution results checksum.
     #[error("failed to compute execution results checksum: {0}")]
     FailedToComputeExecutionResultsChecksum(bytesrepr::Error),
+    /// Failed to compute the canonical expirations checksum.
+    #[error("failed to compute canonical expirations checksum: {0}")]
+    FailedToComputeCanonicalExpirationsChecksum(bytesrepr::Error),
+    /// The block's canonical expirations don't match its transactions with a subjective
+    /// expiration: one of those has no entry, or there is an entry for a transaction which isn't
+    /// in the block or has no subjective expiration.
+    #[error(
+        "block's canonical expirations don't match its transactions with a subjective expiration"
+    )]
+    CanonicalExpirationsMismatch,
+    /// Failed to convert an EVM nonce to a `CLValue`.
+    #[error("failed to convert an EVM nonce to a clvalue: {0}")]
+    EvmNonceToCLValue(CLValueError),
     /// Failed to convert the checksum registry to a `CLValue`.
     #[error("failed to convert the checksum registry to a clvalue: {0}")]
     ChecksumRegistryToCLValue(CLValueError),

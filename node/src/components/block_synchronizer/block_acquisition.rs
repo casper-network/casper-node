@@ -7,7 +7,7 @@ use datasize::DataSize;
 use derive_more::Display;
 use tracing::{debug, error, info, trace, warn};
 
-use casper_storage::block_store::types::ApprovalsHashes;
+use casper_storage::block_store::types::{ApprovalsHashes, BlockExtensions};
 use casper_types::{
     execution::ExecutionResult, Block, BlockHash, BlockHeader, Digest, EraId, FinalitySignature,
     ProtocolVersion, PublicKey, TransactionHash, TransactionId,
@@ -355,8 +355,11 @@ impl BlockAcquisitionState {
                         *block.state_root_hash(),
                     ))
                 } else if transactions.needs_transaction() {
-                    Ok(BlockAcquisitionAction::approvals_hashes(
-                        block, peer_list, rng,
+                    Ok(BlockAcquisitionAction::transaction_ids(
+                        block,
+                        transactions,
+                        peer_list,
+                        rng,
                     ))
                 } else if signatures.has_sufficient_finality(is_historical, true) {
                     Ok(BlockAcquisitionAction::switch_to_have_sufficient_finality(
@@ -418,8 +421,11 @@ impl BlockAcquisitionState {
                 let is_checkable = checksum.is_checkable();
                 signatures.set_is_legacy(!is_checkable);
                 if is_checkable {
-                    Ok(BlockAcquisitionAction::approvals_hashes(
-                        block, peer_list, rng,
+                    Ok(BlockAcquisitionAction::transaction_ids(
+                        block,
+                        transactions,
+                        peer_list,
+                        rng,
                     ))
                 } else if let Some(needed_transaction) = transactions.next_needed_transaction() {
                     // If the checksum is not checkable, it means that we are dealing with a legacy
@@ -913,6 +919,50 @@ impl BlockAcquisitionState {
             self.set_state(new_state);
         }
         Ok(ret)
+    }
+
+    /// Register the extensions of this block, needed to identify its transactions with a
+    /// subjective expiration.
+    pub(super) fn register_block_extensions(
+        &mut self,
+        block_extensions: &BlockExtensions,
+        need_execution_state: bool,
+    ) -> Result<Option<Acceptance>, BlockAcquisitionError> {
+        match self {
+            BlockAcquisitionState::HaveBlock(block, _, transactions)
+                if !need_execution_state && transactions.needs_block_extensions() =>
+            {
+                info!(
+                    "BlockAcquisition: registering block extensions for: {}",
+                    block.hash()
+                );
+                transactions.apply_block_extensions(block_extensions)?;
+            }
+            BlockAcquisitionState::HaveAllExecutionResults(block, _, transactions, _)
+                if need_execution_state && transactions.needs_block_extensions() =>
+            {
+                info!(
+                    "BlockAcquisition: registering block extensions for: {}",
+                    block.hash()
+                );
+                transactions.apply_block_extensions(block_extensions)?;
+            }
+            BlockAcquisitionState::HaveBlock(..)
+            | BlockAcquisitionState::HaveGlobalState(..)
+            | BlockAcquisitionState::Initialized(..)
+            | BlockAcquisitionState::HaveBlockHeader(..)
+            | BlockAcquisitionState::HaveWeakFinalitySignatures(..)
+            | BlockAcquisitionState::HaveAllExecutionResults(..)
+            | BlockAcquisitionState::HaveAllTransactions(..)
+            | BlockAcquisitionState::HaveStrictFinalitySignatures(..)
+            | BlockAcquisitionState::HaveApprovalsHashes(..)
+            | BlockAcquisitionState::HaveExecutableBlock(..)
+            | BlockAcquisitionState::Failed(..)
+            | BlockAcquisitionState::Complete(..) => {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Acceptance::NeededIt))
     }
 
     /// Register the approvals hashes for this block.

@@ -20,7 +20,7 @@ use casper_binary_port::{
 use casper_storage::{
     block_store::{
         lmdb::{ExecutionResultWithTransactionHeader, TransactionWithApprovals},
-        types::ApprovalsHashes,
+        types::{ApprovalsHashes, BlockExtensions},
     },
     data_access_layer::{
         prefixed_values::{PrefixedValuesRequest, PrefixedValuesResult},
@@ -59,7 +59,8 @@ use crate::{
     types::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, InvalidProposalError,
-        LegacyDeploy, MetaBlockState, NodeId, StatusFeed,
+        LegacyDeploy, MetaBlockState, NodeId, ProposedReservations, StatusFeed,
+        TransactionReservation,
     },
     utils::Source,
 };
@@ -299,12 +300,20 @@ pub(crate) enum StorageRequest {
         approvals_hashes: Box<ApprovalsHashes>,
         responder: Responder<bool>,
     },
+    /// Store given block extensions.
+    PutBlockExtensions {
+        /// Block extensions to store.
+        block_extensions: Box<BlockExtensions>,
+        responder: Responder<bool>,
+    },
     /// Store the block and approvals hashes.
     PutExecutedBlock {
         /// Block to be stored.
         block: Arc<BlockV2>,
         /// Approvals hashes to store.
         approvals_hashes: Box<ApprovalsHashes>,
+        /// Block extensions to store.
+        block_extensions: Box<BlockExtensions>,
         execution_results: HashMap<TransactionHash, ExecutionResult>,
         responder: Responder<bool>,
     },
@@ -319,6 +328,14 @@ pub(crate) enum StorageRequest {
     IsBlockStored {
         block_hash: BlockHash,
         responder: Responder<bool>,
+    },
+    /// Retrieve block extensions for a given block hash.
+    GetBlockExtensions {
+        /// Hash of the block for which to retrieve block extensions.
+        block_hash: BlockHash,
+        /// Responder to call with the result.  Returns `None` if the block has no extensions or
+        /// they don't exist in local storage.
+        responder: Responder<Option<BlockExtensions>>,
     },
     /// Retrieve the approvals hashes.
     GetApprovalsHashes {
@@ -393,6 +410,10 @@ pub(crate) enum StorageRequest {
     },
     PutTransaction {
         transaction: Arc<Transaction>,
+        /// Whether to record now as when this node first learned about the transaction, if it has
+        /// a subjective expiration and there is no record of it yet. A transaction fetched because
+        /// a block refers to it isn't: it is recorded with the block's timestamp for it instead.
+        record_receipt: bool,
         /// Returns `true` if the transaction was stored on this attempt or false if it was
         /// previously stored.
         responder: Responder<bool>,
@@ -401,6 +422,12 @@ pub(crate) enum StorageRequest {
     GetTransactions {
         transaction_hashes: Vec<TransactionHash>,
         responder: Responder<Vec<Option<TransactionWithApprovals>>>,
+    },
+    /// Retrieve the resources the stored transactions with the given hashes reserve, skipping
+    /// those not stored or reserving nothing.
+    GetTransactionReservations {
+        transaction_hashes: Vec<TransactionHash>,
+        responder: Responder<Vec<TransactionReservation>>,
     },
     /// Retrieve legacy deploy with given hash.
     GetLegacyDeploy {
@@ -411,14 +438,22 @@ pub(crate) enum StorageRequest {
         transaction_id: TransactionId,
         responder: Responder<Option<Transaction>>,
     },
-    /// Retrieve the transactions with the given IDs in a single read, in the order given.
-    GetTransactionsById {
-        transaction_ids: Vec<TransactionId>,
-        responder: Responder<Vec<Option<Transaction>>>,
-    },
     IsTransactionStored {
         transaction_id: TransactionId,
         responder: Responder<bool>,
+    },
+    GetSubjectiveExpirationData {
+        transaction_hash: TransactionHash,
+        responder: Responder<Option<(Timestamp, TimeDiff)>>,
+    },
+    /// Record `timestamp` as when this node first learned about a transaction with a subjective
+    /// expiration, with the chainspec's TTL, unless there already is a record of it, and retrieve
+    /// the timestamp and TTL recorded, or `None` if the transaction has no subjective expiration.
+    RecordSubjectiveExpirationIfUnknown {
+        transaction_hash: TransactionHash,
+        /// The timestamp to record.
+        timestamp: Timestamp,
+        responder: Responder<Option<(Timestamp, TimeDiff)>>,
     },
     GetTransactionAndExecutionInfo {
         transaction_hash: TransactionHash,
@@ -549,6 +584,14 @@ impl Display for StorageRequest {
             StorageRequest::IsBlockStored { block_hash, .. } => {
                 write!(formatter, "is block {} stored", block_hash)
             }
+            StorageRequest::PutBlockExtensions {
+                block_extensions, ..
+            } => {
+                write!(formatter, "put {}", block_extensions)
+            }
+            StorageRequest::GetBlockExtensions { block_hash, .. } => {
+                write!(formatter, "get block extensions {}", block_hash)
+            }
             StorageRequest::GetApprovalsHashes { block_hash, .. } => {
                 write!(formatter, "get approvals hashes {}", block_hash)
             }
@@ -594,20 +637,20 @@ impl Display for StorageRequest {
                     DisplayIter::new(transaction_hashes.iter())
                 )
             }
+            StorageRequest::GetTransactionReservations {
+                transaction_hashes, ..
+            } => {
+                write!(
+                    formatter,
+                    "get reservations of {}",
+                    DisplayIter::new(transaction_hashes.iter())
+                )
+            }
             StorageRequest::GetLegacyDeploy { deploy_hash, .. } => {
                 write!(formatter, "get legacy deploy {}", deploy_hash)
             }
             StorageRequest::GetTransaction { transaction_id, .. } => {
                 write!(formatter, "get transaction {}", transaction_id)
-            }
-            StorageRequest::GetTransactionsById {
-                transaction_ids, ..
-            } => {
-                write!(
-                    formatter,
-                    "get transactions {}",
-                    DisplayIter::new(transaction_ids.iter())
-                )
             }
             StorageRequest::GetTransactionAndExecutionInfo {
                 transaction_hash, ..
@@ -672,6 +715,26 @@ impl Display for StorageRequest {
                 write!(
                     formatter,
                     "finalized approvals for transaction {}",
+                    transaction_hash
+                )
+            }
+            StorageRequest::RecordSubjectiveExpirationIfUnknown {
+                transaction_hash,
+                timestamp,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    "record timestamp {} for subjective expiration of transaction {} unless known",
+                    timestamp, transaction_hash
+                )
+            }
+            StorageRequest::GetSubjectiveExpirationData {
+                transaction_hash, ..
+            } => {
+                write!(
+                    formatter,
+                    "get subjective expiration data of transaction {}",
                     transaction_hash
                 )
             }
@@ -740,6 +803,18 @@ pub(crate) enum TransactionBufferRequest {
         request_expiry: Timestamp,
         responder: Responder<AppendableBlock>,
     },
+    /// Puts the accounts of a proposed block's EVM transactions on hold, then checks the
+    /// transactions against their accounts' nonces in the state of the highest executed block.
+    CheckEvmNonces {
+        #[serde(skip_serializing)]
+        proposed_block: ProposedBlock<ClContext>,
+        proposed_block_height: u64,
+        /// The proposed block's transactions which reserve resources or consume account nonces,
+        /// in block order, as found by the block validator.
+        #[serde(skip_serializing)]
+        reservations: ProposedReservations,
+        responder: Responder<Result<(), Box<InvalidProposalError>>>,
+    },
 }
 
 impl Display for TransactionBufferRequest {
@@ -756,6 +831,9 @@ impl Display for TransactionBufferRequest {
                     "request for appendable block at instant {} for era {} (expires at {})",
                     timestamp, era_id, request_expiry
                 )
+            }
+            TransactionBufferRequest::CheckEvmNonces { proposed_block, .. } => {
+                write!(formatter, "check EVM nonces of {}", proposed_block)
             }
         }
     }
@@ -1057,6 +1135,10 @@ impl Display for SyncGlobalStateRequest {
     }
 }
 
+/// The result of validating a proposed block: if valid, its transactions which reserve resources
+/// or consume account nonces, in block order.
+pub(crate) type BlockValidationResult = Result<ProposedReservations, Box<InvalidProposalError>>;
+
 /// A block validator request.
 #[derive(Debug, DataSize)]
 #[must_use]
@@ -1070,7 +1152,7 @@ pub(crate) struct BlockValidationRequest {
     /// Responder to call with the result.
     ///
     /// Indicates whether validation was successful.
-    pub(crate) responder: Responder<Result<(), Box<InvalidProposalError>>>,
+    pub(crate) responder: Responder<BlockValidationResult>,
 }
 
 impl Display for BlockValidationRequest {
@@ -1235,9 +1317,6 @@ impl Display for SetNodeStopRequest {
 #[derive(DataSize, Debug, Serialize)]
 pub(crate) struct AcceptTransactionRequest {
     pub(crate) transaction: Transaction,
-    /// Where the transaction came from: a client, or a peer which gossiped it as part of a batch.
-    #[data_size(skip)]
-    pub(crate) source: Source,
     pub(crate) responder: Responder<Result<(), transaction_acceptor::Error>>,
 }
 

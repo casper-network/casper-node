@@ -11,7 +11,7 @@ use std::{
 use datasize::DataSize;
 use tracing::{debug, error, trace, warn};
 
-use casper_storage::block_store::types::ApprovalsHashes;
+use casper_storage::block_store::types::{ApprovalsHashes, BlockExtensions};
 use casper_types::{
     execution::ExecutionResult, Block, BlockHash, BlockHeader, BlockSignatures, Digest, EraId,
     FinalitySignature, LegacyRequiredFinality, ProtocolVersion, PublicKey, TimeDiff, Timestamp,
@@ -540,6 +540,45 @@ impl BlockBuilder {
             | BlockAcquisitionState::Failed(..)
             | BlockAcquisitionState::Complete(..) => false,
         }
+    }
+
+    pub(super) fn waiting_for_block_extensions(&self) -> bool {
+        match &self.acquisition_state {
+            BlockAcquisitionState::HaveBlock(_, _, transactions)
+                if !self.should_fetch_execution_state =>
+            {
+                transactions.needs_block_extensions()
+            }
+            BlockAcquisitionState::HaveAllExecutionResults(_, _, transactions, _)
+                if self.should_fetch_execution_state =>
+            {
+                transactions.needs_block_extensions()
+            }
+            BlockAcquisitionState::Initialized(..)
+            | BlockAcquisitionState::HaveBlockHeader(..)
+            | BlockAcquisitionState::HaveWeakFinalitySignatures(..)
+            | BlockAcquisitionState::HaveBlock(..)
+            | BlockAcquisitionState::HaveGlobalState(..)
+            | BlockAcquisitionState::HaveAllExecutionResults(..)
+            | BlockAcquisitionState::HaveAllTransactions(..)
+            | BlockAcquisitionState::HaveStrictFinalitySignatures(..)
+            | BlockAcquisitionState::HaveApprovalsHashes(..)
+            | BlockAcquisitionState::HaveExecutableBlock(..)
+            | BlockAcquisitionState::Failed(..)
+            | BlockAcquisitionState::Complete(..) => false,
+        }
+    }
+
+    pub(super) fn register_block_extensions(
+        &mut self,
+        block_extensions: &BlockExtensions,
+        maybe_peer: Option<NodeId>,
+    ) -> Result<(), Error> {
+        let was_waiting_for_block_extensions = self.waiting_for_block_extensions();
+        let acceptance = self
+            .acquisition_state
+            .register_block_extensions(block_extensions, self.should_fetch_execution_state);
+        self.handle_acceptance(maybe_peer, acceptance, was_waiting_for_block_extensions)
     }
 
     pub(super) fn register_approvals_hashes(

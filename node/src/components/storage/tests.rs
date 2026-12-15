@@ -17,7 +17,10 @@ use smallvec::smallvec;
 
 use casper_storage::block_store::{
     lmdb::{ExecutionResultWithTransactionHeader, TransactionWithApprovals},
-    types::{ApprovalsHashes, BlockHashHeightAndEra, BlockTransfers},
+    types::{
+        ApprovalsHashes, BlockExtensions, BlockHashHeightAndEra, BlockTransfers,
+        CanonicalExpirations,
+    },
 };
 use casper_types::{
     execution::{Effects, ExecutionResult, ExecutionResultV2},
@@ -606,6 +609,7 @@ fn put_transaction(
     let response = harness.send_request(storage, move |responder| {
         StorageRequest::PutTransaction {
             transaction,
+            record_receipt: true,
             responder,
         }
         .into()
@@ -1004,29 +1008,6 @@ fn get_vec_of_non_existing_transaction_returns_nones() {
     // Also verify that we can retrieve using an empty set of transaction hashes.
     let response = get_naive_transactions(&mut harness, &mut storage, smallvec![]);
     assert!(response.is_empty());
-}
-
-#[test]
-fn should_get_transactions_by_id_in_request_order() {
-    let mut harness = ComponentHarness::default();
-    let mut storage = storage_fixture(&harness);
-
-    let first = Transaction::random(&mut harness.rng);
-    let missing = Transaction::random(&mut harness.rng);
-    let second = Transaction::random(&mut harness.rng);
-    put_transaction(&mut harness, &mut storage, &first);
-    put_transaction(&mut harness, &mut storage, &second);
-
-    let transaction_ids = vec![second.fetch_id(), missing.fetch_id(), first.fetch_id()];
-    let response = harness.send_request(&mut storage, move |responder| {
-        StorageRequest::GetTransactionsById {
-            transaction_ids,
-            responder,
-        }
-        .into()
-    });
-    assert!(harness.is_idle());
-    assert_eq!(response, vec![Some(second), None, Some(first)]);
 }
 
 #[test]
@@ -3351,5 +3332,341 @@ fn storage_warm_up_should_ignore_old_disjoint_sequence() {
             .get(&33_u64)
             .expect("expected value for h: 33"),
         0
+    );
+}
+
+/// Returns a signed EVM transaction.
+fn evm_transaction(rng: &mut TestRng) -> Transaction {
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_eips::Encodable2718;
+    use alloy_primitives::{Bytes as AlloyBytes, Signature, TxKind, U256};
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
+
+    let evm_config = EvmConfig::default();
+    let transaction = TxLegacy {
+        chain_id: Some(evm_config.chain_id),
+        nonce: 0,
+        gas_price: evm_config.base_fee_wei(),
+        gas_limit: 21_000,
+        to: TxKind::Call([1; 20].into()),
+        value: U256::ZERO,
+        input: AlloyBytes::from(rng.gen::<[u8; 8]>().to_vec()),
+    };
+    let signing_key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let (signature, recovery_id) = signing_key
+        .sign_prehash(transaction.signature_hash().as_ref())
+        .unwrap();
+    let signed = transaction.into_signed(Signature::from((signature, recovery_id)));
+    let rlp = TxEnvelope::from(signed).encoded_2718();
+    Transaction::from(casper_types::EvmTransaction::from_signed_rlp(rlp).unwrap())
+}
+
+fn evm_hash_of(transaction: &Transaction) -> TransactionHash {
+    let transaction_hash = transaction.hash();
+    assert!(
+        matches!(transaction_hash, TransactionHash::Evm(_)),
+        "should be an EVM transaction"
+    );
+    transaction_hash
+}
+
+/// Returns the timestamp and TTL `storage` records for the transaction with a subjective
+/// expiration.
+fn recorded_subjective_expiration_data(
+    harness: &mut ComponentHarness<UnitTestEvent>,
+    storage: &mut Storage,
+    transaction_hash: TransactionHash,
+) -> Option<(Timestamp, TimeDiff)> {
+    let response = harness.send_request(storage, move |responder| {
+        StorageRequest::GetSubjectiveExpirationData {
+            transaction_hash,
+            responder,
+        }
+        .into()
+    });
+    assert!(harness.is_idle());
+    response
+}
+
+fn dummy_checksum_registry_proof() -> TrieMerkleProof<Key, StoredValue> {
+    TrieMerkleProof::new(
+        Key::ChecksumRegistry,
+        StoredValue::CLValue(CLValue::from_t(()).unwrap()),
+        Default::default(),
+    )
+}
+
+/// The approvals hashes of `block`, which executed `executed`.
+fn approvals_hashes_of(block: &BlockV2, executed: &[Transaction]) -> ApprovalsHashes {
+    ApprovalsHashes::new(
+        *block.hash(),
+        executed
+            .iter()
+            .map(|transaction| transaction.compute_id().approvals_hash())
+            .collect(),
+        dummy_checksum_registry_proof(),
+    )
+}
+
+/// The extensions of `block`, which executed its EVM transactions with `canonical_expirations`, or `None`
+/// if it has no EVM transactions.
+fn block_extensions_of(
+    block: &BlockV2,
+    canonical_expirations: CanonicalExpirations,
+) -> BlockExtensions {
+    BlockExtensions::new(
+        *block.hash(),
+        canonical_expirations,
+        dummy_checksum_registry_proof(),
+    )
+}
+
+/// Stores `block` as having executed `executed`, its EVM transactions with `canonical_expirations`.
+fn put_executed_block_with(
+    harness: &mut ComponentHarness<UnitTestEvent>,
+    storage: &mut Storage,
+    block: &BlockV2,
+    executed: &[Transaction],
+    canonical_expirations: CanonicalExpirations,
+) {
+    let approvals_hashes = approvals_hashes_of(block, executed);
+    let block_extensions = block_extensions_of(block, canonical_expirations);
+    let execution_results = executed
+        .iter()
+        .map(|transaction| {
+            (
+                transaction.hash(),
+                ExecutionResult::from(ExecutionResultV2::random(&mut harness.rng)),
+            )
+        })
+        .collect();
+    let block = Block::from(block.clone());
+    assert!(storage
+        .put_executed_block(
+            &block,
+            &approvals_hashes,
+            &block_extensions,
+            execution_results
+        )
+        .unwrap());
+}
+
+#[test]
+fn should_record_when_evm_transaction_was_first_stored() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        None
+    );
+
+    let before = Timestamp::now();
+    assert!(put_transaction(&mut harness, &mut storage, &transaction));
+    let after = Timestamp::now();
+    let (timestamp, ttl) =
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash)
+            .expect("should record the subjective expiration");
+    assert!(before <= timestamp && timestamp <= after);
+    assert_eq!(ttl, storage.evm_config.transaction_ttl);
+
+    // Receiving the transaction again doesn't change when it was first received.
+    assert!(!put_transaction(&mut harness, &mut storage, &transaction));
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some((timestamp, ttl))
+    );
+}
+
+#[test]
+fn should_record_evm_transaction_with_proposed_timestamp_unless_known() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    let ttl = storage.evm_config.transaction_ttl;
+
+    // Fetching the transaction for a proposal records nothing.
+    let to_store = Arc::new(transaction.clone());
+    assert!(harness.send_request(&mut storage, move |responder| {
+        StorageRequest::PutTransaction {
+            transaction: to_store,
+            record_receipt: false,
+            responder,
+        }
+        .into()
+    }));
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        None
+    );
+
+    // The first proposal's timestamp is recorded and kept, also when the transaction is received.
+    let proposed = Timestamp::from(1_000);
+    for timestamp in [proposed, Timestamp::from(2_000)] {
+        let recorded = harness.send_request(&mut storage, move |responder| {
+            StorageRequest::RecordSubjectiveExpirationIfUnknown {
+                transaction_hash: evm_hash,
+                timestamp,
+                responder,
+            }
+            .into()
+        });
+        assert_eq!(recorded, Some((proposed, ttl)));
+    }
+    assert!(!put_transaction(&mut harness, &mut storage, &transaction));
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some((proposed, ttl))
+    );
+}
+
+#[test]
+fn should_record_receipt_of_stored_evm_transaction_without_record() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    let to_store = Arc::new(transaction.clone());
+    assert!(harness.send_request(&mut storage, move |responder| {
+        StorageRequest::PutTransaction {
+            transaction: to_store,
+            record_receipt: false,
+            responder,
+        }
+        .into()
+    }));
+    assert!(!put_transaction(&mut harness, &mut storage, &transaction));
+    assert!(recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash).is_some());
+}
+
+#[test]
+fn should_align_subjective_expiration_of_evm_transaction_with_executed_block() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    let block = TestBlockBuilder::new()
+        .transactions(iter::once(&transaction))
+        .build(&mut harness.rng);
+    let canonical = (Timestamp::from(1_000), TimeDiff::from_seconds(60));
+
+    assert!(put_transaction(&mut harness, &mut storage, &transaction));
+    assert_ne!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some(canonical)
+    );
+    put_executed_block_with(
+        &mut harness,
+        &mut storage,
+        &block,
+        std::slice::from_ref(&transaction),
+        CanonicalExpirations::from([(evm_hash, canonical)]),
+    );
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some(canonical)
+    );
+}
+
+#[test]
+fn should_align_subjective_expiration_of_evm_transaction_when_block_extensions_are_stored() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    let block = TestBlockBuilder::new()
+        .transactions(iter::once(&transaction))
+        .build(&mut harness.rng);
+    let canonical = (Timestamp::from(1_000), TimeDiff::from_seconds(60));
+    let block_extensions = Box::new(block_extensions_of(
+        &block,
+        CanonicalExpirations::from([(evm_hash, canonical)]),
+    ));
+
+    assert!(put_transaction(&mut harness, &mut storage, &transaction));
+
+    let expected = (*block_extensions).clone();
+    harness.send_request(&mut storage, move |responder| {
+        StorageRequest::PutBlockExtensions {
+            block_extensions,
+            responder,
+        }
+        .into()
+    });
+    assert!(harness.is_idle());
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some(canonical)
+    );
+    let stored_block_extensions = harness.send_request(&mut storage, |responder| {
+        StorageRequest::GetBlockExtensions {
+            block_hash: *block.hash(),
+            responder,
+        }
+        .into()
+    });
+    assert_eq!(stored_block_extensions, Some(expected));
+}
+
+/// As in a historical sync, the block's extensions can be stored before the transaction, whose
+/// receipt then doesn't override the canonical subjective expiration.
+#[test]
+fn should_keep_canonical_subjective_expiration_of_evm_transaction_stored_after_its_block() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = evm_transaction(&mut harness.rng);
+    let evm_hash = evm_hash_of(&transaction);
+    let block = TestBlockBuilder::new()
+        .transactions(iter::once(&transaction))
+        .build(&mut harness.rng);
+    let canonical = (Timestamp::from(1_000), TimeDiff::from_seconds(60));
+    let block_extensions = Box::new(block_extensions_of(
+        &block,
+        CanonicalExpirations::from([(evm_hash, canonical)]),
+    ));
+
+    harness.send_request(&mut storage, move |responder| {
+        StorageRequest::PutBlockExtensions {
+            block_extensions,
+            responder,
+        }
+        .into()
+    });
+    assert!(harness.is_idle());
+    assert!(put_transaction(&mut harness, &mut storage, &transaction));
+    assert_eq!(
+        recorded_subjective_expiration_data(&mut harness, &mut storage, evm_hash),
+        Some(canonical)
+    );
+}
+
+#[test]
+fn should_store_empty_block_extensions_for_executed_block_without_evm_transactions() {
+    let mut harness = ComponentHarness::default();
+    let mut storage = storage_fixture(&harness);
+    let transaction = Transaction::random(&mut harness.rng);
+    let block = TestBlockBuilder::new()
+        .transactions(iter::once(&transaction))
+        .build(&mut harness.rng);
+    assert!(put_transaction(&mut harness, &mut storage, &transaction));
+    put_executed_block_with(
+        &mut harness,
+        &mut storage,
+        &block,
+        std::slice::from_ref(&transaction),
+        CanonicalExpirations::new(),
+    );
+    let stored_block_extensions = harness.send_request(&mut storage, |responder| {
+        StorageRequest::GetBlockExtensions {
+            block_hash: *block.hash(),
+            responder,
+        }
+        .into()
+    });
+    assert_eq!(
+        stored_block_extensions,
+        Some(block_extensions_of(&block, CanonicalExpirations::new()))
     );
 }

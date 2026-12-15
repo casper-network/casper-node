@@ -5,18 +5,21 @@ use std::{
 };
 
 use datasize::DataSize;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
+use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
-    Approval, ApprovalsHash, Chainspec, EvmConfig, FinalitySignatureId, Timestamp,
-    TransactionConfig, TransactionHash,
+    Approval, ApprovalsHash, Chainspec, EvmConfig, FinalitySignatureId, TimeDiff, Timestamp,
+    TransactionConfig, TransactionHash, TransactionId,
 };
 
 use crate::{
     components::consensus::{ClContext, ProposedBlock},
-    effect::Responder,
+    effect::{requests::BlockValidationResult, Responder},
     types::{
-        appendable_block::AppendableBlock, InvalidProposalError, NodeId, TransactionFootprint,
+        appendable_block::{AddError, AppendableBlock},
+        may_reserve, subjective_ttl, InvalidProposalError, NodeId, ProposedReservation,
+        ProposedReservations, TransactionFootprint,
     },
 };
 
@@ -38,9 +41,23 @@ pub(super) enum AddResponderResult {
     Added,
     /// Validation is completed, so the responder should be called with the provided value.
     ValidationCompleted {
-        responder: Responder<Result<(), Box<InvalidProposalError>>>,
-        response_to_send: Result<(), Box<InvalidProposalError>>,
+        responder: Responder<BlockValidationResult>,
+        response_to_send: BlockValidationResult,
     },
+}
+
+/// How long after a transaction with a subjective expiration expired by this node's own record a
+/// block may be proposed with it without this showing the proposer to be misbehaving: nodes record
+/// different timestamps, depending on when they first learned about the transaction.
+pub(super) const SUBJECTIVE_EXPIRY_GRACE_PERIOD: TimeDiff = TimeDiff::from_seconds(5 * 60);
+
+/// A proposed transaction which still needs to be fetched.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(super) struct MissingTransaction {
+    pub(super) transaction_id: TransactionId,
+    /// Expiration info isn't part of the signed payload for some transactions: for those, the
+    /// timestamp and TTL the proposal includes the transaction with.
+    pub(super) subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
 }
 
 /// The return type of `BlockValidationState::start_fetching`.
@@ -49,7 +66,7 @@ pub(super) enum MaybeStartFetching {
     /// Should start a new round of fetches.
     Start {
         holder: NodeId,
-        missing_transactions: HashMap<TransactionHash, ApprovalsHash>,
+        missing_transactions: HashMap<TransactionHash, MissingTransaction>,
         missing_signatures: HashSet<FinalitySignatureId>,
     },
     /// No new round of fetches should be started as one is already in progress.
@@ -65,14 +82,24 @@ pub(super) enum MaybeStartFetching {
 #[derive(Clone, Eq, PartialEq, DataSize, Debug)]
 pub(super) struct ApprovalInfo {
     approvals: BTreeSet<Approval>,
-    approvals_hash: ApprovalsHash,
+    /// The id the transaction is fetched by: its hash and the hash of `approvals`.
+    transaction_id: TransactionId,
+    /// Expiration info isn't part of the signed payload for some transactions - we need to track
+    /// the node's subjective idea of their expiration separately. For those, the timestamp and TTL
+    /// the proposal includes the transaction with.
+    subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
 }
 
 impl ApprovalInfo {
-    fn new(approvals: BTreeSet<Approval>, approvals_hash: ApprovalsHash) -> Self {
+    fn new(
+        approvals: BTreeSet<Approval>,
+        transaction_id: TransactionId,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
+    ) -> Self {
         ApprovalInfo {
             approvals,
-            approvals_hash,
+            transaction_id,
+            subjective_expiration_data,
         }
     }
 }
@@ -95,11 +122,21 @@ pub(super) enum BlockValidationState {
         missing_signatures: HashSet<FinalitySignatureId>,
         /// The set of peers which each claim to hold all the transactions.
         holders: HashMap<NodeId, HolderState>,
+        /// The proposal's transactions which may reserve resources, in block order.
+        reserving_transactions: Vec<TransactionHash>,
+        /// The reservations of those of `reserving_transactions` added so far which reserve
+        /// resources or consume account nonces.
+        reservations: HashMap<TransactionHash, ProposedReservation>,
         /// A list of responders that are awaiting an answer.
-        responders: Vec<Responder<Result<(), Box<InvalidProposalError>>>>,
+        responders: Vec<Responder<BlockValidationResult>>,
     },
     /// The proposed block with the given timestamp is valid.
-    Valid(Timestamp),
+    Valid {
+        timestamp: Timestamp,
+        /// The proposal's transactions which reserve resources or consume account nonces, in
+        /// block order.
+        reservations: ProposedReservations,
+    },
     /// The proposed block with the given timestamp is invalid, and the validation error.
     ///
     /// Note that only hard failures in validation will result in this state.  For soft failures,
@@ -112,8 +149,19 @@ pub(super) enum BlockValidationState {
     },
 }
 
-pub(super) type MaybeBlockValidationStateResponder =
-    Option<Responder<Result<(), Box<InvalidProposalError>>>>;
+/// Returns the reservations of `reserving_transactions`, in their order, taking them from
+/// `reservations`.
+fn in_block_order(
+    reserving_transactions: &[TransactionHash],
+    reservations: &mut HashMap<TransactionHash, ProposedReservation>,
+) -> ProposedReservations {
+    reserving_transactions
+        .iter()
+        .filter_map(|transaction_hash| reservations.remove(transaction_hash))
+        .collect()
+}
+
+pub(super) type MaybeBlockValidationStateResponder = Option<Responder<BlockValidationResult>>;
 
 impl BlockValidationState {
     /// Returns a new `BlockValidationState`.
@@ -124,13 +172,16 @@ impl BlockValidationState {
         proposed_block: &ProposedBlock<ClContext>,
         missing_signatures: HashSet<FinalitySignatureId>,
         sender: NodeId,
-        responder: Responder<Result<(), Box<InvalidProposalError>>>,
+        responder: Responder<BlockValidationResult>,
         current_gas_price: u8,
         chainspec: &Chainspec,
     ) -> (Self, MaybeBlockValidationStateResponder) {
         let transaction_count = proposed_block.transaction_count();
         if transaction_count == 0 && missing_signatures.is_empty() {
-            let state = BlockValidationState::Valid(proposed_block.timestamp());
+            let state = BlockValidationState::Valid {
+                timestamp: proposed_block.timestamp(),
+                reservations: vec![],
+            };
             return (state, Some(responder));
         }
 
@@ -161,10 +212,11 @@ impl BlockValidationState {
         }
 
         let mut missing_transactions = HashMap::new();
+        let mut canonical_expiration_count = 0;
 
         for (transaction_hash, approvals) in proposed_block.all_transactions() {
-            let approval_info: ApprovalInfo = match ApprovalsHash::compute(approvals) {
-                Ok(approvals_hash) => ApprovalInfo::new(approvals.clone(), approvals_hash),
+            let approvals_hash = match ApprovalsHash::compute(approvals) {
+                Ok(approvals_hash) => approvals_hash,
                 Err(error) => {
                     warn!(%transaction_hash, %error, "could not compute approvals hash");
                     let state = BlockValidationState::Invalid {
@@ -177,6 +229,62 @@ impl BlockValidationState {
                     return (state, Some(responder));
                 }
             };
+            // A transaction with a subjective expiration carries no timestamp or TTL in its signed
+            // payload, so the proposal must include it with the ones it is validated, and then
+            // executed, with.
+            let maybe_canonical_expiration = proposed_block
+                .value()
+                .canonical_expiration(transaction_hash);
+            match (
+                has_subjective_expiration(transaction_hash),
+                maybe_canonical_expiration,
+            ) {
+                (true, Some((timestamp, ttl))) => {
+                    // Checked up front, so that an invalid timestamp is never recorded for a
+                    // transaction this node learns about from the proposal.
+                    if let Err(error) = validate_canonical_expiration(
+                        transaction_hash,
+                        timestamp,
+                        ttl,
+                        proposed_block.timestamp(),
+                        chainspec,
+                    ) {
+                        warn!(
+                            %transaction_hash, %error,
+                            "transaction proposed with invalid subjective timestamp or TTL"
+                        );
+                        let state = BlockValidationState::Invalid {
+                            timestamp: proposed_block.timestamp(),
+                            error: error.into(),
+                        };
+                        return (state, Some(responder));
+                    }
+                    canonical_expiration_count += 1;
+                }
+                (true, None) => {
+                    warn!(
+                        %transaction_hash,
+                        "transaction with a subjective expiration proposed without timestamp and \
+                        TTL"
+                    );
+                    let state = BlockValidationState::Invalid {
+                        timestamp: proposed_block.timestamp(),
+                        error: Box::new(InvalidProposalError::MissingCanonicalExpiration {
+                            transaction_hash: *transaction_hash,
+                        }),
+                    };
+                    return (state, Some(responder));
+                }
+                // A transaction that can't have subjective expiration must have no entry; one
+                // which does (like an entry for a transaction not in the proposal) isn't counted,
+                // so it is caught as unexpected by the count check below.
+                (false, _) => (),
+            }
+            let approval_info = ApprovalInfo::new(
+                approvals.clone(),
+                TransactionId::new(*transaction_hash, approvals_hash),
+                maybe_canonical_expiration,
+            );
 
             // this checks to see if the same transaction has been included multiple
             // times with different approvals, which is invalid
@@ -195,6 +303,17 @@ impl BlockValidationState {
             }
         }
 
+        // Every subjective expiration must belong to a transaction in the proposal which has one;
+        // duplicated transactions have already been rejected above.
+        if canonical_expiration_count != proposed_block.value().canonical_expirations().len() {
+            warn!("proposed block has canonical expirations for transactions it does not include");
+            let state = BlockValidationState::Invalid {
+                timestamp: proposed_block.timestamp(),
+                error: Box::new(InvalidProposalError::UnexpectedCanonicalExpirations),
+            };
+            return (state, Some(responder));
+        }
+
         let state = BlockValidationState::InProgress {
             appendable_block: AppendableBlock::new(
                 chainspec.transaction_config.clone(),
@@ -205,6 +324,12 @@ impl BlockValidationState {
             missing_transactions,
             missing_signatures,
             holders: iter::once((sender, HolderState::Unasked)).collect(),
+            reserving_transactions: proposed_block
+                .value()
+                .all_transaction_hashes()
+                .filter(may_reserve)
+                .collect(),
+            reservations: HashMap::new(),
             responders: vec![responder],
         };
 
@@ -251,17 +376,19 @@ impl BlockValidationState {
     /// the value which should be provided to the responder.
     pub(super) fn add_responder(
         &mut self,
-        responder: Responder<Result<(), Box<InvalidProposalError>>>,
+        responder: Responder<BlockValidationResult>,
     ) -> AddResponderResult {
         match self {
             BlockValidationState::InProgress { responders, .. } => {
                 responders.push(responder);
                 AddResponderResult::Added
             }
-            BlockValidationState::Valid(_) => AddResponderResult::ValidationCompleted {
-                responder,
-                response_to_send: Ok(()),
-            },
+            BlockValidationState::Valid { reservations, .. } => {
+                AddResponderResult::ValidationCompleted {
+                    responder,
+                    response_to_send: Ok(reservations.clone()),
+                }
+            }
             BlockValidationState::Invalid { error, .. } => {
                 AddResponderResult::ValidationCompleted {
                     responder,
@@ -291,7 +418,7 @@ impl BlockValidationState {
                     entry.insert(HolderState::Unasked);
                 }
             },
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => {
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
                 warn!(state = %self, "unexpected state when adding holder");
             }
         }
@@ -350,7 +477,13 @@ impl BlockValidationState {
                 *holders.get_mut(&holder).expect("must be in set") = HolderState::Asked;
                 let missing_transactions = missing_transactions
                     .iter()
-                    .map(|(dt_hash, infos)| (*dt_hash, infos.approvals_hash))
+                    .map(|(dt_hash, info)| {
+                        let missing_transaction = MissingTransaction {
+                            transaction_id: info.transaction_id,
+                            subjective_expiration_data: info.subjective_expiration_data,
+                        };
+                        (*dt_hash, missing_transaction)
+                    })
                     .collect();
                 let missing_signatures = missing_signatures.clone();
                 MaybeStartFetching::Start {
@@ -359,17 +492,15 @@ impl BlockValidationState {
                     missing_signatures,
                 }
             }
-            BlockValidationState::Valid(_) => MaybeStartFetching::ValidationSucceeded,
+            BlockValidationState::Valid { .. } => MaybeStartFetching::ValidationSucceeded,
             BlockValidationState::Invalid { .. } => MaybeStartFetching::ValidationFailed,
         }
     }
 
-    pub(super) fn take_responders(
-        &mut self,
-    ) -> Vec<Responder<Result<(), Box<InvalidProposalError>>>> {
+    pub(super) fn take_responders(&mut self) -> Vec<Responder<BlockValidationResult>> {
         match self {
             BlockValidationState::InProgress { responders, .. } => mem::take(responders),
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => vec![],
         }
     }
 
@@ -379,12 +510,14 @@ impl BlockValidationState {
         &mut self,
         transaction_hash: &TransactionHash,
         footprint: &TransactionFootprint,
-    ) -> Vec<Responder<Result<(), Box<InvalidProposalError>>>> {
+    ) -> Vec<Responder<BlockValidationResult>> {
         let (new_state, responders) = match self {
             BlockValidationState::InProgress {
                 appendable_block,
                 missing_transactions,
                 missing_signatures,
+                reserving_transactions,
+                reservations,
                 responders,
                 ..
             } => {
@@ -397,10 +530,77 @@ impl BlockValidationState {
                 };
                 // Try adding the footprint to the appendable block to see if the block remains
                 // valid.
-                let approvals = approvals_info.approvals;
-                let footprint = footprint.clone().with_approvals(approvals);
+                // The fetched transaction may differ from the proposed one in its approvals.
+                // Validate the proposed approvals.
+                let ApprovalInfo {
+                    approvals,
+                    transaction_id: _,
+                    subjective_expiration_data,
+                } = approvals_info;
+                let mut footprint = footprint.clone().with_approvals(approvals);
+                // A transaction with a subjective expiration carries no timestamp or TTL in its
+                // signed payload: the footprint holds the ones this node records for it, and the
+                // proposal the ones the proposer includes it with. The proposer's are validated
+                // like those of any other transaction, and must make the transaction unexpired.
+                // Additionally, this node only accepts the transaction if by its own record it
+                // hasn't expired either.
+                let mut maybe_own_expiry = None;
+                if let Some((timestamp, ttl)) = subjective_expiration_data {
+                    maybe_own_expiry = Some(footprint.timestamp().saturating_add(footprint.ttl()));
+                    footprint = footprint.with_canonical_expiration(timestamp, ttl);
+                }
+                let block_timestamp = appendable_block.timestamp();
                 match appendable_block.add_transaction(&footprint) {
+                    Ok(_)
+                        if maybe_own_expiry
+                            .is_some_and(|own_expiry| own_expiry < block_timestamp) =>
+                    {
+                        let own_expiry = maybe_own_expiry.unwrap_or(block_timestamp);
+                        info!(
+                            %transaction_hash,
+                            %own_expiry,
+                            %block_timestamp,
+                            "block invalid: transaction expired by this node's own record"
+                        );
+                        // There is a chance that a peer recorded the transaction after we did so for that peer the
+                        // transaction is still not expired. If the transaction is expired "slightly" we treat it
+                        // as a transaction propagation issue and don't ban for that (although we still won't vote
+                        // on the proposal. If a peer tries to offer us a txn that is "very" expired - that's a
+                        // bannable offence
+                        let error = if own_expiry.saturating_add(SUBJECTIVE_EXPIRY_GRACE_PERIOD)
+                            < block_timestamp
+                        {
+                            InvalidProposalError::ExpiredTransactionBeyondGracePeriod {
+                                transaction_hash: *transaction_hash,
+                                expired_at: own_expiry,
+                            }
+                        } else {
+                            InvalidProposalError::SubjectivelyExpiredTransaction {
+                                transaction_hash: *transaction_hash,
+                                expired_at: own_expiry,
+                            }
+                        };
+                        let new_state = BlockValidationState::Invalid {
+                            timestamp: block_timestamp,
+                            error: Box::new(error),
+                        };
+                        (new_state, mem::take(responders))
+                    }
                     Ok(_) => {
+                        // Kept for checking the proposal against the transactions in flight and
+                        // the accounts' nonces once it is otherwise valid.
+                        let reservation = footprint.reservation();
+                        let nonce_use = footprint.nonce_use();
+                        if reservation.is_some() || nonce_use.is_some() {
+                            reservations.insert(
+                                *transaction_hash,
+                                ProposedReservation {
+                                    transaction_hash: *transaction_hash,
+                                    reservation,
+                                    nonce_use,
+                                },
+                            );
+                        }
                         if !missing_transactions.is_empty() || !missing_signatures.is_empty() {
                             // The appendable block is still valid, but we still have missing
                             // transactions - nothing further to do here.
@@ -415,7 +615,10 @@ impl BlockValidationState {
                             block_timestamp = %appendable_block.timestamp(),
                             "no further missing transactions - block validation complete"
                         );
-                        let new_state = BlockValidationState::Valid(appendable_block.timestamp());
+                        let new_state = BlockValidationState::Valid {
+                            timestamp: appendable_block.timestamp(),
+                            reservations: in_block_order(reserving_transactions, reservations),
+                        };
                         (new_state, mem::take(responders))
                     }
                     Err(error) => {
@@ -428,7 +631,9 @@ impl BlockValidationState {
                     }
                 }
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => return vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
+                return vec![]
+            }
         };
         *self = new_state;
         responders
@@ -439,12 +644,14 @@ impl BlockValidationState {
     pub(super) fn try_add_signature(
         &mut self,
         finality_signature_id: &FinalitySignatureId,
-    ) -> Vec<Responder<Result<(), Box<InvalidProposalError>>>> {
+    ) -> Vec<Responder<BlockValidationResult>> {
         let (new_state, responders) = match self {
             BlockValidationState::InProgress {
                 appendable_block,
                 missing_transactions,
                 missing_signatures,
+                reserving_transactions,
+                reservations,
                 responders,
                 ..
             } => {
@@ -454,7 +661,10 @@ impl BlockValidationState {
                         block_timestamp = %appendable_block.timestamp(),
                         "no further missing transactions or signatures - block validation complete"
                     );
-                    let new_state = BlockValidationState::Valid(appendable_block.timestamp());
+                    let new_state = BlockValidationState::Valid {
+                        timestamp: appendable_block.timestamp(),
+                        reservations: in_block_order(reserving_transactions, reservations),
+                    };
                     (new_state, mem::take(responders))
                 } else {
                     debug!(
@@ -466,7 +676,9 @@ impl BlockValidationState {
                     return vec![];
                 }
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => return vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
+                return vec![]
+            }
         };
         *self = new_state;
         responders
@@ -477,7 +689,7 @@ impl BlockValidationState {
     pub(super) fn try_mark_invalid(
         &mut self,
         transaction_hash: &TransactionHash,
-    ) -> Vec<Responder<Result<(), Box<InvalidProposalError>>>> {
+    ) -> Vec<Responder<BlockValidationResult>> {
         let (timestamp, responders) = match self {
             BlockValidationState::InProgress {
                 appendable_block,
@@ -490,7 +702,9 @@ impl BlockValidationState {
                 }
                 (appendable_block.timestamp(), mem::take(responders))
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => return vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
+                return vec![]
+            }
         };
         *self = BlockValidationState::Invalid {
             timestamp,
@@ -506,7 +720,7 @@ impl BlockValidationState {
     pub(super) fn try_mark_invalid_signature(
         &mut self,
         finality_signature_id: &FinalitySignatureId,
-    ) -> Vec<Responder<Result<(), Box<InvalidProposalError>>>> {
+    ) -> Vec<Responder<BlockValidationResult>> {
         let (timestamp, responders) = match self {
             BlockValidationState::InProgress {
                 appendable_block,
@@ -519,7 +733,9 @@ impl BlockValidationState {
                 }
                 (appendable_block.timestamp(), mem::take(responders))
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => return vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
+                return vec![]
+            }
         };
         *self = BlockValidationState::Invalid {
             timestamp,
@@ -533,7 +749,7 @@ impl BlockValidationState {
     pub(super) fn block_timestamp_if_completed(&self) -> Option<Timestamp> {
         match self {
             BlockValidationState::InProgress { .. } => None,
-            BlockValidationState::Valid(timestamp)
+            BlockValidationState::Valid { timestamp, .. }
             | BlockValidationState::Invalid { timestamp, .. } => Some(*timestamp),
         }
     }
@@ -545,7 +761,7 @@ impl BlockValidationState {
                 missing_transactions,
                 ..
             } => missing_transactions.keys().copied().collect(),
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => vec![],
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => vec![],
         }
     }
 
@@ -553,7 +769,7 @@ impl BlockValidationState {
     pub(super) fn holders_mut(&mut self) -> Option<&mut HashMap<NodeId, HolderState>> {
         match self {
             BlockValidationState::InProgress { holders, .. } => Some(holders),
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => None,
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => None,
         }
     }
 
@@ -561,7 +777,7 @@ impl BlockValidationState {
     pub(super) fn responder_count(&self) -> usize {
         match self {
             BlockValidationState::InProgress { responders, .. } => responders.len(),
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => 0,
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => 0,
         }
     }
 
@@ -580,6 +796,7 @@ impl Display for BlockValidationState {
                 missing_signatures,
                 holders,
                 responders,
+                ..
             } => {
                 write!(
                     formatter,
@@ -592,7 +809,7 @@ impl Display for BlockValidationState {
                     responders.len()
                 )
             }
-            BlockValidationState::Valid(timestamp) => {
+            BlockValidationState::Valid { timestamp, .. } => {
                 write!(formatter, "BlockValidationState::Valid({timestamp})")
             }
             BlockValidationState::Invalid { timestamp, error } => {
@@ -604,6 +821,28 @@ impl Display for BlockValidationState {
             }
         }
     }
+}
+
+/// Checks the timestamp and TTL a block proposes a transaction with a subjective expiration with.
+fn validate_canonical_expiration(
+    transaction_hash: &TransactionHash,
+    timestamp: Timestamp,
+    ttl: TimeDiff,
+    block_timestamp: Timestamp,
+    chainspec: &Chainspec,
+) -> Result<(), AddError> {
+    let exceeds_subjective_ttl = subjective_ttl(&chainspec.evm_config, transaction_hash)
+        .is_some_and(|max_ttl| ttl > max_ttl);
+    if exceeds_subjective_ttl || ttl > chainspec.transaction_config.max_ttl {
+        return Err(AddError::ExcessiveTtl);
+    }
+    if timestamp > block_timestamp {
+        return Err(AddError::FutureDatedDeploy);
+    }
+    if timestamp.saturating_add(ttl) < block_timestamp {
+        return Err(AddError::Expired);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -650,7 +889,7 @@ mod tests {
                 .map(|transaction| {
                     (
                         transaction.hash(),
-                        TransactionFootprint::new(&self.chainspec, transaction)
+                        TransactionFootprint::new(&self.chainspec, transaction, None)
                             .expect("must create footprint"),
                     )
                 })
@@ -730,7 +969,7 @@ mod tests {
         }
     }
 
-    fn new_responder() -> Responder<Result<(), Box<InvalidProposalError>>> {
+    fn new_responder() -> Responder<BlockValidationResult> {
         let (sender, _receiver) = oneshot::channel();
         Responder::without_shutdown(sender)
     }
@@ -756,7 +995,7 @@ mod tests {
         install_upgrade_count: 0,
         standard_count: 0,
         state_validator: |(state, responder)| {
-            responder.is_some() && matches!(state, BlockValidationState::Valid(_))
+            responder.is_some() && matches!(state, BlockValidationState::Valid { .. })
         },
     };
 
@@ -996,7 +1235,7 @@ mod tests {
                 assert_eq!(holders.values().next().unwrap(), &HolderState::Unasked);
                 assert_eq!(responders.len(), 1);
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => {
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
                 panic!("unexpected state")
             }
         }
@@ -1018,12 +1257,15 @@ mod tests {
 
     #[test]
     fn should_not_add_responder_if_valid() {
-        let mut state = BlockValidationState::Valid(Timestamp::from(1000));
+        let mut state = BlockValidationState::Valid {
+            timestamp: Timestamp::from(1000),
+            reservations: vec![],
+        };
         let add_responder_result = state.add_responder(new_responder());
         assert!(matches!(
             add_responder_result,
             AddResponderResult::ValidationCompleted {
-                response_to_send: Ok(()),
+                response_to_send: Ok(_),
                 ..
             }
         ));
@@ -1214,7 +1456,10 @@ mod tests {
 
     #[test]
     fn start_fetching_should_return_validation_succeeded_if_valid() {
-        let mut state = BlockValidationState::Valid(Timestamp::from(1000));
+        let mut state = BlockValidationState::Valid {
+            timestamp: Timestamp::from(1000),
+            reservations: vec![],
+        };
         let maybe_start_fetching = state.start_fetching();
         assert_eq!(
             maybe_start_fetching,
@@ -1260,7 +1505,7 @@ mod tests {
         let (dt_hash, footprint) = footprints.pop().unwrap();
         let responders = state.try_add_transaction_footprint(&dt_hash, &footprint);
         assert_eq!(responders.len(), 1);
-        assert!(matches!(state, BlockValidationState::Valid(_)));
+        assert!(matches!(state, BlockValidationState::Valid { .. }));
     }
 
     #[test]
@@ -1279,7 +1524,7 @@ mod tests {
                 missing_transactions.clone(),
                 holders.clone(),
             ),
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => {
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
                 panic!("unexpected state")
             }
         };
@@ -1288,7 +1533,7 @@ mod tests {
         let transaction = new_standard(fixture.rng, 1500.into(), TimeDiff::from_seconds(1));
         let transaction_hash = transaction.hash();
         let chainspec = Chainspec::default();
-        let footprint = TransactionFootprint::new(&chainspec, &transaction).unwrap();
+        let footprint = TransactionFootprint::new(&chainspec, &transaction, None).unwrap();
 
         // Ensure trying to add it doesn't change the state.
         let responders = state.try_add_transaction_footprint(&transaction_hash, &footprint);
@@ -1304,7 +1549,7 @@ mod tests {
                 assert_eq!(&missing_transactions_before, missing_deploys);
                 assert_eq!(&holders_before, holders);
             }
-            BlockValidationState::Valid(_) | BlockValidationState::Invalid { .. } => {
+            BlockValidationState::Valid { .. } | BlockValidationState::Invalid { .. } => {
                 panic!("unexpected state")
             }
         };
@@ -1327,9 +1572,7 @@ mod tests {
         } = state
         {
             let approvals = invalid_transaction.approvals();
-            let approvals_hash =
-                ApprovalsHash::compute(&approvals).expect("must get approvals hash");
-            let info = ApprovalInfo::new(approvals, approvals_hash);
+            let info = ApprovalInfo::new(approvals, invalid_transaction.compute_id(), None);
             missing_transactions.insert(invalid_transaction_hash, info);
         };
 
@@ -1348,7 +1591,7 @@ mod tests {
         // The invalid transaction should cause the state to go to `Invalid` and the responders to
         // be returned.
         let chainspec = Chainspec::default();
-        let footprint = TransactionFootprint::new(&chainspec, &invalid_transaction).unwrap();
+        let footprint = TransactionFootprint::new(&chainspec, &invalid_transaction, None).unwrap();
         let responders = state.try_add_transaction_footprint(&transaction_hash, &footprint);
         assert_eq!(responders.len(), 1);
         assert!(matches!(state, BlockValidationState::Invalid { .. }));

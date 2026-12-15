@@ -253,10 +253,11 @@ impl TransactionAcceptor {
 
         // We only perform expiry checks on transactions received from the client.
         let current_node_timestamp = event_metadata.verification_start_timestamp;
-        if event_metadata.source.is_client()
-            && event_metadata.transaction.expired(current_node_timestamp)
-        {
-            let expiry_timestamp = event_metadata.transaction.expires();
+        if let (true, Some(true), Some(expiry_timestamp)) = (
+            event_metadata.source.is_client(),
+            event_metadata.transaction.expired(current_node_timestamp),
+            event_metadata.transaction.expires(),
+        ) {
             return self.reject_transaction(
                 effect_builder,
                 *event_metadata,
@@ -601,11 +602,12 @@ impl TransactionAcceptor {
         // an EVM address to a Casper account does not change the EVM replay
         // counter.
         //
-        // Nonces ahead of the current one (up to `evm.max_nonce_gap`) are
-        // admitted so a sender can queue consecutive transactions before the
-        // earlier ones execute. This check runs against the latest executed
-        // state only: it cannot see the sender's other pending transactions, so
-        // it admits gaps and duplicate nonces. The final check happens on execution
+        // Nonces ahead of the current one are admitted, however far, so a sender can queue
+        // consecutive transactions before the earlier ones execute: one which never becomes the
+        // sender's next nonce expires with the EVM transaction TTL. This check runs against the
+        // latest executed state only: it cannot see the sender's other pending transactions, so
+        // it admits gaps and duplicate nonces. A proposer only proposes, and a validator only
+        // accepts, transactions consuming their senders' next nonces.
         if actual < expected {
             return self.reject_transaction(
                 effect_builder,
@@ -615,21 +617,16 @@ impl TransactionAcceptor {
                 )),
             );
         }
-        let max_nonce_gap = self.chainspec.evm_config.max_nonce_gap;
-        if actual - expected > max_nonce_gap {
-            return self.reject_transaction(
-                effect_builder,
-                *event_metadata,
-                Error::InvalidTransaction(InvalidTransaction::Evm(
-                    EvmTransactionError::NonceTooFarAhead {
-                        current: expected,
-                        actual,
-                        max_nonce_gap,
-                    },
-                )),
-            );
-        }
+        self.validate_evm_balance(effect_builder, event_metadata, block_header, balance_source)
+    }
 
+    fn validate_evm_balance<REv: ReactorEventT>(
+        &self,
+        effect_builder: EffectBuilder<REv>,
+        event_metadata: Box<EventMetadata>,
+        block_header: Box<BlockHeader>,
+        balance_source: EvmBalanceSource,
+    ) -> Effects<Event> {
         if event_metadata.source.is_client() {
             let balance_request = match balance_source {
                 EvmBalanceSource::Purse(main_purse) => BalanceRequest::from_purse(

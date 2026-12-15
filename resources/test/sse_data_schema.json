@@ -1826,17 +1826,9 @@
         "kind",
         "max_fee_per_gas",
         "nonce",
-        "timestamp",
-        "ttl",
         "value"
       ],
       "properties": {
-        "timestamp": {
-          "$ref": "#/definitions/Timestamp"
-        },
-        "ttl": {
-          "$ref": "#/definitions/TimeDiff"
-        },
         "hash": {
           "$ref": "#/definitions/EvmTransactionHash"
         },

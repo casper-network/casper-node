@@ -42,11 +42,11 @@ use crate::{
         CalltableSerializationEnvelope, CalltableSerializationEnvelopeBuilder,
     },
     Approval, ApprovalsHash, AsymmetricType, Digest, InitiatorAddr, PublicKey, SecretKey,
-    Signature, TimeDiff, Timestamp, U256, U512,
+    Signature, U256, U512,
 };
 
 const TRANSACTION_KIND_SERIALIZED_LENGTH: usize = U8_SERIALIZED_LENGTH;
-const EVM_TRANSACTION_MAX_CURRENT_FIELDS: u32 = 16;
+const EVM_TRANSACTION_MAX_CURRENT_FIELDS: u32 = 14;
 
 /// Osaka's maximum gas limit for an individual transaction (EIP-7825).
 pub const EVM_TRANSACTION_GAS_LIMIT: u64 = 16_777_216;
@@ -62,42 +62,40 @@ const TX_CREATE_GAS: u128 = 32_000;
 const TX_INITCODE_WORD_GAS: u128 = 2;
 const TX_PER_AUTHORIZATION_GAS: u128 = 25_000;
 
-const TIMESTAMP_FIELD_INDEX: u16 = 0;
-const TTL_FIELD_INDEX: u16 = 1;
-const KIND_FIELD_INDEX: u16 = 2;
+const KIND_FIELD_INDEX: u16 = 0;
 
 // Field indices after KIND_FIELD_INDEX are interpreted within the selected
 // EVM transaction kind. Keeping kind-specific payloads separate lets future
 // transaction types add fields without changing the layout of older kinds.
-const HASH_FIELD_INDEX: u16 = 3;
-const FROM_FIELD_INDEX: u16 = 4;
-const TO_FIELD_INDEX: u16 = 5;
-const NONCE_FIELD_INDEX: u16 = 6;
-const GAS_LIMIT_FIELD_INDEX: u16 = 7;
+const HASH_FIELD_INDEX: u16 = 1;
+const FROM_FIELD_INDEX: u16 = 2;
+const TO_FIELD_INDEX: u16 = 3;
+const NONCE_FIELD_INDEX: u16 = 4;
+const GAS_LIMIT_FIELD_INDEX: u16 = 5;
 
-const LEGACY_GAS_PRICE_FIELD_INDEX: u16 = 8;
-const LEGACY_VALUE_FIELD_INDEX: u16 = 9;
-const LEGACY_INPUT_FIELD_INDEX: u16 = 10;
-const LEGACY_CHAIN_ID_FIELD_INDEX: u16 = 11;
-const LEGACY_APPROVAL_FIELD_INDEX: u16 = 12;
+const LEGACY_GAS_PRICE_FIELD_INDEX: u16 = 6;
+const LEGACY_VALUE_FIELD_INDEX: u16 = 7;
+const LEGACY_INPUT_FIELD_INDEX: u16 = 8;
+const LEGACY_CHAIN_ID_FIELD_INDEX: u16 = 9;
+const LEGACY_APPROVAL_FIELD_INDEX: u16 = 10;
 
 // The EIP-2930 access list is appended after the approval field so that
 // payloads written before access-list support was introduced still decode.
 // It is only written for EIP-2930 transactions; legacy transactions never
 // carry an access list.
-const LEGACY_ACCESS_LIST_FIELD_INDEX: u16 = 13;
+const LEGACY_ACCESS_LIST_FIELD_INDEX: u16 = 11;
 
-const DYNAMIC_MAX_FEE_PER_GAS_FIELD_INDEX: u16 = 8;
-const DYNAMIC_MAX_PRIORITY_FEE_PER_GAS_FIELD_INDEX: u16 = 9;
-const DYNAMIC_VALUE_FIELD_INDEX: u16 = 10;
-const DYNAMIC_INPUT_FIELD_INDEX: u16 = 11;
-const DYNAMIC_CHAIN_ID_FIELD_INDEX: u16 = 12;
-const DYNAMIC_APPROVAL_FIELD_INDEX: u16 = 13;
-const DYNAMIC_ACCESS_LIST_FIELD_INDEX: u16 = 14;
+const DYNAMIC_MAX_FEE_PER_GAS_FIELD_INDEX: u16 = 6;
+const DYNAMIC_MAX_PRIORITY_FEE_PER_GAS_FIELD_INDEX: u16 = 7;
+const DYNAMIC_VALUE_FIELD_INDEX: u16 = 8;
+const DYNAMIC_INPUT_FIELD_INDEX: u16 = 9;
+const DYNAMIC_CHAIN_ID_FIELD_INDEX: u16 = 10;
+const DYNAMIC_APPROVAL_FIELD_INDEX: u16 = 11;
+const DYNAMIC_ACCESS_LIST_FIELD_INDEX: u16 = 12;
 
-const EIP7702_AUTHORIZATION_LIST_FIELD_INDEX: u16 = 13;
-const EIP7702_APPROVAL_FIELD_INDEX: u16 = 14;
-const EIP7702_ACCESS_LIST_FIELD_INDEX: u16 = 15;
+const EIP7702_AUTHORIZATION_LIST_FIELD_INDEX: u16 = 11;
+const EIP7702_APPROVAL_FIELD_INDEX: u16 = 12;
+const EIP7702_ACCESS_LIST_FIELD_INDEX: u16 = 13;
 
 /// Ethereum transaction type ID for legacy transactions.
 pub const LEGACY_TRANSACTION_TYPE_ID: u8 = 0;
@@ -375,6 +373,38 @@ impl SetCodeAuthorization {
         }
     }
 
+    /// Recovers the account which signed this authorization.
+    ///
+    /// Fails if the signature is malformed, has a high `s` value, or does not recover, in which
+    /// case execution would skip the authorization.
+    pub fn recover_authority(&self) -> Result<Address, String> {
+        self.to_alloy()
+            .recover_authority()
+            .map(alloy_address_to_address)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Recovers the public key of the account which signed this authorization.
+    ///
+    /// Fails in the same cases as [`SetCodeAuthorization::recover_authority`].
+    pub fn recover_authority_public_key(&self) -> Result<PublicKey, String> {
+        // Applies the checks on the signature execution applies.
+        let _ = self.recover_authority()?;
+        let authorization = self.to_alloy();
+        let signature = authorization
+            .signature()
+            .map_err(|error| error.to_string())?;
+        let mut signature_bytes = [0u8; 64];
+        signature_bytes.copy_from_slice(&signature.as_bytes()[..64]);
+        recover_verifying_key(
+            &authorization.signature_hash(),
+            &signature_bytes,
+            signature.v(),
+        )
+        .and_then(|key| public_key_from_verifying_key(&key))
+        .map_err(|error| error.to_string())
+    }
+
     fn to_alloy(&self) -> AlloyAuthorizationListItem {
         AlloyAuthorizationListItem::new_unchecked(
             AlloyAuthorization {
@@ -607,15 +637,6 @@ pub enum EvmTransactionError {
     },
     /// The execution engine rejected an EVM transaction precondition.
     Validation(String),
-    /// The transaction nonce is further ahead of the account nonce than the chainspec allows.
-    NonceTooFarAhead {
-        /// Current account nonce.
-        current: u64,
-        /// EvmTransaction nonce.
-        actual: u64,
-        /// Configured maximum distance from the current nonce.
-        max_nonce_gap: u64,
-    },
     /// The transaction does not contain an EVM approval.
     MissingApproval,
     /// The approval is not a secp256k1 signature and public key.
@@ -751,17 +772,6 @@ impl Display for EvmTransactionError {
             EvmTransactionError::Validation(error) => {
                 write!(formatter, "EVM transaction validation error: {error}")
             }
-            EvmTransactionError::NonceTooFarAhead {
-                current,
-                actual,
-                max_nonce_gap,
-            } => {
-                write!(
-                    formatter,
-                    "EVM transaction nonce {actual} is more than {max_nonce_gap} ahead of account \
-                    nonce {current}"
-                )
-            }
             EvmTransactionError::MissingApproval => formatter.write_str("missing EVM approval"),
             EvmTransactionError::NonSecp256k1Approval => {
                 formatter.write_str("EVM approval must use secp256k1")
@@ -790,8 +800,6 @@ impl std::error::Error for EvmTransactionError {}
 #[cfg_attr(feature = "datasize", derive(DataSize))]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
 pub struct EvmTransaction {
-    timestamp: Timestamp,
-    ttl: TimeDiff,
     hash: EvmTransactionHash,
     from: Address,
     kind: EvmTransactionKind,
@@ -822,8 +830,6 @@ pub struct EvmTransaction {
 #[cfg(any(feature = "std", test))]
 #[derive(Serialize)]
 struct EvmTransactionSerHelper<'a> {
-    timestamp: Timestamp,
-    ttl: TimeDiff,
     hash: EvmTransactionHash,
     from: Address,
     kind: EvmTransactionKind,
@@ -844,8 +850,6 @@ struct EvmTransactionSerHelper<'a> {
 #[cfg(any(feature = "std", test))]
 #[derive(Deserialize)]
 struct EvmTransactionDeserHelper {
-    timestamp: Timestamp,
-    ttl: TimeDiff,
     hash: EvmTransactionHash,
     from: Address,
     kind: EvmTransactionKind,
@@ -867,8 +871,6 @@ struct EvmTransactionDeserHelper {
 impl Serialize for EvmTransaction {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         EvmTransactionSerHelper {
-            timestamp: self.timestamp,
-            ttl: self.ttl,
             hash: self.hash,
             from: self.from,
             kind: self.kind,
@@ -894,8 +896,6 @@ impl<'de> Deserialize<'de> for EvmTransaction {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let helper = EvmTransactionDeserHelper::deserialize(deserializer)?;
         let transaction = EvmTransaction {
-            timestamp: helper.timestamp,
-            ttl: helper.ttl,
             hash: helper.hash,
             from: helper.from,
             kind: helper.kind,
@@ -927,8 +927,6 @@ impl EvmTransaction {
     /// node can enforce EVM configuration compliance before execution.
     #[allow(clippy::too_many_arguments)]
     pub fn new_unsigned_call(
-        timestamp: Timestamp,
-        ttl: TimeDiff,
         chain_id: u64,
         from: Address,
         to: Option<Address>,
@@ -938,8 +936,6 @@ impl EvmTransaction {
         gas_price: u128,
     ) -> Self {
         let mut transaction = EvmTransaction {
-            timestamp,
-            ttl,
             hash: EvmTransactionHash::default(),
             from,
             kind: EvmTransactionKind::Legacy,
@@ -963,12 +959,6 @@ impl EvmTransaction {
     fn unsigned_call_hash(&self) -> EvmTransactionHash {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"casper-evm-call");
-        self.timestamp
-            .write_bytes(&mut bytes)
-            .expect("timestamp should serialize");
-        self.ttl
-            .write_bytes(&mut bytes)
-            .expect("ttl should serialize");
         self.from
             .write_bytes(&mut bytes)
             .expect("from address should serialize");
@@ -996,8 +986,6 @@ impl EvmTransaction {
     fn serialized_field_lengths(&self) -> Vec<usize> {
         let input_length = Bytes::from(self.input.clone()).serialized_length();
         let mut field_lengths = vec![
-            self.timestamp.serialized_length(),
-            self.ttl.serialized_length(),
             self.kind.serialized_length(),
             self.hash.serialized_length(),
             self.from.serialized_length(),
@@ -1072,11 +1060,7 @@ impl EvmTransaction {
     }
 
     /// Decodes a signed Ethereum RLP transaction into an unsigned payload plus approval.
-    pub fn from_signed_rlp(
-        raw_signed_rlp: Vec<u8>,
-        timestamp: Timestamp,
-        ttl: TimeDiff,
-    ) -> Result<Self, EvmTransactionError> {
+    pub fn from_signed_rlp(raw_signed_rlp: Vec<u8>) -> Result<Self, EvmTransactionError> {
         if matches!(raw_signed_rlp.first(), Some(&EIP4844_TRANSACTION_TYPE_ID)) {
             // EIP-4844 is proto-danksharding/blob transaction support. It
             // adds blob-carrying transactions with fields like
@@ -1139,8 +1123,6 @@ impl EvmTransaction {
             None => Vec::new(),
         };
         Ok(EvmTransaction {
-            timestamp,
-            ttl,
             hash: b256_to_transaction_hash(*envelope.tx_hash()),
             from: alloy_address_to_address(from),
             kind,
@@ -1273,16 +1255,6 @@ impl EvmTransaction {
     pub fn with_evm_approval(mut self, approval: Option<EvmApproval>) -> Self {
         self.approval = approval;
         self
-    }
-
-    /// Returns the Casper envelope timestamp.
-    pub fn timestamp(&self) -> Timestamp {
-        self.timestamp
-    }
-
-    /// Returns the Casper envelope time to live.
-    pub fn ttl(&self) -> TimeDiff {
-        self.ttl
     }
 
     /// Returns the Ethereum transaction hash.
@@ -1475,16 +1447,6 @@ impl EvmTransaction {
         fee_amount.checked_add(U512::from(value_motes))
     }
 
-    /// Returns `true` if the transaction has expired at the given timestamp.
-    pub fn expired(&self, current_instant: Timestamp) -> bool {
-        current_instant > self.expires()
-    }
-
-    /// Returns the timestamp of when the transaction expires.
-    pub fn expires(&self) -> Timestamp {
-        self.timestamp + self.ttl
-    }
-
     fn signed_envelope(&self) -> Result<TxEnvelope, EvmTransactionError> {
         let unsigned = self.unsigned_transaction()?;
         let signature_hash = unsigned.signature_hash();
@@ -1628,8 +1590,6 @@ impl Display for EvmTransaction {
 impl ToBytes for EvmTransaction {
     fn to_bytes(&self) -> Result<Vec<u8>, bytesrepr::Error> {
         let builder = CalltableSerializationEnvelopeBuilder::new(self.serialized_field_lengths())?
-            .add_field(TIMESTAMP_FIELD_INDEX, &self.timestamp)?
-            .add_field(TTL_FIELD_INDEX, &self.ttl)?
             .add_field(KIND_FIELD_INDEX, &self.kind)?
             .add_field(HASH_FIELD_INDEX, &self.hash)?
             .add_field(FROM_FIELD_INDEX, &self.from)?
@@ -1729,12 +1689,6 @@ impl EvmTransaction {
         let window = binary_payload
             .start_consuming()?
             .ok_or(bytesrepr::Error::Formatting)?;
-        window.verify_index(TIMESTAMP_FIELD_INDEX)?;
-        let (timestamp, window) = window.deserialize_and_maybe_next::<Timestamp>()?;
-        let window = window.ok_or(bytesrepr::Error::Formatting)?;
-        window.verify_index(TTL_FIELD_INDEX)?;
-        let (ttl, window) = window.deserialize_and_maybe_next::<TimeDiff>()?;
-        let window = window.ok_or(bytesrepr::Error::Formatting)?;
         window.verify_index(KIND_FIELD_INDEX)?;
         let (kind, window) = window.deserialize_and_maybe_next::<EvmTransactionKind>()?;
         let window = window.ok_or(bytesrepr::Error::Formatting)?;
@@ -1780,8 +1734,6 @@ impl EvmTransaction {
                     gas_price.unwrap_or_default()
                 };
                 EvmTransaction {
-                    timestamp,
-                    ttl,
                     hash,
                     from,
                     kind,
@@ -1835,8 +1787,6 @@ impl EvmTransaction {
                     gas_price.unwrap_or_default()
                 };
                 EvmTransaction {
-                    timestamp,
-                    ttl,
                     hash,
                     from,
                     kind,
@@ -1887,8 +1837,6 @@ impl EvmTransaction {
                     return Err(bytesrepr::Error::Formatting);
                 }
                 EvmTransaction {
-                    timestamp,
-                    ttl,
                     hash,
                     from,
                     kind,
@@ -1943,8 +1891,6 @@ impl EvmTransaction {
                     return Err(bytesrepr::Error::Formatting);
                 }
                 EvmTransaction {
-                    timestamp,
-                    ttl,
                     hash,
                     from,
                     kind,
@@ -2134,8 +2080,6 @@ mod tests {
     fn unsigned_call_transaction_bytesrepr_roundtrips_without_approvals() {
         let from = Address::new([1; crate::evm::ADDRESS_LENGTH]);
         let transaction = EvmTransaction::new_unsigned_call(
-            Timestamp::zero(),
-            TimeDiff::from_seconds(300),
             7,
             from,
             Some(Address::new([2; crate::evm::ADDRESS_LENGTH])),
@@ -2207,8 +2151,6 @@ mod tests {
     #[test]
     fn non_marker_unsigned_transaction_bytesrepr_is_rejected() {
         let mut transaction = EvmTransaction::new_unsigned_call(
-            Timestamp::zero(),
-            TimeDiff::from_seconds(300),
             7,
             Address::new([1; crate::evm::ADDRESS_LENGTH]),
             Some(Address::new([2; crate::evm::ADDRESS_LENGTH])),
@@ -2244,12 +2186,7 @@ mod tests {
                 .expect("transaction signing should succeed");
         let envelope: TxEnvelope = tx.into_signed(transaction_signature).into();
 
-        EvmTransaction::from_signed_rlp(
-            envelope.encoded_2718(),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        )
-        .expect("transaction should decode")
+        EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
     }
 
     fn signed_eip7702_transaction() -> EvmTransaction {
@@ -2280,12 +2217,7 @@ mod tests {
                 .expect("transaction signing should succeed");
         let envelope: TxEnvelope = tx.into_signed(transaction_signature).into();
 
-        EvmTransaction::from_signed_rlp(
-            envelope.encoded_2718(),
-            Timestamp::zero(),
-            TimeDiff::from_seconds(60),
-        )
-        .expect("transaction should decode")
+        EvmTransaction::from_signed_rlp(envelope.encoded_2718()).expect("transaction should decode")
     }
 
     fn set_code_authorization() -> SetCodeAuthorization {

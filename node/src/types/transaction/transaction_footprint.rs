@@ -1,4 +1,5 @@
-use crate::types::MetaTransaction;
+use crate::types::{subjective_ttl, AccountAddress, MetaTransaction, NonceUse, Reservation};
+use casper_storage::block_store::types::has_subjective_expiration;
 use casper_types::{
     evm, Approval, Chainspec, Digest, Gas, InvalidTransaction, InvalidTransactionV1, TimeDiff,
     Timestamp, Transaction, TransactionHash, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID,
@@ -37,12 +38,22 @@ pub(crate) struct TransactionFootprint {
     /// The sender and nonce of an EVM transaction, used to keep a sender's transactions in
     /// nonce order when assembling a proposal.
     evm_sender_nonce: Option<(evm::Address, u64)>,
+    /// The resource the transaction needs reserved before execution, if any.
+    reservation: Option<Reservation>,
 }
 
 impl TransactionFootprint {
+    /// Returns the footprint of `transaction`.
+    ///
+    /// A transaction with a subjective expiration carries no timestamp or TTL in its signed
+    /// payload, so for one `subjective_expiration_data` should be the ones this node recorded for
+    /// it. Without them, the transaction is treated as first learned about now, with the
+    /// chainspec's TTL for its kind of transaction. `subjective_expiration_data` is ignored for
+    /// other transactions.
     pub(crate) fn new(
         chainspec: &Chainspec,
         transaction: &Transaction,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
     ) -> Result<Self, InvalidTransaction> {
         let transaction = MetaTransaction::from_transaction(
             transaction,
@@ -50,12 +61,13 @@ impl TransactionFootprint {
             &chainspec.transaction_config,
             &chainspec.evm_config,
         )?;
-        Self::new_from_meta_transaction(chainspec, &transaction)
+        Self::new_from_meta_transaction(chainspec, &transaction, subjective_expiration_data)
     }
 
     fn new_from_meta_transaction(
         chainspec: &Chainspec,
         transaction: &MetaTransaction,
+        subjective_expiration_data: Option<(Timestamp, TimeDiff)>,
     ) -> Result<Self, InvalidTransaction> {
         let gas_price_tolerance = transaction.gas_price_tolerance()?;
         let gas_limit = transaction.gas_limit(chainspec)?;
@@ -69,17 +81,27 @@ impl TransactionFootprint {
         // transaction acceptor. EVM chainspec compliance does not depend on the validation time,
         // so enforce it here before the transaction can enter a block or the transaction buffer.
         if matches!(transaction, MetaTransaction::Evm(_)) {
-            transaction.is_config_compliant(chainspec, TimeDiff::ZERO, transaction.timestamp())?;
+            transaction.is_config_compliant(chainspec, TimeDiff::ZERO, Timestamp::now())?;
         }
         let transaction_hash = transaction.hash();
         let size_estimate = transaction.size_estimate();
         let payload_hash = transaction.payload_hash();
-        let timestamp = transaction.timestamp();
-        let ttl = transaction.ttl();
+        let (timestamp, ttl) = match (transaction.timestamp(), transaction.ttl()) {
+            (Some(timestamp), Some(ttl)) => (timestamp, ttl),
+            _ => subjective_expiration_data.unwrap_or_else(|| {
+                let ttl = subjective_ttl(&chainspec.evm_config, &transaction_hash)
+                    .unwrap_or(TimeDiff::ZERO);
+                (Timestamp::now(), ttl)
+            }),
+        };
         let approvals = transaction.approvals();
-        let evm_sender_nonce = transaction
-            .as_evm()
-            .map(|evm_transaction| (evm_transaction.from(), evm_transaction.nonce()));
+        let (evm_sender_nonce, reservation) = match transaction.as_evm() {
+            Some(evm_transaction) => (
+                Some((evm_transaction.from(), evm_transaction.nonce())),
+                Some(Reservation::of_evm_transaction(evm_transaction)),
+            ),
+            None => (None, None),
+        };
         Ok(TransactionFootprint {
             transaction_hash,
             payload_hash,
@@ -91,12 +113,27 @@ impl TransactionFootprint {
             ttl,
             approvals,
             evm_sender_nonce,
+            reservation,
         })
     }
 
     /// Sets approvals.
     pub(crate) fn with_approvals(mut self, approvals: BTreeSet<Approval>) -> Self {
         self.approvals = approvals;
+        self
+    }
+
+    /// Sets the timestamp and TTL if this is the footprint of a transaction with a subjective
+    /// expiration.
+    ///
+    /// Such a transaction carries no timestamp or TTL in its signed payload, so the result is a
+    /// footprint of the same transaction, e.g. as a proposed block includes it rather than as this
+    /// node recorded it.
+    pub(crate) fn with_canonical_expiration(mut self, timestamp: Timestamp, ttl: TimeDiff) -> Self {
+        if has_subjective_expiration(&self.transaction_hash) {
+            self.timestamp = timestamp;
+            self.ttl = ttl;
+        }
         self
     }
 
@@ -143,6 +180,20 @@ impl TransactionFootprint {
     /// The sender and nonce, if this is an EVM transaction.
     pub(crate) fn evm_sender_nonce(&self) -> Option<(evm::Address, u64)> {
         self.evm_sender_nonce
+    }
+
+    /// The resource the transaction reserves while in flight, if any.
+    pub(crate) fn reservation(&self) -> Option<Reservation> {
+        self.reservation
+    }
+
+    /// The nonce of an account the transaction consumes, which must be the account's next one,
+    /// if any.
+    pub(crate) fn nonce_use(&self) -> Option<NonceUse> {
+        self.evm_sender_nonce.map(|(sender, nonce)| NonceUse {
+            account: AccountAddress::Evm(sender),
+            nonce,
+        })
     }
 
     /// The approval count, if known.
@@ -220,6 +271,7 @@ impl TransactionFootprint {
             ttl,
             approvals,
             evm_sender_nonce: None,
+            reservation: None,
         }
     }
 
@@ -233,6 +285,13 @@ impl TransactionFootprint {
         let mut footprint = Self::random_of_lane(lane_id, rng);
         footprint.gas_price_tolerance = u8::MAX;
         footprint.evm_sender_nonce = Some((sender, nonce));
+        footprint.reservation = Some(Reservation::Account(AccountAddress::Evm(sender)));
         footprint
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timestamp(mut self, timestamp: Timestamp) -> Self {
+        self.timestamp = timestamp;
+        self
     }
 }
