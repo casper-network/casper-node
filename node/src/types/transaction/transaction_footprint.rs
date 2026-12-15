@@ -65,6 +65,7 @@ impl TransactionFootprint {
                 InvalidTransactionV1::InvalidTransactionLane(lane_id),
             ));
         }
+
         let transaction_hash = transaction.hash();
         let size_estimate = transaction.size_estimate();
         let payload_hash = transaction.payload_hash();

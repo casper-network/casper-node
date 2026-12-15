@@ -15,7 +15,7 @@ use casper_types::{
 use super::Chunkable;
 use crate::{
     components::fetcher::{EmptyValidationMetadata, FetchItem, Tag},
-    utils::ds,
+    utils::{ds, stacked_serde::deserialize_bincode_with_stack},
 };
 
 /// Represents a value or a chunk of data with attached proof.
@@ -187,7 +187,7 @@ impl TrieOrChunkId {
 
     /// Given a serialized ID, deserializes it for display purposes.
     fn fmt_serialized(f: &mut Formatter, serialized_id: &[u8]) -> fmt::Result {
-        match bincode::deserialize::<Self>(serialized_id) {
+        match deserialize_bincode_with_stack::<Self>(serialized_id) {
             Ok(ref trie_or_chunk_id) => Display::fmt(trie_or_chunk_id, f),
             Err(_) => f.write_str("<invalid>"),
         }

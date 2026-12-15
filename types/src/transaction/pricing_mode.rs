@@ -316,7 +316,7 @@ impl ToBytes for PricingMode {
 
 impl FromBytes for PricingMode {
     fn from_bytes(bytes: &[u8]) -> Result<(PricingMode, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(4, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(4, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(TAG_FIELD_INDEX)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;
@@ -381,18 +381,16 @@ impl Display for PricingMode {
             } => {
                 write!(
                     formatter,
-                    "payment amount {}, gas price multiplier {} standard_payment {}",
-                    payment_amount, gas_price, standard_payment
+                    "payment amount {payment_amount}, gas price multiplier {gas_price} standard_payment {standard_payment}",
                 )
             }
-            PricingMode::Prepaid { receipt } => write!(formatter, "prepaid: {}", receipt),
+            PricingMode::Prepaid { receipt } => write!(formatter, "prepaid: {receipt}"),
             PricingMode::Fixed {
                 gas_price_tolerance,
                 additional_computation_factor,
             } => write!(
                 formatter,
-                "fixed pricing {} {}",
-                gas_price_tolerance, additional_computation_factor
+                "fixed pricing {gas_price_tolerance} {additional_computation_factor}",
             ),
         }
     }

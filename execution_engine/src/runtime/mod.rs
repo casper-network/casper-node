@@ -976,6 +976,16 @@ where
 
                 let purse: URef =
                     Self::get_named_argument(runtime_args, handle_payment::ARG_PURSE)?;
+
+                if let Some(uref) =
+                    runtime.purse_by_key(Key::Account(PublicKey::System.to_account_hash()), 0)
+                {
+                    // not permitted to set the system purse as the refund purse
+                    if purse.addr() == uref.addr() {
+                        Err(Self::reverter(ApiError::PermissionDenied))?;
+                    }
+                }
+
                 runtime.set_refund_purse(purse).map_err(Self::reverter)?;
                 CLValue::from_t(()).map_err(Self::reverter)
             })(),
@@ -2256,6 +2266,9 @@ where
                                 *self.context.named_keys_mut() =
                                     runtime.context.named_keys().clone();
                             }
+                            self.context.set_remaining_spending_limit(
+                                runtime.context.remaining_spending_limit(),
+                            );
                             // Stored contracts are expected to always call a `ret` function,
                             // otherwise it's an error.
                             let host_buffer = runtime.take_host_buffer();
@@ -2289,7 +2302,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -2322,7 +2335,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -2361,7 +2374,7 @@ where
         if let Err(err) = self.check_host_buffer() {
             return Ok(Err(err));
         }
-        let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+        let args = deserialize_cross_contract_args(args_bytes)?;
 
         if let Some(payment_purse) = self.context.maybe_payment_purse() {
             for named_arg in args.named_args() {
@@ -3838,6 +3851,25 @@ where
         self.transfer_from_purse_to_account_hash(source, target, amount, id)
     }
 
+    fn purse_by_key(&mut self, key: Key, mut depth: u8) -> Option<URef> {
+        let _scoped_host_function_flag = self.host_function_flag.enter_host_function_scope();
+        if depth > 1 {
+            return None;
+        }
+        depth += 1;
+        match self.context.read_gs(&key) {
+            Ok(Some(StoredValue::Account(account))) => Some(account.main_purse()),
+            Ok(Some(StoredValue::AddressableEntity(entity))) => Some(entity.main_purse()),
+            Ok(Some(StoredValue::CLValue(entity_key_value))) => {
+                match CLValue::into_t::<Key>(entity_key_value) {
+                    Ok(key) => self.purse_by_key(key, depth),
+                    Err(_) => None,
+                }
+            }
+            Ok(Some(_)) | Ok(None) | Err(_) => None,
+        }
+    }
+
     /// Transfers `amount` of motes from `source` purse to `target` account's main purse.
     /// If that account does not exist, creates one.
     fn transfer_from_purse_to_account_hash(
@@ -4839,6 +4871,17 @@ where
     }
 }
 
+/// Deserializes the `RuntimeArgs` a contract supplied for a cross-contract call and rejects them
+/// if they are invalid.
+fn deserialize_cross_contract_args(args_bytes: &[u8]) -> Result<RuntimeArgs, ExecError> {
+    let args: RuntimeArgs = bytesrepr::deserialize_from_slice(args_bytes)?;
+    if let Some(name) = args.find_duplicate_name() {
+        warn!(%name, "cross-contract call args contain a duplicate name");
+        return Err(ExecError::BytesRepr(bytesrepr::Error::Formatting));
+    }
+    Ok(args)
+}
+
 #[cfg(feature = "test-support")]
 fn dump_runtime_stack_info(instance: casper_wasmi::ModuleRef, max_stack_height: u32) {
     let globals = instance.globals();
@@ -4853,4 +4896,33 @@ fn dump_runtime_stack_info(instance: casper_wasmi::ModuleRef, max_stack_height: 
             eprintln!("runtime stack overflow, current={current_runtime_call_stack_height}, max={max_stack_height}");
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use casper_types::{runtime_args, CLValue, NamedArg, RuntimeArgs};
+
+    use super::*;
+
+    #[test]
+    fn deserialize_cross_contract_args_accepts_unique_names() {
+        let args = runtime_args! { "a" => 1u64, "b" => 2u64 };
+        let bytes = args.to_bytes().unwrap();
+        assert_eq!(deserialize_cross_contract_args(&bytes).unwrap(), args);
+    }
+
+    #[test]
+    fn deserialize_cross_contract_args_rejects_duplicate_names() {
+        let value = CLValue::from_t(1u64).unwrap();
+        // `insert` rejects duplicates, so craft the args blob via `From<Vec<NamedArg>>`.
+        let args = RuntimeArgs::from(vec![
+            NamedArg::new("dup".to_string(), value.clone()),
+            NamedArg::new("dup".to_string(), value),
+        ]);
+        let bytes = args.to_bytes().unwrap();
+        assert!(matches!(
+            deserialize_cross_contract_args(&bytes),
+            Err(ExecError::BytesRepr(bytesrepr::Error::Formatting))
+        ));
+    }
 }

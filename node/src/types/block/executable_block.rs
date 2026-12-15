@@ -137,27 +137,33 @@ impl ExecutableBlock {
                 Ratio::new(total_size_of_transactions * 100, max_block_size).to_integer()
             };
             let gas_utilization: u64 = {
-                let total_gas_limit: u64 = self
+                let total_gas_limit: U512 = self
                     .transactions
                     .iter()
                     .map(
                         |transaction| match transaction_hash_to_lane_id.get(&transaction.hash()) {
                             Some(lane_id) => match &transaction.gas_limit(chainspec, *lane_id) {
-                                Ok(gas_limit) => gas_limit.value().as_u64(),
+                                Ok(gas_limit) => gas_limit.value(),
                                 Err(_) => {
                                     warn!("Unable to determine gas limit");
-                                    0u64
+                                    U512::zero()
                                 }
                             },
                             None => {
                                 warn!("Unable to determine gas limit");
-                                0u64
+                                U512::zero()
                             }
                         },
                     )
                     .sum();
-
-                Ratio::new(total_gas_limit * 100, block_gas_limit).to_integer()
+                u64::try_from(
+                    Ratio::new(
+                        total_gas_limit * U512::from(100),
+                        U512::from(block_gas_limit),
+                    )
+                    .to_integer(),
+                )
+                .unwrap_or(100)
             };
 
             let slot_utilization =

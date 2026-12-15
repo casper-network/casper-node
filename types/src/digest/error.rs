@@ -24,13 +24,12 @@ impl Display for Error {
             Error::IncorrectDigestLength(length) => {
                 write!(
                     formatter,
-                    "incorrect digest length {}, expected length {}.",
-                    length,
+                    "incorrect digest length {length}, expected length {}.",
                     Digest::LENGTH
                 )
             }
             Error::Base16DecodeError(error) => {
-                write!(formatter, "base16 decode error: {}", error)
+                write!(formatter, "base16 decode error: {error}",)
             }
         }
     }
@@ -77,8 +76,7 @@ impl Display for MerkleVerificationError {
             MerkleVerificationError::IndexOutOfBounds { count, index } => {
                 write!(
                     formatter,
-                    "index out of bounds - count: {}, index: {}",
-                    count, index
+                    "index out of bounds - count: {count}, index: {index}",
                 )
             }
             MerkleVerificationError::UnexpectedProofLength {
@@ -89,9 +87,8 @@ impl Display for MerkleVerificationError {
             } => {
                 write!(
                     formatter,
-                    "unexpected proof length - count: {}, index: {}, expected length: {}, actual \
-                    length: {}",
-                    count, index, expected_proof_length, actual_proof_length
+                    "unexpected proof length - count: {count}, index: {index}, expected length: {expected_proof_length}, actual \
+                    length: {actual_proof_length}",
                 )
             }
         }
@@ -131,15 +128,14 @@ impl Display for ChunkWithProofVerificationError {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
             ChunkWithProofVerificationError::MerkleVerificationError(error) => {
-                write!(formatter, "{}", error)
+                write!(formatter, "{error}",)
             }
             ChunkWithProofVerificationError::ChunkWithProofHasEmptyMerkleProof {
                 chunk_with_proof,
             } => {
                 write!(
                     formatter,
-                    "chunk with proof has empty merkle proof: {:?}",
-                    chunk_with_proof
+                    "chunk with proof has empty merkle proof: {chunk_with_proof:?}",
                 )
             }
             ChunkWithProofVerificationError::UnexpectedRootHash => {
@@ -148,8 +144,7 @@ impl Display for ChunkWithProofVerificationError {
             ChunkWithProofVerificationError::Bytesrepr(error) => {
                 write!(
                     formatter,
-                    "bytesrepr error computing chunkable hash: {}",
-                    error
+                    "bytesrepr error computing chunkable hash: {error}",
                 )
             }
             ChunkWithProofVerificationError::FirstDigestInMerkleProofDidNotMatchHashOfChunk {
@@ -159,8 +154,7 @@ impl Display for ChunkWithProofVerificationError {
                 write!(
                     formatter,
                     "first digest in merkle proof did not match hash of chunk - first digest: \
-                    {:?}, hash of chunk: {:?}",
-                    first_digest_in_indexed_merkle_proof, hash_of_chunk
+                    {first_digest_in_indexed_merkle_proof:?}, hash of chunk: {hash_of_chunk:?}",
                 )
             }
         }
@@ -212,16 +206,14 @@ impl Display for MerkleConstructionError {
             MerkleConstructionError::IndexOutOfBounds { count, index } => {
                 write!(
                     formatter,
-                    "could not construct merkle proof - index out of bounds - count: {}, index: {}",
-                    count, index
+                    "could not construct merkle proof - index out of bounds - count: {count}, index: {index}",
                 )
             }
             MerkleConstructionError::TooManyLeaves { count } => {
                 write!(
                     formatter,
-                    "could not construct merkle proof - too many leaves - count: {}, max: {} \
+                    "could not construct merkle proof - too many leaves - count: {count}, max: {} \
                     (u64::MAX)",
-                    count,
                     u64::MAX
                 )
             }

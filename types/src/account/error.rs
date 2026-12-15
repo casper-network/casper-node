@@ -37,9 +37,9 @@ impl Display for FromStrError {
         match self {
             FromStrError::InvalidPrefix => write!(f, "prefix is not 'account-hash-'"),
             FromStrError::Hex(error) => {
-                write!(f, "failed to decode address portion from hex: {}", error)
+                write!(f, "failed to decode address portion from hex: {error}")
             }
-            FromStrError::Hash(error) => write!(f, "address portion is wrong length: {}", error),
+            FromStrError::Hash(error) => write!(f, "address portion is wrong length: {error}"),
         }
     }
 }

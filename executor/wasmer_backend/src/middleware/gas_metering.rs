@@ -636,7 +636,7 @@ fn cycles(operator: &Operator) -> u64 {
         | Operator::I64MulWideS
         | Operator::I64MulWideU
         | Operator::RefI31Shared => todo!("{operator:?}"),
-        _ => todo!("{operator:?}") // We need to add a wildcart here since Operator uses #[non_exhaustive]
+        _ => 1,
     }
 }
 

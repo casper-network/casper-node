@@ -178,6 +178,8 @@ pub enum HandleRefundResult {
     },
     /// Invalid phase selected (programmer error).
     InvalidPhase,
+    /// Invalid purse selected (user error).
+    InvalidPurse(casper_types::URefAddr),
     /// Handle refund request failed.
     Failure(TrackingCopyError),
 }
@@ -188,6 +190,7 @@ impl HandleRefundResult {
         match self {
             HandleRefundResult::RootNotFound
             | HandleRefundResult::InvalidPhase
+            | HandleRefundResult::InvalidPurse(_)
             | HandleRefundResult::Failure(_) => Effects::new(),
             HandleRefundResult::Success { effects, .. } => effects.clone(),
         }
@@ -198,6 +201,7 @@ impl HandleRefundResult {
         match self {
             HandleRefundResult::RootNotFound
             | HandleRefundResult::InvalidPhase
+            | HandleRefundResult::InvalidPurse(_)
             | HandleRefundResult::Failure(_) => U512::zero(),
             HandleRefundResult::Success {
                 amount: refund_amount,
@@ -211,6 +215,9 @@ impl HandleRefundResult {
         match self {
             HandleRefundResult::RootNotFound => Some("root not found".to_string()),
             HandleRefundResult::InvalidPhase => Some("invalid phase selected".to_string()),
+            HandleRefundResult::InvalidPurse(_) => {
+                Some("invalid refund purse selected".to_string())
+            }
             HandleRefundResult::Failure(tce) => Some(format!("{}", tce)),
             HandleRefundResult::Success { .. } => None,
         }

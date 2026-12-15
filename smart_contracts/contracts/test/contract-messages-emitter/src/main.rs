@@ -44,7 +44,7 @@ pub extern "C" fn emit_message() {
 
     runtime::emit_message(
         MESSAGE_EMITTER_GENERIC_TOPIC,
-        &format!("{}{}", MESSAGE_PREFIX, suffix).into(),
+        &format!("{MESSAGE_PREFIX}{suffix}").into(),
     )
     .unwrap_or_revert();
 }
@@ -56,7 +56,7 @@ pub extern "C" fn emit_multiple_messages() {
     for i in 0..num_messages {
         runtime::emit_message(
             MESSAGE_EMITTER_GENERIC_TOPIC,
-            &format!("{}{}", MESSAGE_PREFIX, i).into(),
+            &format!("{MESSAGE_PREFIX}{i}").into(),
         )
         .unwrap_or_revert();
     }

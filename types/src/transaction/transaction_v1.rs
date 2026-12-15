@@ -616,7 +616,7 @@ impl ToBytes for TransactionV1 {
 
 impl FromBytes for TransactionV1 {
     fn from_bytes(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(3, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(3, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Error::Formatting)?;
         window.verify_index(HASH_FIELD_INDEX)?;
         let (hash, window) = window.deserialize_and_maybe_next::<TransactionV1Hash>()?;

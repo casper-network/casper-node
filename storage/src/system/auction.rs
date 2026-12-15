@@ -581,16 +581,11 @@ pub trait Auction:
         for evicted in evicted_validators.iter() {
             resolved_evicted.push(evicted.clone());
             let mut current_addr = BidAddr::from(evicted.clone());
-            for _ in 0..detail::MAX_BRIDGE_CHAIN_LENGTH {
-                match self.read_bid(&current_addr.into())? {
-                    Some(BidKind::Bridge(bridge)) => {
-                        let new_key = bridge.new_validator_public_key().clone();
-                        current_addr = BidAddr::from(new_key.clone());
-                        if !resolved_evicted.contains(&new_key) {
-                            resolved_evicted.push(new_key);
-                        }
-                    }
-                    _ => break,
+            while let Some(BidKind::Bridge(bridge)) = self.read_bid(&current_addr.into())? {
+                let new_key = bridge.new_validator_public_key().clone();
+                current_addr = BidAddr::from(new_key.clone());
+                if !resolved_evicted.contains(&new_key) {
+                    resolved_evicted.push(new_key);
                 }
             }
         }

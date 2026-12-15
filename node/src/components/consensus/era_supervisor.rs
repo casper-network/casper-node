@@ -64,6 +64,7 @@ use crate::{
         create_single_block_rewarded_signatures, BlockWithMetadata, ExecutableBlock,
         FinalizedBlock, InternalEraReport, MetaBlockState, NodeId, ValidatorMatrix,
     },
+    utils::stacked_serde::deserialize_bincode_with_stack,
     NodeRng,
 };
 
@@ -1322,6 +1323,17 @@ impl EraSupervisor {
         &self.open_eras
     }
 
+    /// Returns the Zug consensus protocol instance for the given era, if it exists and is a Zug
+    /// instance.
+    #[cfg(test)]
+    pub(crate) fn zug_for_era(&self, era_id: EraId) -> Option<&Zug<ClContext>> {
+        self.open_eras
+            .get(&era_id)?
+            .consensus
+            .as_any()
+            .downcast_ref::<Zug<ClContext>>()
+    }
+
     /// This node's public signing key.
     pub(crate) fn public_key(&self) -> &PublicKey {
         self.validator_matrix.public_signing_key()
@@ -1368,7 +1380,7 @@ impl SerializedMessage {
     where
         T: ConsensusNetworkMessage + DeserializeOwned,
     {
-        bincode::deserialize(&self.0)
+        deserialize_bincode_with_stack(&self.0)
     }
 
     /// Returns the inner raw bytes.

@@ -9,9 +9,15 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
-## [Unreleased]
+## [1.2.1]
+
+### Changed
+
+- Update `casper-types` to 7.1.1 (node release 2.2.2) and subsequently to 8.0.0 (node release 2.2.4).
 
 ### Added
+
+- Add `InvalidTransactionDuplicateArg` (119) and `InvalidDeployDuplicateArg` (120) error codes for duplicate runtime argument names (node release 2.2.4).
 * `ErrorCode` has a new code `117`
 
 ## [1.0.0] - 

@@ -635,7 +635,7 @@ impl EntryPointAddr {
 
     /// Returns the formatted String representation of the [`EntryPointAddr`].
     pub fn to_formatted_string(&self) -> String {
-        format!("{}", self)
+        format!("{self}")
     }
 
     /// Returns the address from the formatted string.
@@ -731,7 +731,7 @@ impl Debug for EntryPointAddr {
                 entity_addr,
                 name_bytes,
             } => {
-                write!(f, "EntryPointAddr({:?}-{:?})", entity_addr, name_bytes)
+                write!(f, "EntryPointAddr({entity_addr:?}-{name_bytes:?})")
             }
         }
     }

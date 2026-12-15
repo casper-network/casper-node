@@ -262,7 +262,7 @@ pub(crate) mod contract_package {
                     version.contract_version,
                 );
                 if versions.contains_key(&key) {
-                    return Err(format!("duplicate contract version: {:?}", key));
+                    return Err(format!("duplicate contract version: {key:?}"));
                 }
                 versions.insert(key, version.contract_hash);
             }

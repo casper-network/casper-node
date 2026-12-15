@@ -1522,7 +1522,12 @@ pub fn process_undelegation<P: Auction>(
         }
         DelegatorKind::Purse(addr) => {
             let uref = URef::new(*addr, AccessRights::WRITE);
-            if !provider.is_valid_uref(uref) {
+            // Its an invalid context if:
+            // 1. The current initiator is not the system account. i.e a userland account.
+            // 2. And current context does not have WRITE access to this URefc
+            if !provider.is_allowed_session_caller(&PublicKey::System.to_account_hash())
+                && !provider.is_valid_uref(uref)
+            {
                 return Err(Error::InvalidContext);
             }
         }

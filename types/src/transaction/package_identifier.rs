@@ -164,9 +164,9 @@ impl Display for PackageIdentifier {
             PackageIdentifier::Name {
                 name,
                 version: Some(ver),
-            } => write!(formatter, "package-id({}, version {})", name, ver),
+            } => write!(formatter, "package-id({name}, version {ver})"),
             PackageIdentifier::Name { name, .. } => {
-                write!(formatter, "package-id({}, latest)", name)
+                write!(formatter, "package-id({name}, latest)")
             }
             PackageIdentifier::HashWithMajorVersion {
                 package_hash,
@@ -188,8 +188,7 @@ impl Display for PackageIdentifier {
             } => {
                 write!(
                     formatter,
-                    "package-id-NameWithVersion({},protocol_version_major: {:?}, version: {:?})",
-                    name, protocol_version_major, version,
+                    "package-id-NameWithVersion({name},protocol_version_major: {protocol_version_major:?}, version: {version:?})",
                 )
             }
         }

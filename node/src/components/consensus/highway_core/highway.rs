@@ -1,4 +1,5 @@
 //! The implementation of the Highway consensus protocol.
+#![allow(clippy::result_large_err)]
 
 mod vertex;
 

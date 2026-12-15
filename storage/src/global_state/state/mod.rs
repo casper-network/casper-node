@@ -1609,6 +1609,18 @@ pub trait StateProvider: Send + Sync + Sized {
                     Ok(value) => value,
                     Err(tce) => return HandleRefundResult::Failure(tce),
                 };
+                match BalanceIdentifier::SystemAccount
+                    .purse_uref(&mut tc.borrow_mut(), protocol_version)
+                {
+                    Ok(system_account_uref) => {
+                        let system_account_uref_addr = system_account_uref.addr();
+                        if system_account_uref.addr() == target_purse.addr() {
+                            // the system account purse cannot be used as the refund purse
+                            return HandleRefundResult::InvalidPurse(system_account_uref_addr);
+                        }
+                    }
+                    Err(tce) => return HandleRefundResult::Failure(tce),
+                };
                 match runtime.set_refund_purse(target_purse) {
                     Ok(_) => Ok(None),
                     Err(hpe) => Err(TrackingCopyError::SystemContract(

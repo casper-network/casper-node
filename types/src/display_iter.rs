@@ -26,9 +26,9 @@ where
             for item in src.into_iter().take(f.width().unwrap_or(usize::MAX)) {
                 if first {
                     first = false;
-                    write!(f, "{}", item)?;
+                    write!(f, "{item}",)?;
                 } else {
-                    write!(f, ", {}", item)?;
+                    write!(f, ", {item}",)?;
                 }
             }
 

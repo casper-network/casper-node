@@ -30,7 +30,7 @@ use rand::Rng;
 use schemars::JsonSchema;
 #[cfg(any(feature = "std", test))]
 use serde::{Deserialize, Serialize};
-#[cfg(any(all(feature = "std", feature = "testing"), test))]
+#[cfg(any(feature = "std", feature = "testing", test))]
 use tracing::{debug, warn};
 
 #[cfg(any(feature = "std", test))]
@@ -50,8 +50,8 @@ use crate::{
         METHOD_REDELEGATE, METHOD_UNDELEGATE, METHOD_WITHDRAW_BID,
     },
     testing::TestRng,
-    transaction::RuntimeArgs,
-    AddressableEntityHash, URef, DEFAULT_MAX_PAYMENT_MOTES, DEFAULT_MIN_TRANSFER_MOTES,
+    transaction::{NamedArg, RuntimeArgs},
+    AddressableEntityHash, CLValue, URef, DEFAULT_MAX_PAYMENT_MOTES, DEFAULT_MIN_TRANSFER_MOTES,
 };
 use crate::{
     bytesrepr::{self, FromBytes, ToBytes},
@@ -346,7 +346,7 @@ impl Deploy {
 
     /// Returns `true` if the serialized size of the deploy is not greater than
     /// `max_transaction_size`.
-    #[cfg(any(feature = "std", test))]
+    #[cfg(any(feature = "std", feature = "testing", test))]
     pub fn is_valid_size(&self, max_transaction_size: u32) -> Result<(), DeployExcessiveSizeError> {
         let deploy_size = self.serialized_length();
         if deploy_size > max_transaction_size as usize {
@@ -406,7 +406,7 @@ impl Deploy {
     /// Returns `Ok` if and only if:
     ///   * the chain_name is correct,
     ///   * the configured parameters are complied with at the given timestamp
-    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    #[cfg(any(feature = "std", test))]
     pub fn is_config_compliant(
         &self,
         chainspec: &Chainspec,
@@ -1120,6 +1120,27 @@ impl Deploy {
         Self::random_transfer_with_session(rng, session)
     }
 
+    /// Returns a random invalid `Deploy` whose session args contain a duplicated arg name.
+    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    pub fn random_with_duplicate_session_args(rng: &mut TestRng) -> Self {
+        let session = ExecutableDeployItem::StoredContractByName {
+            name: "Test".to_string(),
+            entry_point: "call".to_string(),
+            args: duplicate_named_args("dup"),
+        };
+        Self::random_transfer_with_session(rng, session)
+    }
+
+    /// Returns a random invalid `Deploy` whose payment args contain a duplicated arg name.
+    #[cfg(any(all(feature = "std", feature = "testing"), test))]
+    pub fn random_with_duplicate_payment_args(rng: &mut TestRng) -> Self {
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: duplicate_named_args("amount"),
+        };
+        Self::random_transfer_with_payment(rng, payment)
+    }
+
     /// Returns a random invalid `Deploy` with empty session bytes.
     #[cfg(any(all(feature = "std", feature = "testing"), test))]
     pub fn random_with_empty_session_module_bytes(rng: &mut TestRng) -> Self {
@@ -1759,7 +1780,8 @@ pub fn calculate_lane_id_for_deploy(
                 .clone()
                 .into_t::<U512>()
                 .map_err(|_| InvalidDeploy::FailedToParsePaymentAmount)?
-                .as_u64();
+                .try_into()
+                .map_err(|_| InvalidDeploy::InvalidPaymentAmount)?;
             PricingMode::PaymentLimited {
                 payment_amount,
                 gas_price_tolerance,
@@ -1775,6 +1797,19 @@ pub fn calculate_lane_id_for_deploy(
 
     get_lane_for_non_install_wasm(config, &pricing_mode, size_estimation, runtime_args_size)
         .map_err(Into::into)
+}
+
+/// Builds a `RuntimeArgs` containing two args that share `name`.
+///
+/// `RuntimeArgs::insert` rejects duplicates, so this goes through the `From<Vec<NamedArg>>`
+/// conversion to mimic a maliciously-crafted / deserialized set of args.
+#[cfg(any(all(feature = "std", feature = "testing"), test))]
+fn duplicate_named_args(name: &str) -> RuntimeArgs {
+    let value = CLValue::from_t(1u8).expect("should create CLValue");
+    RuntimeArgs::from(vec![
+        NamedArg::new(name.to_string(), value.clone()),
+        NamedArg::new(name.to_string(), value),
+    ])
 }
 
 #[cfg(test)]
@@ -1825,7 +1860,9 @@ mod tests {
             let mut transfer_args = RuntimeArgs::new();
             let value = CLValue::from_t(U512::from(DEFAULT_MIN_TRANSFER_MOTES))
                 .expect("should create CLValue");
-            transfer_args.insert_cl_value("amount", value);
+            transfer_args
+                .insert_cl_value("amount", value)
+                .expect("should insert amount");
             transfer_args
         };
         Deploy::new_signed(
@@ -2279,6 +2316,55 @@ mod tests {
     }
 
     #[test]
+    fn not_acceptable_due_to_payment_amount_overflowing_u64() {
+        const GAS_PRICE_TOLERANCE: u8 = u8::MAX;
+
+        let mut rng = TestRng::new();
+        let chain_name = "net-1";
+
+        let mut chainspec = Chainspec::default();
+        chainspec.with_chain_name(chain_name.to_string());
+        chainspec.with_pricing_handling(PricingHandling::PaymentLimited);
+        let config = chainspec.transaction_config.clone();
+
+        let payment = ExecutableDeployItem::ModuleBytes {
+            module_bytes: Bytes::new(),
+            args: runtime_args! {
+                "amount" => U512::MAX
+            },
+        };
+
+        // Create an empty session object that is not transfer to ensure
+        // that the payment amount is checked.
+        let session = ExecutableDeployItem::StoredContractByName {
+            name: "".to_string(),
+            entry_point: "".to_string(),
+            args: Default::default(),
+        };
+
+        let mut deploy = create_deploy(
+            &mut rng,
+            config.max_ttl,
+            0,
+            chain_name,
+            GAS_PRICE_TOLERANCE as u64,
+        );
+
+        deploy.payment = payment;
+        deploy.session = session;
+
+        let current_timestamp = deploy.header().timestamp();
+        assert_eq!(
+            deploy.is_config_compliant(&chainspec, TimeDiff::default(), current_timestamp),
+            Err(InvalidDeploy::InvalidPaymentAmount)
+        );
+        assert!(
+            deploy.is_valid.get().is_none(),
+            "deploy should not have run expensive `is_valid` call"
+        );
+    }
+
+    #[test]
     fn not_acceptable_if_doesnt_fit_in_any_lane() {
         const GAS_PRICE_TOLERANCE: u8 = u8::MAX;
 
@@ -2423,7 +2509,9 @@ mod tests {
             let mut transfer_args = RuntimeArgs::new();
             let value = CLValue::from_t(U512::from(DEFAULT_MIN_TRANSFER_MOTES))
                 .expect("should create CLValue");
-            transfer_args.insert_cl_value("amount", value);
+            transfer_args
+                .insert_cl_value("amount", value)
+                .expect("should insert amount");
             transfer_args
         };
 

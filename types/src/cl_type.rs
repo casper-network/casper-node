@@ -11,7 +11,13 @@ use datasize::DataSize;
 use num_rational::Ratio;
 #[cfg(feature = "json-schema")]
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{
+        DeserializeSeed, EnumAccess, Error as SerdeDeError, IgnoredAny, MapAccess, SeqAccess,
+        VariantAccess, Visitor,
+    },
+    Deserialize, Deserializer, Serialize,
+};
 
 use crate::{
     bytesrepr::{self, FromBytes, ToBytes},
@@ -48,7 +54,7 @@ const CL_TYPE_TAG_PUBLIC_KEY: u8 = 22;
 /// Casper types, i.e. types which can be stored and manipulated by smart contracts.
 ///
 /// Provides a description of the underlying data type of a [`CLValue`](crate::CLValue).
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Serialize, Deserialize, Debug)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Serialize, Debug)]
 #[cfg_attr(feature = "datasize", derive(DataSize))]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -111,6 +117,345 @@ pub enum CLType {
     Tuple3([Box<CLType>; 3]),
     /// Unspecified type.
     Any,
+}
+
+const CL_TYPE_SERDE_VARIANTS: &[&str] = &[
+    "Bool",
+    "I32",
+    "I64",
+    "U8",
+    "U32",
+    "U64",
+    "U128",
+    "U256",
+    "U512",
+    "Unit",
+    "String",
+    "Key",
+    "URef",
+    "PublicKey",
+    "Option",
+    "List",
+    "ByteArray",
+    "Result",
+    "Map",
+    "Tuple1",
+    "Tuple2",
+    "Tuple3",
+    "Any",
+];
+
+const CL_TYPE_RECURSION_DEPTH_ERROR: &str = "exceeded CLType recursion depth";
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum CLTypeVariant {
+    Bool,
+    I32,
+    I64,
+    U8,
+    U32,
+    U64,
+    U128,
+    U256,
+    U512,
+    Unit,
+    String,
+    Key,
+    URef,
+    PublicKey,
+    Option,
+    List,
+    ByteArray,
+    Result,
+    Map,
+    Tuple1,
+    Tuple2,
+    Tuple3,
+    Any,
+}
+
+#[derive(Clone, Copy)]
+struct CLTypeSeed {
+    depth: u8,
+}
+
+impl CLTypeSeed {
+    fn child(self) -> Self {
+        CLTypeSeed {
+            depth: self.depth + 1,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for CLTypeSeed {
+    type Value = CLType;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth >= CL_TYPE_RECURSION_DEPTH {
+            return Err(SerdeDeError::custom(CL_TYPE_RECURSION_DEPTH_ERROR));
+        }
+
+        deserializer.deserialize_enum(
+            "CLType",
+            CL_TYPE_SERDE_VARIANTS,
+            CLTypeVisitor { seed: self },
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for CLType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        CLTypeSeed { depth: 0 }.deserialize(deserializer)
+    }
+}
+
+struct CLTypeVisitor {
+    seed: CLTypeSeed,
+}
+
+impl<'de> Visitor<'de> for CLTypeVisitor {
+    type Value = CLType;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a CLType")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: EnumAccess<'de>,
+    {
+        let (variant, variant_access) = data.variant::<CLTypeVariant>()?;
+        let child_seed = self.seed.child();
+        match variant {
+            CLTypeVariant::Bool => unit_variant(variant_access, CLType::Bool),
+            CLTypeVariant::I32 => unit_variant(variant_access, CLType::I32),
+            CLTypeVariant::I64 => unit_variant(variant_access, CLType::I64),
+            CLTypeVariant::U8 => unit_variant(variant_access, CLType::U8),
+            CLTypeVariant::U32 => unit_variant(variant_access, CLType::U32),
+            CLTypeVariant::U64 => unit_variant(variant_access, CLType::U64),
+            CLTypeVariant::U128 => unit_variant(variant_access, CLType::U128),
+            CLTypeVariant::U256 => unit_variant(variant_access, CLType::U256),
+            CLTypeVariant::U512 => unit_variant(variant_access, CLType::U512),
+            CLTypeVariant::Unit => unit_variant(variant_access, CLType::Unit),
+            CLTypeVariant::String => unit_variant(variant_access, CLType::String),
+            CLTypeVariant::Key => unit_variant(variant_access, CLType::Key),
+            CLTypeVariant::URef => unit_variant(variant_access, CLType::URef),
+            CLTypeVariant::PublicKey => unit_variant(variant_access, CLType::PublicKey),
+            CLTypeVariant::Option => {
+                recursive_newtype_variant(variant_access, child_seed, CLType::Option)
+            }
+            CLTypeVariant::List => {
+                recursive_newtype_variant(variant_access, child_seed, CLType::List)
+            }
+            CLTypeVariant::ByteArray => variant_access.newtype_variant().map(CLType::ByteArray),
+            CLTypeVariant::Result => variant_access.struct_variant(
+                &["ok", "err"],
+                CLTypeStructVariantVisitor {
+                    seed: child_seed,
+                    variant_name: "CLType::Result",
+                    fields: &["ok", "err"],
+                    first_field: "ok",
+                    second_field: "err",
+                    build: |ok, err| CLType::Result { ok, err },
+                },
+            ),
+            CLTypeVariant::Map => variant_access.struct_variant(
+                &["key", "value"],
+                CLTypeStructVariantVisitor {
+                    seed: child_seed,
+                    variant_name: "CLType::Map",
+                    fields: &["key", "value"],
+                    first_field: "key",
+                    second_field: "value",
+                    build: |key, value| CLType::Map { key, value },
+                },
+            ),
+            CLTypeVariant::Tuple1 => {
+                let mut inner_types =
+                    variant_access.newtype_variant_seed(CLTypeTupleSeed::new(child_seed, 1))?;
+                Ok(CLType::Tuple1([inner_types.pop_front().unwrap()]))
+            }
+            CLTypeVariant::Tuple2 => {
+                let mut inner_types =
+                    variant_access.newtype_variant_seed(CLTypeTupleSeed::new(child_seed, 2))?;
+                Ok(CLType::Tuple2([
+                    inner_types.pop_front().unwrap(),
+                    inner_types.pop_front().unwrap(),
+                ]))
+            }
+            CLTypeVariant::Tuple3 => {
+                let mut inner_types =
+                    variant_access.newtype_variant_seed(CLTypeTupleSeed::new(child_seed, 3))?;
+                Ok(CLType::Tuple3([
+                    inner_types.pop_front().unwrap(),
+                    inner_types.pop_front().unwrap(),
+                    inner_types.pop_front().unwrap(),
+                ]))
+            }
+            CLTypeVariant::Any => unit_variant(variant_access, CLType::Any),
+        }
+    }
+}
+
+fn unit_variant<'de, A>(variant_access: A, cl_type: CLType) -> Result<CLType, A::Error>
+where
+    A: VariantAccess<'de>,
+{
+    variant_access.unit_variant()?;
+    Ok(cl_type)
+}
+
+fn recursive_newtype_variant<'de, A>(
+    variant_access: A,
+    seed: CLTypeSeed,
+    build: fn(Box<CLType>) -> CLType,
+) -> Result<CLType, A::Error>
+where
+    A: VariantAccess<'de>,
+{
+    variant_access
+        .newtype_variant_seed(seed)
+        .map(Box::new)
+        .map(build)
+}
+
+struct BoxedCLTypeSeed {
+    seed: CLTypeSeed,
+}
+
+impl<'de> DeserializeSeed<'de> for BoxedCLTypeSeed {
+    type Value = Box<CLType>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.seed.deserialize(deserializer).map(Box::new)
+    }
+}
+
+struct CLTypeTupleSeed {
+    seed: CLTypeSeed,
+    count: usize,
+}
+
+impl CLTypeTupleSeed {
+    fn new(seed: CLTypeSeed, count: usize) -> Self {
+        CLTypeTupleSeed { seed, count }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for CLTypeTupleSeed {
+    type Value = VecDeque<Box<CLType>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_tuple(
+            self.count,
+            CLTypeTupleVisitor {
+                seed: self.seed,
+                count: self.count,
+            },
+        )
+    }
+}
+
+struct CLTypeTupleVisitor {
+    seed: CLTypeSeed,
+    count: usize,
+}
+
+impl<'de> Visitor<'de> for CLTypeTupleVisitor {
+    type Value = VecDeque<Box<CLType>>;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a CLType tuple")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut inner_types = VecDeque::with_capacity(self.count);
+        for index in 0..self.count {
+            let inner_type = seq
+                .next_element_seed(BoxedCLTypeSeed { seed: self.seed })?
+                .ok_or_else(|| SerdeDeError::invalid_length(index, &self))?;
+            inner_types.push_back(inner_type);
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(SerdeDeError::invalid_length(self.count + 1, &self));
+        }
+        Ok(inner_types)
+    }
+}
+
+struct CLTypeStructVariantVisitor {
+    seed: CLTypeSeed,
+    variant_name: &'static str,
+    fields: &'static [&'static str],
+    first_field: &'static str,
+    second_field: &'static str,
+    build: fn(Box<CLType>, Box<CLType>) -> CLType,
+}
+
+impl<'de> Visitor<'de> for CLTypeStructVariantVisitor {
+    type Value = CLType;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "a {} struct", self.variant_name)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let first = seq
+            .next_element_seed(BoxedCLTypeSeed { seed: self.seed })?
+            .ok_or_else(|| SerdeDeError::invalid_length(0, &self))?;
+        let second = seq
+            .next_element_seed(BoxedCLTypeSeed { seed: self.seed })?
+            .ok_or_else(|| SerdeDeError::invalid_length(1, &self))?;
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(SerdeDeError::invalid_length(3, &self));
+        }
+        Ok((self.build)(first, second))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut first = None;
+        let mut second = None;
+        while let Some(field) = map.next_key::<String>()? {
+            if field == self.first_field {
+                if first.is_some() {
+                    return Err(SerdeDeError::duplicate_field(self.first_field));
+                }
+                first = Some(map.next_value_seed(BoxedCLTypeSeed { seed: self.seed })?);
+            } else if field == self.second_field {
+                if second.is_some() {
+                    return Err(SerdeDeError::duplicate_field(self.second_field));
+                }
+                second = Some(map.next_value_seed(BoxedCLTypeSeed { seed: self.seed })?);
+            } else {
+                return Err(SerdeDeError::unknown_field(&field, self.fields));
+            }
+        }
+        let first = first.ok_or_else(|| SerdeDeError::missing_field(self.first_field))?;
+        let second = second.ok_or_else(|| SerdeDeError::missing_field(self.second_field))?;
+        Ok((self.build)(first, second))
+    }
 }
 
 impl CLType {
@@ -559,6 +904,89 @@ mod tests {
 
         let parsed_value = cl_value.into_t().unwrap();
         assert_eq!(*value, parsed_value);
+    }
+
+    fn nested_option_cl_type(depth: usize) -> CLType {
+        let mut cl_type = CLType::Bool;
+        for _ in 0..depth {
+            cl_type = CLType::Option(Box::new(cl_type));
+        }
+        cl_type
+    }
+
+    fn all_cl_type_variants() -> Vec<CLType> {
+        vec![
+            CLType::Bool,
+            CLType::I32,
+            CLType::I64,
+            CLType::U8,
+            CLType::U32,
+            CLType::U64,
+            CLType::U128,
+            CLType::U256,
+            CLType::U512,
+            CLType::Unit,
+            CLType::String,
+            CLType::Key,
+            CLType::URef,
+            CLType::PublicKey,
+            CLType::Option(Box::new(CLType::Bool)),
+            CLType::List(Box::new(CLType::Bool)),
+            CLType::ByteArray(32),
+            CLType::Result {
+                ok: Box::new(CLType::Bool),
+                err: Box::new(CLType::String),
+            },
+            CLType::Map {
+                key: Box::new(CLType::String),
+                value: Box::new(CLType::U64),
+            },
+            CLType::Tuple1([Box::new(CLType::Bool)]),
+            CLType::Tuple2([Box::new(CLType::Bool), Box::new(CLType::String)]),
+            CLType::Tuple3([
+                Box::new(CLType::Bool),
+                Box::new(CLType::String),
+                Box::new(CLType::U8),
+            ]),
+            CLType::Any,
+        ]
+    }
+
+    #[test]
+    fn bincode_should_deserialize_cl_type_at_recursion_limit() {
+        let cl_type = nested_option_cl_type((CL_TYPE_RECURSION_DEPTH - 1) as usize);
+        let serialized = bincode::serialize(&cl_type).unwrap();
+        let deserialized: CLType = bincode::deserialize(&serialized).unwrap();
+        assert_eq!(deserialized, cl_type);
+    }
+
+    #[test]
+    fn bincode_should_reject_cl_type_over_recursion_limit() {
+        let cl_type = nested_option_cl_type(CL_TYPE_RECURSION_DEPTH as usize);
+        let serialized = bincode::serialize(&cl_type).unwrap();
+        let error = bincode::deserialize::<CLType>(&serialized).unwrap_err();
+        assert!(error.to_string().contains(CL_TYPE_RECURSION_DEPTH_ERROR));
+    }
+
+    #[test]
+    fn json_should_reject_cl_type_over_recursion_limit() {
+        let cl_type = nested_option_cl_type(CL_TYPE_RECURSION_DEPTH as usize);
+        let serialized = serde_json::to_string(&cl_type).unwrap();
+        let error = serde_json::from_str::<CLType>(&serialized).unwrap_err();
+        assert!(error.to_string().contains(CL_TYPE_RECURSION_DEPTH_ERROR));
+    }
+
+    #[test]
+    fn all_cl_type_variants_should_round_trip_through_serde_formats() {
+        for cl_type in all_cl_type_variants() {
+            let serialized = bincode::serialize(&cl_type).unwrap();
+            let deserialized: CLType = bincode::deserialize(&serialized).unwrap();
+            assert_eq!(deserialized, cl_type);
+
+            let serialized = serde_json::to_string(&cl_type).unwrap();
+            let deserialized: CLType = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(deserialized, cl_type);
+        }
     }
 
     #[test]

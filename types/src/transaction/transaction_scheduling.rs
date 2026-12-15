@@ -77,7 +77,7 @@ impl ToBytes for TransactionScheduling {
 
 impl FromBytes for TransactionScheduling {
     fn from_bytes(bytes: &[u8]) -> Result<(TransactionScheduling, &[u8]), Error> {
-        let (binary_payload, remainder) = CalltableSerializationEnvelope::from_bytes(2, bytes)?;
+        let (binary_payload, remainder) = CalltableSerializationEnvelope::try_from_bytes(2, bytes)?;
         let window = binary_payload.start_consuming()?.ok_or(Formatting)?;
         window.verify_index(0)?;
         let (tag, window) = window.deserialize_and_maybe_next::<u8>()?;

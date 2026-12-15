@@ -35,9 +35,9 @@ impl From<auction::Error> for Error {
 impl Display for Error {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
-            Error::Mint(error) => write!(formatter, "Mint error: {}", error),
-            Error::HandlePayment(error) => write!(formatter, "HandlePayment error: {}", error),
-            Error::Auction(error) => write!(formatter, "Auction error: {}", error),
+            Error::Mint(error) => write!(formatter, "Mint error: {error}"),
+            Error::HandlePayment(error) => write!(formatter, "HandlePayment error: {error}"),
+            Error::Auction(error) => write!(formatter, "Auction error: {error}"),
         }
     }
 }
