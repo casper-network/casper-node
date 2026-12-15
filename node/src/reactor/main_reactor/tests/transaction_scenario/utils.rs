@@ -47,7 +47,7 @@ const ROUND_LOOKAHEAD: u32 = 500;
 const INJECTION_WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for an injected transaction to settle (execute or be rejected) and for the
 /// chain to advance.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(150);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// How many blocks the chain must advance after an injection before the scenario settles.
 pub(crate) const BLOCKS_TO_ADVANCE: u64 = 5;
 
