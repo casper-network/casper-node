@@ -1,7 +1,7 @@
 //! Functions for interacting with the current runtime.
 
-use alloc::{collections::BTreeSet, vec, vec::Vec};
 use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::mem::MaybeUninit;
 
 use crate::{contract_api, ext_ffi, unwrap_or_revert::UnwrapOrRevert};
@@ -533,7 +533,6 @@ pub fn read_associated_keys(account_hash: AccountHash) -> AssociatedKeys {
     let bytes = read_host_buffer(result_size).unwrap_or_revert();
     bytesrepr::deserialize(bytes).unwrap_or_revert()
 }
-
 
 /// Returns the set of [`AssociatedKeys`] for the given account hash`.
 pub fn read_action_thresholds(account_hash: AccountHash) -> BTreeMap<u8, Weight> {

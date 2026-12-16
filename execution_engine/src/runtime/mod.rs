@@ -4697,24 +4697,35 @@ where
         result_size_ptr: u32,
     ) -> Result<Result<(), ApiError>, Trap> {
         let action_thresholds = match self.context.read_gs(&Key::Account(account_hash))? {
-            Some(StoredValue::Account(account)) => {
-                Ok(
-                    {
-                        let mut ret = BTreeMap::new();
-                        ret.insert(ActionType::Deployment as u8, Weight::new(account.action_thresholds().deployment.value()));
-                        ret.insert(ActionType::KeyManagement as u8,  Weight::new(account.action_thresholds().key_management.value()));
-                        ret
-                    }
-                )
-            }
+            Some(StoredValue::Account(account)) => Ok({
+                let mut ret = BTreeMap::new();
+                ret.insert(
+                    ActionType::Deployment as u8,
+                    Weight::new(account.action_thresholds().deployment.value()),
+                );
+                ret.insert(
+                    ActionType::KeyManagement as u8,
+                    Weight::new(account.action_thresholds().key_management.value()),
+                );
+                ret
+            }),
             Some(StoredValue::CLValue(cl_value)) => {
                 let key = CLValue::to_t::<Key>(&cl_value).map_err(ExecError::CLValue)?;
                 let entity = self.context.read_gs_typed::<AddressableEntity>(&key)?;
                 Ok({
                     let mut ret = BTreeMap::new();
-                    ret.insert(ActionType::Deployment as u8, entity.action_thresholds().deployment);
-                    ret.insert(ActionType::UpgradeManagement as u8, entity.action_thresholds().upgrade_management);
-                    ret.insert(ActionType::KeyManagement as u8, entity.action_thresholds().key_management);
+                    ret.insert(
+                        ActionType::Deployment as u8,
+                        entity.action_thresholds().deployment,
+                    );
+                    ret.insert(
+                        ActionType::UpgradeManagement as u8,
+                        entity.action_thresholds().upgrade_management,
+                    );
+                    ret.insert(
+                        ActionType::KeyManagement as u8,
+                        entity.action_thresholds().key_management,
+                    );
                     ret
                 })
             }
@@ -4753,7 +4764,6 @@ where
 
         Ok(Ok(()))
     }
-
 
     fn prune(&mut self, key: Key) {
         self.context.prune_gs_unsafe(key);

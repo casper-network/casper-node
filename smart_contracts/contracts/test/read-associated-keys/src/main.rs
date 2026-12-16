@@ -21,12 +21,23 @@ pub extern "C" fn call() {
     }
 
     let action_thresholds = runtime::read_action_thresholds(account_hash);
-    assert_eq!(action_thresholds.get(&(ActionType::KeyManagement as u8)), Some(&Weight::new(1)));
-    assert_eq!(action_thresholds.get(&(ActionType::Deployment as u8)), Some(&Weight::new(1)));
+    assert_eq!(
+        action_thresholds.get(&(ActionType::KeyManagement as u8)),
+        Some(&Weight::new(1))
+    );
+    assert_eq!(
+        action_thresholds.get(&(ActionType::Deployment as u8)),
+        Some(&Weight::new(1))
+    );
     if runtime::get_addressable_entity() {
-        assert_eq!(action_thresholds.get(&(ActionType::UpgradeManagement as u8)), Some(&Weight::new(1)))
+        assert_eq!(
+            action_thresholds.get(&(ActionType::UpgradeManagement as u8)),
+            Some(&Weight::new(1))
+        )
     } else {
-        assert_eq!(action_thresholds.get(&(ActionType::UpgradeManagement as u8)), Some(&Weight::new(0)))
+        assert_eq!(
+            action_thresholds.get(&(ActionType::UpgradeManagement as u8)),
+            None
+        )
     }
-
 }
