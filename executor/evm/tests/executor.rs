@@ -3623,5 +3623,7 @@ fn prevrandao_uses_block_context() {
 
 #[path = "executor/osaka.rs"]
 mod osaka;
+#[path = "executor/state_writes.rs"]
+mod state_writes;
 #[path = "executor/system_contracts.rs"]
 mod system_contracts;

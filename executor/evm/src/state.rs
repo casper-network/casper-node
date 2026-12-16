@@ -28,6 +28,10 @@ pub(crate) fn apply<R>(
 where
     R: StateReader<Key, StoredValue, Error = GlobalStateError>,
 {
+    let state: EvmState = state
+        .into_iter()
+        .filter(|(_, account)| is_persisted(account))
+        .collect();
     let (mut balance_motes_by_address, balance_losses) =
         resolve_balances(tracking_copy, &state, wei_per_mote)?;
 
@@ -40,6 +44,27 @@ where
         apply_account(tracking_copy, address, account, balance_motes)?;
     }
     Ok(balance_losses)
+}
+
+/// Whether execution changed `account`, so its records must be written.
+///
+/// revm returns every account it loaded, including addresses execution only
+/// read: targets of `BALANCE`, `EXTCODE*` and `DELEGATECALL`, and callees of
+/// reverted frames. revm marks an account touched when it may have changed,
+/// and its own databases skip untouched accounts. A zero-value `CALL` or a
+/// `STATICCALL` also touches its target without changing it. So an account is
+/// written only when its balance, nonce, code hash or storage changed, or it
+/// was created or selfdestructed. Every account whose balance changed is kept,
+/// so supply reconciliation still sees all balance movements.
+fn is_persisted(account: &Account) -> bool {
+    account.is_selfdestructed()
+        || account.is_created()
+        || account.is_changed()
+        || account.changed_storage_slots().next().is_some()
+        // A touched account that is still empty (nonce 0, no code, zero
+        // balance) is written even though nothing changed. Casper keeps
+        // writing these rather than following EIP-161, which deletes them.
+        || (account.is_touched() && account.is_empty())
 }
 
 fn apply_account<R>(
@@ -322,7 +347,11 @@ mod tests {
         lmdb::{make_temporary_global_state, LmdbGlobalStateView},
         StateProvider,
     };
-    use revm::state::AccountInfo;
+    use casper_types::execution::TransformKindV2;
+    use revm::{
+        primitives::B256,
+        state::{AccountInfo, EvmStorageSlot, TransactionId},
+    };
 
     use super::*;
 
@@ -359,6 +388,138 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// An account revm loaded with `original_wei` and execution left with
+    /// `final_wei`.
+    fn account_with_balance_change(original_wei: u64, final_wei: u64) -> Account {
+        let mut account = Account::from(AccountInfo {
+            balance: U256::from(original_wei),
+            ..Default::default()
+        });
+        account.info.balance = U256::from(final_wei);
+        account.mark_touch();
+        account
+    }
+
+    /// Accounts at addresses 0, 1, ... with `(original_wei, final_wei)` balances.
+    fn state_with_balance_changes(balances: &[(u64, u64)]) -> EvmState {
+        balances
+            .iter()
+            .enumerate()
+            .map(|(index, (original_wei, final_wei))| {
+                let mut address = [0u8; 20];
+                address[19] = u8::try_from(index).unwrap();
+                (
+                    Address::from(address),
+                    account_with_balance_change(*original_wei, *final_wei),
+                )
+            })
+            .collect()
+    }
+
+    /// An existing non-empty account as revm loads it, before execution.
+    fn loaded_account() -> Account {
+        Account::from(AccountInfo {
+            balance: U256::from(5u64),
+            nonce: 1,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn should_skip_accounts_execution_only_loaded() {
+        let mut touched = loaded_account();
+        touched.mark_touch();
+        let mut unchanged_slot = loaded_account();
+        unchanged_slot.mark_touch();
+        unchanged_slot.storage.insert(
+            U256::from(1u64),
+            EvmStorageSlot::new(U256::from(2u64), TransactionId::ZERO),
+        );
+
+        for (what, account) in [
+            ("loaded", loaded_account()),
+            (
+                "loaded as absent",
+                Account::new_not_existing(TransactionId::ZERO),
+            ),
+            ("touched without changes", touched),
+            ("touched with an unchanged slot", unchanged_slot),
+        ] {
+            assert!(!is_persisted(&account), "{what}");
+        }
+    }
+
+    #[test]
+    fn should_persist_accounts_execution_changed() {
+        type Change = fn(&mut Account);
+        let changes: [(&str, Change); 7] = [
+            ("balance", |account| account.info.balance = U256::from(6u64)),
+            ("nonce", |account| account.info.nonce = 2),
+            ("code hash", |account| {
+                account.info.code_hash = B256::repeat_byte(1)
+            }),
+            ("storage", |account| {
+                account.storage.insert(
+                    U256::from(1u64),
+                    EvmStorageSlot::new_changed(U256::ZERO, U256::from(2u64), TransactionId::ZERO),
+                );
+            }),
+            ("created", Account::mark_created),
+            ("selfdestructed", Account::mark_selfdestruct),
+            ("emptied", |account| {
+                account.info.balance = U256::ZERO;
+                account.info.nonce = 0;
+            }),
+        ];
+        for (what, change) in changes {
+            let mut account = loaded_account();
+            account.mark_touch();
+            change(&mut account);
+            assert!(is_persisted(&account), "{what}");
+        }
+    }
+
+    #[test]
+    fn should_persist_touched_empty_accounts() {
+        let mut absent = Account::new_not_existing(TransactionId::ZERO);
+        assert!(!is_persisted(&absent));
+        absent.mark_touch();
+        assert!(is_persisted(&absent));
+    }
+
+    #[test]
+    fn should_not_write_unchanged_accounts_or_count_them_in_balance_losses() {
+        let (mut tracking_copy, _tempdir) = tracking_copy(&[1, 2]);
+        // Address 0 is loaded with its 1-mote purse and left unchanged;
+        // address 1 burns one of its 2 motes.
+        let state = state_with_balance_changes(&[(10, 10), (20, 10)]);
+        let since = tracking_copy.effects().len();
+
+        let balance_losses = apply(&mut tracking_copy, state, 10).expect("should apply");
+
+        assert_eq!(balance_losses.evm_burn_wei, U512::from(10u64));
+        assert_eq!(balance_losses.rounding_loss_wei, U512::zero());
+        let mutated: Vec<Key> = tracking_copy.effects().transforms()[since..]
+            .iter()
+            .filter(|transform| !matches!(transform.kind(), TransformKindV2::Identity))
+            .map(|transform| *transform.key())
+            .collect();
+        for index in [0u8, 1] {
+            let mut address = [0u8; 20];
+            address[19] = index;
+            let address = evm::Address::new(address);
+            let records = [
+                Key::Evm(EvmAddr::Account(address)),
+                Key::Evm(EvmAddr::Nonce(address)),
+                Key::Evm(EvmAddr::CodeHash(address)),
+                Key::Balance(evm::deterministic_purse(address).addr()),
+            ];
+            let written = records.iter().filter(|key| mutated.contains(key)).count();
+            let expected = if index == 0 { 0 } else { records.len() };
+            assert_eq!(written, expected, "address {index}: {mutated:?}");
+        }
     }
 
     #[test]
@@ -402,7 +563,7 @@ mod tests {
     #[test]
     fn should_count_shared_purse_once() {
         let (mut tracking_copy, _tempdir) = tracking_copy(&[1]);
-        let state = state_with_balances(&[0, 0]);
+        let state = state_with_balance_changes(&[(10, 0), (10, 0)]);
         let purse = evm::deterministic_purse(evm::Address::ZERO);
         for address in state.keys() {
             account_state::write_account_identity(
@@ -424,7 +585,7 @@ mod tests {
     fn should_reject_whole_and_fractional_balance_increase_before_writing_state() {
         for final_balance_wei in [1, 10] {
             let (mut tracking_copy, _tempdir) = tracking_copy(&[0]);
-            let state = state_with_balances(&[final_balance_wei]);
+            let state = state_with_balance_changes(&[(0, final_balance_wei)]);
             let (original_writes, original_prunes, _) = tracking_copy.fork2().destructure();
 
             assert!(matches!(
