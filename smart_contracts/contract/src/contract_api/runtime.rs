@@ -1,10 +1,11 @@
 //! Functions for interacting with the current runtime.
 
 use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::collections::BTreeMap;
 use core::mem::MaybeUninit;
 
 use crate::{contract_api, ext_ffi, unwrap_or_revert::UnwrapOrRevert};
-use casper_types::addressable_entity::AssociatedKeys;
+use casper_types::addressable_entity::{AssociatedKeys, Weight};
 use casper_types::{
     account::AccountHash,
     api_error,
@@ -527,6 +528,34 @@ pub fn read_associated_keys(account_hash: AccountHash) -> AssociatedKeys {
 
     if total_keys == 0 {
         return AssociatedKeys::default();
+    }
+
+    let bytes = read_host_buffer(result_size).unwrap_or_revert();
+    bytesrepr::deserialize(bytes).unwrap_or_revert()
+}
+
+
+/// Returns the set of [`AssociatedKeys`] for the given account hash`.
+pub fn read_action_thresholds(account_hash: AccountHash) -> BTreeMap<u8, Weight> {
+    let (account_hash_ptr, account_hash_size, _bytes) = contract_api::to_ptr(account_hash);
+    let (total_keys, result_size) = {
+        let mut total_keys = MaybeUninit::uninit();
+        let mut result_size = 0usize;
+        let ret = unsafe {
+            ext_ffi::casper_read_action_thresholds(
+                account_hash_ptr,
+                account_hash_size,
+                total_keys.as_mut_ptr(),
+                &mut result_size as *mut usize,
+            )
+        };
+        api_error::result_from(ret).unwrap_or_revert();
+        let total_keys = unsafe { total_keys.assume_init() };
+        (total_keys, result_size)
+    };
+
+    if total_keys == 0 {
+        return BTreeMap::new();
     }
 
     let bytes = read_host_buffer(result_size).unwrap_or_revert();

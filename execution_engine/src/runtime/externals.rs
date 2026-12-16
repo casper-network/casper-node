@@ -1152,7 +1152,7 @@ where
                     &host_function_costs.load_named_keys,
                     [len_ptr, result_ptr],
                 )?;
-                let ret = self.get_associated_keys(account_hash, len_ptr, result_ptr)?;
+                let ret = self.get_action_thresholds(account_hash, len_ptr, result_ptr)?;
                 Ok(Some(RuntimeValue::I32(api_error::i32_from(ret))))
             }
 
