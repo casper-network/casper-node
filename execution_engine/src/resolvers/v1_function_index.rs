@@ -70,6 +70,7 @@ pub(crate) enum FunctionIndex {
     AltBn128Add,
     AltBn128Mul,
     AltBn128Pairing,
+    ReadActionThresholds,
 }
 
 impl From<FunctionIndex> for usize {
