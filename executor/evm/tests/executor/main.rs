@@ -3621,9 +3621,6 @@ fn prevrandao_uses_block_context() {
     assert_eq!(outcome.output.as_slice(), block().prevrandao.as_ref());
 }
 
-#[path = "executor/osaka.rs"]
 mod osaka;
-#[path = "executor/state_writes.rs"]
 mod state_writes;
-#[path = "executor/system_contracts.rs"]
 mod system_contracts;
