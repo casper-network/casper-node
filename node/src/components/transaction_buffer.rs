@@ -74,10 +74,9 @@ const COMPONENT_NAME: &str = "transaction_buffer";
 /// * A sender's transactions which are held by an earlier, not yet executed proposal are not
 ///   proposable here; the run starts after them on the assumption that proposal is finalized
 ///   first. If it is not, the later transactions can fail.
-/// * Transactions are only ordered if this node holds them when it proposes. Submitting a
-///   sender's transactions to the same node within a short time, so they are gossiped together,
-///   is what makes them likely to share a block. Transactions sent out of order, or to different
-///   nodes, can still end up failing; that is a limitation of running EVM transactions on Casper.
+/// * Transactions are only ordered if this node holds them when it proposes. Transactions sent
+///   out of order, or which have not yet reached this node when it proposes, can still end up
+///   failing; that is a limitation of running EVM transactions on Casper.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ProposalBucket {
     Payload(Digest),
@@ -252,34 +251,6 @@ impl TransactionBuffer {
             .get_stored_transaction(transaction_id)
             .event(move |maybe_transaction| {
                 Event::StoredTransaction(transaction_id, maybe_transaction.map(Box::new))
-            })
-    }
-
-    /// Reads a gossiped batch from storage in one request, so that it is registered as a whole by
-    /// a single event and no proposal can observe only part of it.
-    fn register_transaction_batch_gossiped<REv>(
-        transaction_ids: Vec<TransactionId>,
-        effect_builder: EffectBuilder<REv>,
-    ) -> Effects<Event>
-    where
-        REv: From<Event> + From<StorageRequest> + Send,
-    {
-        debug!(
-            transaction_count = transaction_ids.len(),
-            "TransactionBuffer: registering gossiped transaction batch"
-        );
-        effect_builder
-            .get_stored_transactions(transaction_ids.clone())
-            .event(move |maybe_transactions| {
-                Event::StoredTransactionBatch(
-                    transaction_ids
-                        .into_iter()
-                        .zip(maybe_transactions)
-                        .map(|(transaction_id, maybe_transaction)| {
-                            (transaction_id, maybe_transaction.map(Box::new))
-                        })
-                        .collect(),
-                )
             })
     }
 
@@ -796,8 +767,6 @@ where
                     Event::Request(_)
                     | Event::ReceiveTransactionGossiped(_)
                     | Event::StoredTransaction(_, _)
-                    | Event::ReceiveTransactionBatchGossiped(_)
-                    | Event::StoredTransactionBatch(_)
                     | Event::BlockProposed(_)
                     | Event::Block(_)
                     | Event::VersionedBlock(_)
@@ -884,25 +853,6 @@ where
                         }
                         None => {
                             debug!("cannot register un-stored transaction({})", transaction_id);
-                        }
-                    }
-                    Effects::new()
-                }
-                Event::ReceiveTransactionBatchGossiped(transaction_ids) => {
-                    Self::register_transaction_batch_gossiped(transaction_ids, effect_builder)
-                }
-                Event::StoredTransactionBatch(transactions) => {
-                    for (transaction_id, maybe_transaction) in transactions {
-                        match maybe_transaction {
-                            Some(transaction) => {
-                                self.register_transaction(*transaction);
-                            }
-                            None => {
-                                debug!(
-                                    "cannot register un-stored batched transaction({})",
-                                    transaction_id
-                                );
-                            }
                         }
                     }
                     Effects::new()

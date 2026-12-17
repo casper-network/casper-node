@@ -604,31 +604,9 @@ several of them, as long as they execute in nonce order.
   only, allowing nonces up to `[evm].max_nonce_gap` ahead. It cannot see the
   sender's other pending transactions, so gaps and duplicate nonces are
   admitted.
-- **Gossip.** A client's EVM transactions are held for a short window (500 ms,
-  opened by the sender's first transaction), or until
-  `[evm_transaction_batcher] max_batch_size` of them (node config, default 10,
-  2 to 100) are waiting. Then they are sorted by nonce, then by hash, and
-  gossiped as one batch; a lone transaction is gossiped as usual. The batcher
-  does not correct the sender's input: nonce gaps and transactions sharing a
-  nonce stay in the batch and fail on execution as they would otherwise. Only
-  the batch's ordered transaction IDs are gossiped. A peer missing any of them
-  fetches the transactions one at a time, in batch order, with the
-  `BatchedTransaction` fetch request, and holds them in memory: nothing is
-  stored until the whole batch has arrived. A batch therefore never has to fit
-  into one network message. Peers reject batch IDs listing more than 100
-  transactions, ignore batches larger than their own `max_batch_size`, and drop
-  a batch as soon as a fetched transaction is from another sender, is out of
-  batch order, or fails the acceptor's chainspec checks (it must fit an EVM
-  lane and have the right chain ID and acceptable fees), so no transaction
-  larger than an EVM lane allows is held. A batch is also dropped if its
-  transactions are not all fetched within one fetcher peer timeout per
-  transaction of `max_batch_size`. A node fetches at most
-  `[evm_transaction_batcher] max_in_flight_batch_fetches` batches at a time
-  (node config, default 10, 0 for unlimited) and ignores batches announced
-  beyond that. A complete batch is passed to the acceptor in batch order. If
-  all of it is accepted it is gossiped onwards as a batch, otherwise the
-  accepted transactions are gossiped on their own. It enters the transaction
-  buffer as a unit.
+- **Gossip.** EVM transactions are gossiped individually, like any other
+  transaction. Each one enters a peer's transaction buffer when its own gossip
+  completes, so a peer may hold some of a sender's transactions before others.
 - **Proposal.** Only one EVM lane may be defined, so a sender's transactions
   execute in the order the proposer places them. The proposer groups EVM
   transactions by sender and takes each sender's run lowest nonce first (ties
@@ -643,12 +621,12 @@ several of them, as long as they execute in nonce order.
   with a halt receipt, zero gas and zero cost, without touching state. The
   reason is logged at `info`.
 
-Limitations: only transactions submitted to the same node within one window are
-batched. A run spread over several nodes, sent out of nonce order, or sent
-further apart than the window may reach proposers piecemeal. Its later
-transactions can then be proposed before the earlier ones and fail. The
-proposer cannot read the sender's current nonce, so a run whose first nonce is
-not the sender's next nonce fails entirely.
+Limitations: transactions reach proposers one at a time, so a run spread over
+several nodes, sent out of nonce order, or still being gossiped when a proposer
+builds its block may reach that proposer piecemeal. Its later transactions can
+then be proposed before the earlier ones and fail. The proposer cannot read the
+sender's current nonce, so a run whose first nonce is not the sender's next
+nonce fails entirely.
 
 ## Runtime Execution
 
