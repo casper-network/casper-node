@@ -163,7 +163,7 @@ Ethereum JSON-RPC method names below refer to the Ethereum
 | [`eth_getTransactionCount`][execution-apis] | Partial. | Reads latest EVM nonce; block selectors are not historical. |
 | [`eth_getBalance`][execution-apis], [`eth_getCode`][execution-apis] | Implemented in sidecar. | Standard tags and numeric block heights are supported. |
 | [`eth_getStorageAt`][execution-apis] | Missing. | Required for general contract storage inspection. |
-| [`eth_estimateGas`][execution-apis] | Implemented in sidecar. | Uses capped speculative EVM execution and reports simulated gas use; minimum-budget search remains an inherited gap. |
+| [`eth_estimateGas`][execution-apis] | Implemented in sidecar. | Searches for the smallest successful gas limit within 1.5%, as geth does, starting from the simulated gas use plus the gas refund that speculative execution reports. |
 | [`eth_gasPrice`][execution-apis], [`eth_feeHistory`][execution-apis], [`eth_maxPriorityFeePerGas`][execution-apis] | Implemented in sidecar. | Reports the fixed base fee and zero priority rewards; [`eth_blobBaseFee`][execution-apis] remains blocked on blob support. |
 | [`eth_getTransactionByHash`][execution-apis] | Missing. | Expected by ordinary Ethereum tooling. |
 
@@ -280,9 +280,11 @@ Pinned `revm` 43.0.3 implements the five Osaka execution/admission changes:
 Unsigned read-only `eth_call` simulations bypass the transaction cap while
 retaining Osaka interpreter and precompile rules. Omitted call gas uses the
 configured block limit; explicit gas above that limit is rejected. Estimates
-use `min(block limit, 16,777,216, supplied gas when present)`, clamping oversized
-input. The existing one-pass estimator reports simulated gas use; finding the
-minimum successful gas budget remains an inherited tooling gap. Casper block
+search below `min(block limit, 16,777,216, largest EVM lane limit, supplied gas
+when present)`, clamping oversized input, for the smallest gas limit with which
+the call succeeds. EVM speculative execution results report the gas refund next
+to the receipt, because the call needs its gas used plus that refund while it
+runs. Casper block
 gas limits and fee policies are unchanged. Blob changes, Ethereum RLP block
 limits, consensus, and networking are outside this compatibility scope.
 

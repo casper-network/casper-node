@@ -187,9 +187,13 @@ pub struct EvmSpeculativeExecutionResult {
     evm_receipt: evm::Receipt,
     /// EVM return or revert bytes returned by speculative EVM execution.
     evm_output: Bytes,
+    /// Gas refunded at the end of execution (EIP-3529), already subtracted from the receipt's
+    /// `gas_used`. Execution needed `gas_used + gas_refunded` gas available while it ran.
+    gas_refunded: u64,
 }
 
 impl EvmSpeculativeExecutionResult {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         block_hash: BlockHash,
         limit: Gas,
@@ -198,6 +202,7 @@ impl EvmSpeculativeExecutionResult {
         error: Option<String>,
         evm_receipt: evm::Receipt,
         evm_output: Bytes,
+        gas_refunded: u64,
     ) -> Self {
         EvmSpeculativeExecutionResult {
             block_hash,
@@ -207,6 +212,7 @@ impl EvmSpeculativeExecutionResult {
             error,
             evm_receipt,
             evm_output,
+            gas_refunded,
         }
     }
 
@@ -220,6 +226,11 @@ impl EvmSpeculativeExecutionResult {
 
     pub fn evm_output(&self) -> &[u8] {
         self.evm_output.as_ref()
+    }
+
+    /// Gas refunded at the end of execution, already subtracted from the receipt's `gas_used`.
+    pub fn gas_refunded(&self) -> u64 {
+        self.gas_refunded
     }
 
     #[cfg(any(feature = "testing", test))]
@@ -237,6 +248,7 @@ impl EvmSpeculativeExecutionResult {
             },
             evm_receipt: evm::Receipt::random(rng),
             evm_output: Bytes::from(rng.random_vec(0..64)),
+            gas_refunded: rng.gen(),
         }
     }
 }
@@ -256,6 +268,7 @@ impl ToBytes for EvmSpeculativeExecutionResult {
             + ToBytes::serialized_length(&self.block_hash)
             + ToBytes::serialized_length(&self.evm_receipt)
             + ToBytes::serialized_length(&self.evm_output)
+            + ToBytes::serialized_length(&self.gas_refunded)
     }
 
     fn write_bytes(&self, writer: &mut Vec<u8>) -> Result<(), bytesrepr::Error> {
@@ -265,7 +278,8 @@ impl ToBytes for EvmSpeculativeExecutionResult {
         self.error.write_bytes(writer)?;
         self.block_hash.write_bytes(writer)?;
         self.evm_receipt.write_bytes(writer)?;
-        self.evm_output.write_bytes(writer)
+        self.evm_output.write_bytes(writer)?;
+        self.gas_refunded.write_bytes(writer)
     }
 }
 
@@ -278,6 +292,7 @@ impl FromBytes for EvmSpeculativeExecutionResult {
         let (block_hash, bytes) = BlockHash::from_bytes(bytes)?;
         let (evm_receipt, bytes) = evm::Receipt::from_bytes(bytes)?;
         let (evm_output, bytes) = Bytes::from_bytes(bytes)?;
+        let (gas_refunded, bytes) = u64::from_bytes(bytes)?;
         Ok((
             EvmSpeculativeExecutionResult {
                 block_hash,
@@ -287,6 +302,7 @@ impl FromBytes for EvmSpeculativeExecutionResult {
                 error,
                 evm_receipt,
                 evm_output,
+                gas_refunded,
             },
             bytes,
         ))

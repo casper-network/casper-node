@@ -2439,6 +2439,7 @@ where
             error,
             receipt,
             Bytes::from(outcome.output),
+            outcome.gas_refunded,
         ),
     ))
 }
