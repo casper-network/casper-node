@@ -888,17 +888,6 @@ impl LmdbBlockStore {
             .collect()
     }
 
-    /// Reads transactions using the finalized approvals when available, and checks each ID.
-    pub fn read_transactions_matching_ids(
-        &self,
-        ids: impl IntoIterator<Item = TransactionId>,
-    ) -> Result<Vec<Option<Transaction>>, BlockStoreError> {
-        let txn = self.env.begin_ro_txn().map_err(internal_storage)?;
-        ids.into_iter()
-            .map(|id| self.transaction_matching_finalized_id(&txn, id))
-            .collect()
-    }
-
     /// Reads a transaction using the finalized approvals when available, and checks its ID.
     pub fn read_transaction_matching_id(
         &self,

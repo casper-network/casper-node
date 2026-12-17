@@ -87,9 +87,9 @@ use crate::{
     fatal,
     protocol::Message,
     types::{
-        BatchedTransaction, BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId,
-        BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap,
-        SyncLeapIdentifier, VariantMismatch,
+        BlockExecutionResultsOrChunk, BlockExecutionResultsOrChunkId, BlockWithMetadata,
+        ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap, SyncLeapIdentifier,
+        VariantMismatch,
     },
     utils::{display_error, WithDir},
 };
@@ -666,18 +666,6 @@ impl Storage {
                     fetch_response,
                 )?)
             }
-            NetRequest::BatchedTransaction(ref serialized_id) => {
-                let id = decode_item_id::<BatchedTransaction>(serialized_id)?;
-                let opt_item = self.get_transaction_by_id(id)?.map(BatchedTransaction::new);
-                let fetch_response = FetchResponse::from_opt(id, opt_item);
-
-                Ok(self.update_pool_and_send(
-                    effect_builder,
-                    incoming.sender,
-                    serialized_id,
-                    fetch_response,
-                )?)
-            }
         }
     }
 
@@ -787,15 +775,6 @@ impl Storage {
                 .respond(
                     self.block_store
                         .read_transaction_matching_id(transaction_id)?,
-                )
-                .ignore(),
-            StorageRequest::GetTransactionsById {
-                transaction_ids,
-                responder,
-            } => responder
-                .respond(
-                    self.block_store
-                        .read_transactions_matching_ids(transaction_ids)?,
                 )
                 .ignore(),
             StorageRequest::GetTransactionAndExecutionInfo {

@@ -5,7 +5,6 @@ use rand::{seq::SliceRandom, Rng};
 
 use super::*;
 use crate::{
-    components::fetcher::FetchItem,
     effect::announcements::TransactionBufferAnnouncement::{self, TransactionsExpired},
     reactor::{EventQueueHandle, QueueKind, Scheduler},
     testing::LARGE_WASM_LANE_ID,
@@ -956,53 +955,6 @@ impl MockReactor {
             }
         };
     }
-}
-
-#[tokio::test]
-async fn should_register_gossiped_transaction_batch_through_one_event() {
-    let mut rng = TestRng::new();
-    let mut transaction_buffer = TransactionBuffer::new(
-        Arc::new(Chainspec::default()),
-        Config::default(),
-        &Registry::new(),
-    )
-    .unwrap();
-    <TransactionBuffer as InitializedComponent<ReactorEvent>>::set_state(
-        &mut transaction_buffer,
-        ComponentState::Initialized,
-    );
-    let reactor = MockReactor::new();
-    let effect_builder = EffectBuilder::new(EventQueueHandle::without_shutdown(reactor.scheduler));
-
-    let transactions: Vec<_> = (0..3)
-        .map(|_| create_valid_transaction(&mut rng, MINT_LANE_ID, None, None))
-        .collect();
-    let transaction_ids: Vec<_> = transactions
-        .iter()
-        .map(|transaction| transaction.fetch_id())
-        .collect();
-
-    // The whole batch is read from storage by a single request.
-    let effects = transaction_buffer.handle_event(
-        effect_builder,
-        &mut rng,
-        Event::ReceiveTransactionBatchGossiped(transaction_ids.clone()),
-    );
-    assert_eq!(effects.len(), 1);
-
-    // ... and registered by a single event.
-    let stored = transaction_ids
-        .into_iter()
-        .zip(transactions)
-        .map(|(transaction_id, transaction)| (transaction_id, Some(Box::new(transaction))))
-        .collect();
-    let effects = transaction_buffer.handle_event(
-        effect_builder,
-        &mut rng,
-        Event::StoredTransactionBatch(stored),
-    );
-    assert!(effects.is_empty());
-    assert_container_sizes(&transaction_buffer, 3, 0, 0);
 }
 
 #[tokio::test]
