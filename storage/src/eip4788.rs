@@ -6,6 +6,9 @@ use casper_types::evm;
 /// EIP-4788 beacon roots contract address.
 pub const BEACON_ROOTS_ADDRESS: evm::Address = evm::BEACON_ROOTS_ADDRESS;
 
+/// EIP-4788 ring-buffer length: a call for `timestamp` reads slot `timestamp % 8191`.
+pub const HISTORY_BUFFER_LENGTH: u64 = 8_191;
+
 /// Osaka EIP-4788 beacon roots runtime bytecode.
 pub const BEACON_ROOTS_CODE: &[u8] = &[
     0x33, 0x73, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,

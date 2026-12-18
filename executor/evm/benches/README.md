@@ -15,8 +15,10 @@ cargo bench --locked -p casper-executor-evm --bench history_access
 ```
 
 The suite registers lookup counts of 1, 256, and 8191, reader counts of 1, 4,
-and 16, and sequential batch sizes of one and eight EVM calls. Select cases with
-Criterion's benchmark-ID filter instead of the old custom workload flags:
+and 16, and sequential batch sizes of one and eight EVM calls. EIP-2935
+executor and batch cases use lookup counts of 1, 256, and 1024 instead (see
+[Workloads and units](#workloads-and-units)). Select cases with Criterion's
+benchmark-ID filter instead of the old custom workload flags:
 
 ```sh
 # Complete history preflight.
@@ -121,6 +123,15 @@ pattern visits every height in its window before repeating. BLOCKHASH retains
 its 256-block window; EIP-2935 retains its 8191-block window. A count of 8191
 means 8191 requests, which may revisit heights for BLOCKHASH.
 
+Native EIP-2935 calls are metered at 2,225 gas for a lookup of a height the
+transaction has not looked up yet and 225 for a repeat, so `hot` requests are
+cheaper than `spread` ones. A `spread` request costs about 2,600 gas in this
+harness, so 8191 of them no longer fit in one call. EIP-2935 executor and batch
+cases therefore stop at 1024 requests per call. That fits
+both the 16,777,216-gas transaction cap and the 3.75M gas each call gets in an
+eight-call batch. The storage, cache, and concurrent-reader groups do not run
+EVM calls and keep the 8191 count.
+
 | Criterion group | One iteration | Throughput elements |
 | --- | --- | --- |
 | `history/decode` | Decode one in-memory public key, block hash, or non-switch V2 header; compare Ed25519, Secp256k1 and System proposers | Not configured |
@@ -215,6 +226,10 @@ including one 8191-header preflight, execution, and scratch effect commits:
 | EIP-2935 | 1 | 8191 | 22.164 ms | 7.421 ms | 2.99x |
 | EIP-2935 | 8 | 8191 | 124.320 ms | 30.381 ms | 4.09x |
 
+These measurements predate gas metering of native EIP-2935 calls. The EIP-2935
+8191-request rows used IDs that the benchmark no longer registers, and no
+measurement exists yet for the 1024-request cases.
+
 The confidence intervals for the one-request cases overlap; the table does not
 establish a change there. A separate complete preflight measurement was 3.911
 ms, explaining why small batches see little benefit. EIP-2935 still has native
@@ -229,11 +244,11 @@ overlapping confidence intervals. Cache initialization from 8191 stored headers
 took 3.918 ms with warm OS pages. The fixture does not simulate cold startup,
 concurrent writers, or a production-sized database.
 
-To repeat the current measurements:
+To repeat these measurements, with EIP-2935 at its current counts:
 
 ```sh
 cargo bench --locked -p casper-executor-evm --bench history_access -- \
-  '^(history/batch/(blockhash|eip2935)_spread_recent_(8/(1|256|8191)|1/8191)|history/cache_storage/(index|recent)_(hot|spread)/(256|8191)|history/cache_miss/.*|history/cache_initialize|history/preflight/complete/8191)$' \
+  '^(history/batch/blockhash_spread_recent_(8/(1|256|8191)|1/8191)|history/batch/eip2935_spread_recent_(8/(1|256|1024)|1/1024)|history/cache_storage/(index|recent)_(hot|spread)/(256|8191)|history/cache_miss/.*|history/cache_initialize|history/preflight/complete/8191)$' \
   --warm-up-time 0.5 --measurement-time 2 --sample-size 30 --noplot
 ```
 

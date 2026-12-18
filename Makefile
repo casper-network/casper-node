@@ -145,7 +145,7 @@ lint-contracts-rs:
 	cd smart_contracts/contracts && $(CARGO) clippy $(patsubst %, -p %, $(ALL_CONTRACTS)) -- -A renamed_and_removed_lints
 
 .PHONY: lint
-lint: lint-contracts-rs lint-default-features lint-all-features lint-smart-contracts lint-no-default-features
+lint: lint-contracts-rs lint-default-features lint-all-features lint-smart-contracts lint-no-default-features lint-executor-evm
 
 .PHONY: lint-default-features
 lint-default-features:
@@ -162,6 +162,12 @@ lint-all-features:
 .PHONY: lint-smart-contracts
 lint-smart-contracts:
 	cd smart_contracts/contract && $(CARGO) clippy --all-targets -- -A renamed_and_removed_lints
+
+# executor/evm is not a default workspace member, so the targets above lint only its library (as a
+# node dependency) and never build its tests and benches. It has no features, so one run covers it.
+.PHONY: lint-executor-evm
+lint-executor-evm:
+	$(CARGO) clippy --all-targets -p casper-executor-evm
 
 .PHONY: audit-rs
 # Only vulnerabilities fail `cargo audit`. Each one ignored below cannot be fixed by a compatible

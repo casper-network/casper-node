@@ -463,6 +463,20 @@ fn checked_call_request(
     }
 }
 
+fn set_gas(request: &mut ExecuteRequest, gas_limit: u64) {
+    let ExecuteKind::Call(call) = &mut request.kind else {
+        panic!("expected call")
+    };
+    call.gas_limit = gas_limit;
+}
+
+fn input_gas(input: &[u8]) -> u64 {
+    input
+        .iter()
+        .map(|byte| if *byte == 0 { 4 } else { 16 })
+        .sum()
+}
+
 fn execute_call<R, S>(
     executor: &EvmExecutor,
     data_access_layer: &DataAccessLayer<S>,
@@ -601,7 +615,10 @@ fn decode_address(output: &[u8]) -> evm::Address {
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
-    assert!(hex.len() % 2 == 0, "hex input must have an even length");
+    assert!(
+        hex.len().is_multiple_of(2),
+        "hex input must have an even length"
+    );
     (0..hex.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
@@ -1211,27 +1228,32 @@ fn osaka_bls12_g1_add_precompile_delegates_to_revm() {
 }
 
 #[test]
-fn eip4788_native_shortcut_always_returns_zero() {
+fn eip4788_native_calls_always_revert() {
     let executor = executor(EvmSpec::Osaka);
     let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
 
-    // The shortcut must bypass the installed bytecode and avoid all state reads.
+    // The native call must bypass the installed bytecode, which would succeed here.
     seed_evm_code(
         &mut tracking_copy,
         eip4788::BEACON_ROOTS_ADDRESS,
-        reverting_runtime(),
+        vec![opcode::STOP],
     );
 
     for input in [vec![], word(block().timestamp).to_vec(), vec![0xff; 33]] {
-        let query = execute_call(
-            &executor,
-            &data_access_layer,
-            &mut tracking_copy,
-            evm::Address::ZERO,
-            Some(eip4788::BEACON_ROOTS_ADDRESS),
-            input,
-        );
-        assert_eq!(query.output, vec![0; evm::HASH_LENGTH]);
+        let query = executor
+            .execute(
+                &data_access_layer,
+                &mut tracking_copy,
+                call_request(
+                    evm::Address::ZERO,
+                    Some(eip4788::BEACON_ROOTS_ADDRESS),
+                    input,
+                    CasperU256::zero(),
+                ),
+            )
+            .expect("EIP-4788 call should execute");
+        assert_eq!(query.status, ExecutionStatus::Revert);
+        assert!(query.output.is_empty());
     }
 }
 
@@ -3601,3 +3623,5 @@ fn prevrandao_uses_block_context() {
 
 #[path = "executor/osaka.rs"]
 mod osaka;
+#[path = "executor/system_contracts.rs"]
+mod system_contracts;
