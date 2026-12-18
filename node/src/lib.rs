@@ -6,7 +6,7 @@
 //! ## Application structure
 //!
 //! While the [`main`](fn.main.html) function is the central entrypoint for the node application,
-//! its core event loop is found inside the [reactor](reactor/index.html).
+//! its core event loop is found inside the [reactor].
 
 #![doc(html_root_url = "https://docs.rs/casper-node/2.2.4")]
 #![doc(
@@ -44,7 +44,7 @@ use std::{
     sync::{atomic::AtomicUsize, Arc},
 };
 
-use ansi_term::Color::Red;
+use nu_ansi_term::Color::Red;
 use once_cell::sync::Lazy;
 #[cfg(not(test))]
 use rand::SeedableRng;
@@ -57,9 +57,10 @@ pub(crate) use components::{
     block_validator::Config as BlockValidatorConfig, consensus::Config as ConsensusConfig,
     contract_runtime::Config as ContractRuntimeConfig,
     diagnostics_port::Config as DiagnosticsPortConfig,
-    event_stream_server::Config as EventStreamServerConfig, fetcher::Config as FetcherConfig,
-    gossiper::Config as GossipConfig, network::Config as NetworkConfig,
-    rest_server::Config as RestServerConfig,
+    event_stream_server::Config as EventStreamServerConfig,
+    evm_transaction_batcher::Config as EvmTransactionBatcherConfig,
+    fetcher::Config as FetcherConfig, gossiper::Config as GossipConfig,
+    network::Config as NetworkConfig, rest_server::Config as RestServerConfig,
     transaction_acceptor::Config as TransactionAcceptorConfig,
     transaction_buffer::Config as TransactionBufferConfig,
     upgrade_watcher::Config as UpgradeWatcherConfig,

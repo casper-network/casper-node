@@ -2,7 +2,10 @@ use casper_engine_test_support::{
     ExecuteRequestBuilder, LmdbWasmTestBuilder, DEFAULT_ACCOUNT_ADDR, DEFAULT_PROPOSER_ADDR,
     LOCAL_GENESIS_REQUEST,
 };
-use casper_execution_engine::{engine_state::Error, execution::ExecError};
+use casper_execution_engine::{
+    engine_state::{EngineConfigBuilder, Error},
+    execution::ExecError,
+};
 use casper_types::{
     api_error::ApiError,
     runtime_args,
@@ -26,7 +29,12 @@ fn recipient_balance(builder: &LmdbWasmTestBuilder) -> U512 {
 
 fn setup() -> LmdbWasmTestBuilder {
     let mut builder = LmdbWasmTestBuilder::default();
-    builder.run_genesis(LOCAL_GENESIS_REQUEST.clone());
+    let mut genesis_request = LOCAL_GENESIS_REQUEST.clone();
+    genesis_request.set_enable_entity(false);
+    builder.run_genesis(genesis_request);
+    // The contract installs a stored-session (`EntryPointType::Caller`) entry point, which only
+    // the legacy contract path accepts; new entity installs reject stored session logic.
+    builder.with_engine_config(EngineConfigBuilder::new().with_enable_entity(false).build());
 
     let install_request = ExecuteRequestBuilder::standard(
         *DEFAULT_ACCOUNT_ADDR,

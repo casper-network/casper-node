@@ -27,7 +27,7 @@ function clean_up() {
 # DIRECTORIES
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd)"
 BIN_BUILD_DIR="$ROOT_DIR/target/release"
-WASM_BUILD_DIR="$ROOT_DIR/target/wasm32-unknown-unknown/release"
+WASM_BUILD_DIR="$ROOT_DIR/target/wasm32v1-none/release"
 CONFIG_DIR="$ROOT_DIR/resources/local"
 TEMP_STAGE_DIR='/tmp/nctl_upgrade_stage'
 
@@ -69,6 +69,9 @@ for i in "${BIN_ARRAY[@]}"; do
     fi
     echo ""
 done
+
+# Protocol runtime assets and their attribution must travel with the configs.
+cp -R "$ROOT_DIR/resources/evm/preinstalls" "$TEMP_STAGE_DIR/"
 
 # Copy wasm to staging dir
 for i in "${WASM_ARRAY[@]}"; do

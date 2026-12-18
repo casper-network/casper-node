@@ -10,7 +10,11 @@ use std::{
 
 use crate::{
     global_state::state::StateProvider,
-    system::genesis::{GenesisError, DEFAULT_ADDRESS, NO_WASM},
+    system::{
+        evm::{should_upsert_system_predeploys, upsert_preinstalls, upsert_system_predeploys},
+        genesis::{GenesisError, DEFAULT_ADDRESS, NO_WASM},
+        protocol_upgrade::ProtocolUpgradeError,
+    },
     tracking_copy::AddResult,
     AddressGenerator, TrackingCopy,
 };
@@ -791,6 +795,35 @@ where
             Key::BlockGlobal(BlockGlobalAddr::BlockTime),
             StoredValue::CLValue(cl_value),
         );
+
+        let cl_value = CLValue::from_t(self.config.enable_entity())
+            .map_err(|error| GenesisError::CLValue(error.to_string()))?;
+
+        self.tracking_copy.borrow_mut().write(
+            Key::BlockGlobal(BlockGlobalAddr::AddressableEntity),
+            StoredValue::CLValue(cl_value),
+        );
+
+        Ok(())
+    }
+
+    fn create_evm_predeploys(&self) -> Result<(), Box<GenesisError>> {
+        if should_upsert_system_predeploys(self.config.evm_config()) {
+            upsert_system_predeploys(&mut self.tracking_copy.borrow_mut())
+                .map_err(|error| GenesisError::EvmPredeploy(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn create_evm_preinstalls(&self) -> Result<(), Box<GenesisError>> {
+        if self.config.evm_config().enabled {
+            upsert_preinstalls(
+                &mut self.tracking_copy.borrow_mut(),
+                &self.config.evm_config().preinstalls,
+                self.config.evm_preinstall_bytecodes(),
+            )
+            .map_err(|error| GenesisError::EvmPreinstall(error.to_string()))?;
+        }
         Ok(())
     }
 
@@ -849,6 +882,12 @@ where
 
         // Write chainspec registry.
         self.store_chainspec_registry(chainspec_registry)?;
+
+        // Create EVM predeploys.
+        self.create_evm_predeploys()?;
+
+        // Create EVM preinstalls.
+        self.create_evm_preinstalls()?;
 
         // Write block time to global state
         self.store_block_time()?;

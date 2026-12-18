@@ -22,6 +22,7 @@ use casper_types::{
     account::AccountHash,
     bytesrepr::{self, Bytes, ToBytes},
     contracts::NamedKeys,
+    evm,
     execution::{Effects, TransformError, TransformInstruction, TransformKindV2, TransformV2},
     global_state::TrieMerkleProof,
     system::{
@@ -36,9 +37,9 @@ use casper_types::{
         },
         AUCTION, HANDLE_PAYMENT, MINT,
     },
-    Account, AddressableEntity, BlockGlobalAddr, CLValue, Digest, EntityAddr, EntityEntryPoint,
-    EntryPointAddr, EntryPointValue, HoldsEpoch, Key, KeyTag, Phase, PublicKey, RuntimeArgs,
-    StoredValue, SystemHashRegistry, REWARDS_HANDLING_RATIO_TAG, U512,
+    Account, AddressableEntity, BlockGlobalAddr, CLValue, Digest, EntityAddr, EntryPointValue,
+    EvmAddr, HoldsEpoch, Key, KeyTag, Phase, PublicKey, RuntimeArgs, StoredValue,
+    SystemHashRegistry, REWARDS_HANDLING_RATIO_TAG, U512,
 };
 
 #[cfg(test)]
@@ -228,8 +229,9 @@ pub trait CommitProvider: StateProvider {
 
         let (writes, prunes, effects) = post_upgrade_tc.destructure();
 
+        let result = self.commit_values(pre_state_hash, writes, prunes);
         // commit
-        match self.commit_values(pre_state_hash, writes, prunes) {
+        match result {
             Ok(post_state_hash) => ProtocolUpgradeResult::Success {
                 post_state_hash,
                 effects,
@@ -670,6 +672,12 @@ pub trait StateProvider: Send + Sync + Sized {
 
     /// Query state.
     fn query(&self, request: QueryRequest) -> QueryResult {
+        // This method is intended for external read only use
+        // DO NOT use self.query, get your own tracking copy.
+        // Because, query can be used by all implementations
+        // of this provider, when proof is not required.
+        // However, it cannot be used if proof is required
+        // OR mutation is checked for.
         match self.tracking_copy(request.state_hash()) {
             Ok(Some(tc)) => match tc.query(request.key(), request.path()) {
                 Ok(ret) => ret.into(),
@@ -1094,7 +1102,10 @@ pub trait StateProvider: Send + Sync + Sized {
             Ok(scr) => scr,
             Err(err) => return SeigniorageRecipientsResult::Failure(err),
         };
-        let enable_addressable_entity = tc.enable_addressable_entity();
+        let enable_addressable_entity = match tc.enable_addressable_entity() {
+            Ok(ae_flag) => ae_flag,
+            Err(err) => return SeigniorageRecipientsResult::Failure(err),
+        };
         match get_snapshot_data(self, &scr, state_hash, enable_addressable_entity) {
             not_found @ SeigniorageRecipientsResult::ValueNotFound(_) => {
                 if enable_addressable_entity {
@@ -1170,7 +1181,9 @@ pub trait StateProvider: Send + Sync + Sized {
             Err(err) => return BiddingResult::Failure(TrackingCopyError::Storage(err)),
         };
 
-        let source_account_hash = initiator.account_hash();
+        let Some(source_account_hash) = initiator.account_hash() else {
+            return BiddingResult::Failure(TrackingCopyError::Authorization);
+        };
         let (entity_addr, mut footprint, mut entity_access_rights) = match tc
             .borrow_mut()
             .authorized_runtime_footprint_with_access_rights(
@@ -1486,10 +1499,13 @@ pub trait StateProvider: Send + Sync + Sized {
                     Ok(value) => value,
                     Err(tce) => return HandleRefundResult::Failure(tce),
                 };
+                let Some(initiator_account_hash) = initiator_addr.account_hash() else {
+                    return HandleRefundResult::Failure(TrackingCopyError::Authorization);
+                };
                 // pay amount from source to target
                 match runtime
                     .transfer(
-                        Some(initiator_addr.account_hash()),
+                        Some(initiator_account_hash),
                         source_purse,
                         target_purse,
                         refund_amount,
@@ -1557,9 +1573,12 @@ pub trait StateProvider: Send + Sync + Sized {
                     Ok(value) => value,
                     Err(tce) => return HandleRefundResult::Failure(tce),
                 };
+                let Some(initiator_account_hash) = initiator_addr.account_hash() else {
+                    return HandleRefundResult::Failure(TrackingCopyError::Authorization);
+                };
                 match runtime
                     .transfer(
-                        Some(initiator_addr.account_hash()),
+                        Some(initiator_account_hash),
                         source_purse,
                         target_purse,
                         refund_amount,
@@ -1713,7 +1732,9 @@ pub trait StateProvider: Send + Sync + Sized {
                 };
                 runtime
                     .transfer(
-                        Some(initiator_addr.account_hash()),
+                        initiator_addr
+                            .as_ref()
+                            .and_then(|initiator_addr| initiator_addr.account_hash()),
                         source_purse,
                         target_purse,
                         amount,
@@ -1919,61 +1940,29 @@ pub trait StateProvider: Send + Sync + Sized {
 
     /// Gets an entry point value.
     fn entry_point(&self, request: EntryPointRequest) -> EntryPointResult {
-        let state_root_hash = request.state_hash();
+        let state_hash = request.state_hash();
+        let tc = match self.tracking_copy(state_hash) {
+            Ok(Some(tc)) => tc,
+            Ok(None) => return EntryPointResult::RootNotFound,
+            Err(err) => {
+                return EntryPointResult::Failure(TrackingCopyError::Storage(err));
+            }
+        };
         let contract_hash = request.contract_hash();
         let entry_point_name = request.entry_point_name();
-        match EntryPointAddr::new_v1_entry_point_addr(
-            EntityAddr::SmartContract(contract_hash),
-            entry_point_name,
-        ) {
-            Ok(entry_point_addr) => {
-                let key = Key::EntryPoint(entry_point_addr);
-                let query_request = QueryRequest::new(request.state_hash(), key, vec![]);
-                //We first check if the entry point exists as a stand alone 2.x entity
-                match self.query(query_request) {
-                    QueryResult::RootNotFound => EntryPointResult::RootNotFound,
-                    QueryResult::ValueNotFound(query_result_not_found_msg) => {
-                        //If the entry point was not found as a 2.x entity, we check if it exists
-                        // as part of a 1.x contract
-                        let contract_key = Key::Hash(contract_hash);
-                        let contract_request = ContractRequest::new(state_root_hash, contract_key);
-                        match self.contract(contract_request) {
-                            ContractResult::Failure(tce) => EntryPointResult::Failure(tce),
-                            ContractResult::ValueNotFound(_) => {
-                                EntryPointResult::ValueNotFound(query_result_not_found_msg)
-                            }
-                            ContractResult::RootNotFound => EntryPointResult::RootNotFound,
-                            ContractResult::Success { contract } => {
-                                match contract.entry_points().get(entry_point_name) {
-                                    Some(contract_entry_point) => EntryPointResult::Success {
-                                        entry_point: EntryPointValue::V1CasperVm(
-                                            EntityEntryPoint::from(contract_entry_point),
-                                        ),
-                                    },
-                                    None => {
-                                        EntryPointResult::ValueNotFound(query_result_not_found_msg)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    QueryResult::Failure(tce) => EntryPointResult::Failure(tce),
-                    QueryResult::Success { value, .. } => {
-                        if let StoredValue::EntryPoint(entry_point) = *value {
-                            EntryPointResult::Success { entry_point }
-                        } else {
-                            error!("Expected to get entry point value received other variant");
-                            EntryPointResult::Failure(
-                                TrackingCopyError::UnexpectedStoredValueVariant,
-                            )
-                        }
-                    }
-                }
-            }
-            Err(_) => EntryPointResult::Failure(
-                //TODO maybe we can have a better error type here
-                TrackingCopyError::ValueNotFound("Entry point not found".to_string()),
-            ),
+        let runtime_footprint =
+            tc.runtime_footprint_by_entity_addr(EntityAddr::SmartContract(contract_hash));
+        match runtime_footprint {
+            Ok(runtime_footprint) => match runtime_footprint.entry_points().get(entry_point_name) {
+                Some(entry_point) => EntryPointResult::Success {
+                    entry_point: EntryPointValue::new_v1_entry_point_value(entry_point.clone()),
+                },
+                None => EntryPointResult::ValueNotFound(format!(
+                    "{} entry point not found",
+                    entry_point_name
+                )),
+            },
+            Err(tce) => EntryPointResult::Failure(tce),
         }
     }
 
@@ -2018,7 +2007,10 @@ pub trait StateProvider: Send + Sync + Sized {
             Ok(scr) => scr,
             Err(err) => return TotalSupplyResult::Failure(err),
         };
-        let enable_addressable_entity = tc.enable_addressable_entity();
+        let enable_addressable_entity = match tc.enable_addressable_entity() {
+            Ok(ae_flag) => ae_flag,
+            Err(err) => return TotalSupplyResult::Failure(err),
+        };
         match get_total_supply_data(self, &scr, state_hash, enable_addressable_entity) {
             not_found @ TotalSupplyResult::ValueNotFound(_) => {
                 if enable_addressable_entity {
@@ -2056,7 +2048,10 @@ pub trait StateProvider: Send + Sync + Sized {
             Ok(scr) => scr,
             Err(err) => return RoundSeigniorageRateResult::Failure(err),
         };
-        let enable_addressable_entity = tc.enable_addressable_entity();
+        let enable_addressable_entity = match tc.enable_addressable_entity() {
+            Ok(ae_flag) => ae_flag,
+            Err(err) => return RoundSeigniorageRateResult::Failure(err),
+        };
         match get_round_seigniorage_rate_data(self, &scr, state_hash, enable_addressable_entity) {
             not_found @ RoundSeigniorageRateResult::ValueNotFound(_) => {
                 if enable_addressable_entity {
@@ -2090,7 +2085,11 @@ pub trait StateProvider: Send + Sync + Sized {
             }
         };
 
-        let source_account_hash = request.initiator().account_hash();
+        let Some(source_account_hash) = request.initiator().account_hash() else {
+            return TransferResult::Failure(TransferError::TrackingCopy(
+                TrackingCopyError::Authorization,
+            ));
+        };
         let protocol_version = request.protocol_version();
         if let Err(tce) = tc
             .borrow_mut()
@@ -2226,7 +2225,9 @@ pub trait StateProvider: Send + Sync + Sized {
         );
 
         match transfer_target_mode {
-            TransferTargetMode::ExistingAccount { .. } | TransferTargetMode::PurseExists { .. } => {
+            TransferTargetMode::ExistingAccount { .. }
+            | TransferTargetMode::ExistingEvmAccount { .. }
+            | TransferTargetMode::PurseExists { .. } => {
                 // Noop
             }
             TransferTargetMode::CreateAccount(account_hash) => {
@@ -2244,6 +2245,46 @@ pub trait StateProvider: Send + Sync + Sized {
                 {
                     return TransferResult::Failure(tce.into());
                 }
+            }
+            TransferTargetMode::CreateEvmAccount(address) => {
+                // Native transfers to a missing 20-byte target cannot derive a
+                // Casper `AccountHash`, because no Ethereum signature/public key
+                // is part of the transfer. Initialize the minimal EVM-native
+                // identity instead: deterministic purse, zero nonce, empty code,
+                // and zero balance before the transfer credits it.
+                let main_purse = evm::deterministic_purse(address);
+                let balance = match CLValue::from_t(U512::zero()) {
+                    Ok(balance) => balance,
+                    Err(error) => return TransferResult::Failure(TransferError::CLValue(error)),
+                };
+                let identity = match CLValue::from_t(Key::URef(main_purse)) {
+                    Ok(identity) => identity,
+                    Err(error) => return TransferResult::Failure(TransferError::CLValue(error)),
+                };
+                let nonce = match CLValue::from_t(0u64) {
+                    Ok(nonce) => nonce,
+                    Err(error) => return TransferResult::Failure(TransferError::CLValue(error)),
+                };
+                let code_hash = match CLValue::from_t(evm::EMPTY_CODE_HASH) {
+                    Ok(code_hash) => code_hash,
+                    Err(error) => return TransferResult::Failure(TransferError::CLValue(error)),
+                };
+                tc.borrow_mut().write(
+                    Key::Evm(EvmAddr::Account(address)),
+                    StoredValue::CLValue(identity),
+                );
+                tc.borrow_mut().write(
+                    Key::Evm(EvmAddr::Nonce(address)),
+                    StoredValue::CLValue(nonce),
+                );
+                tc.borrow_mut().write(
+                    Key::Evm(EvmAddr::CodeHash(address)),
+                    StoredValue::CLValue(code_hash),
+                );
+                tc.borrow_mut().write(
+                    Key::Balance(main_purse.addr()),
+                    StoredValue::CLValue(balance),
+                );
             }
         }
         let transfer_args = match runtime_args_builder.build(
@@ -2289,7 +2330,9 @@ pub trait StateProvider: Send + Sync + Sized {
             }
         };
 
-        let source_account_hash = request.initiator().account_hash();
+        let Some(source_account_hash) = request.initiator().account_hash() else {
+            return BurnResult::Failure(BurnError::TrackingCopy(TrackingCopyError::Authorization));
+        };
         let protocol_version = request.protocol_version();
         if let Err(tce) = tc
             .borrow_mut()

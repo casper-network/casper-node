@@ -12,8 +12,8 @@ use casper_types::{
     addressable_entity::MessageTopics,
     bytesrepr::ToBytes,
     contract_messages::{MessageChecksum, MessagePayload, MessageTopicSummary, TopicNameHash},
-    runtime_args, AddressableEntityHash, BlockGlobalAddr, BlockTime, CLValue, CoreConfig, Digest,
-    EntityAddr, EraId, HashAddr, HoldBalanceHandling, HostFunction, HostFunctionCostsV1,
+    runtime_args, AddressableEntityHash, BlockGlobalAddr, BlockTime, ByteCodeAddr, CLValue,
+    CoreConfig, Digest, EntityAddr, EraId, HoldBalanceHandling, HostFunction, HostFunctionCostsV1,
     HostFunctionCostsV2, Key, MessageLimits, OpcodeCosts, ProtocolVersion, PublicKey, RuntimeArgs,
     StorageCosts, StoredValue, SystemConfig, WasmConfig, WasmV1Config, WasmV2Config,
     DEFAULT_MAX_STACK_HEIGHT, DEFAULT_WASM_MAX_MEMORY, U512,
@@ -44,7 +44,7 @@ const EMIT_MESSAGE_FROM_EACH_VERSION_NUM_MESSAGES: u32 = 3;
 fn install_messages_emitter_contract_with_metadata(
     builder: &RefCell<LmdbWasmTestBuilder>,
     use_initializer: bool,
-) -> (AddressableEntityHash, HashAddr, HashAddr) {
+) -> (AddressableEntityHash, String, String, String) {
     // Request to install the contract that will be emitting messages.
     let install_request = ExecuteRequestBuilder::standard(
         *DEFAULT_ACCOUNT_ADDR,
@@ -63,35 +63,26 @@ fn install_messages_emitter_contract_with_metadata(
         .expect_success()
         .commit();
 
+    let entity = builder
+        .borrow_mut()
+        .get_entity_with_named_keys_by_account_hash(*DEFAULT_ACCOUNT_ADDR)
+        .expect("must have entity");
+
+    let package_key = entity
+        .named_keys()
+        .get(MESSAGE_EMITTER_PACKAGE_HASH_KEY_NAME)
+        .expect("must have package key")
+        .into_hash_addr()
+        .expect("must have hash addr");
+
     // Get the contract package for the messages_emitter.
     let query_result = builder
         .borrow_mut()
-        .query(
-            None,
-            Key::from(*DEFAULT_ACCOUNT_ADDR),
-            &[MESSAGE_EMITTER_PACKAGE_HASH_KEY_NAME.into()],
-        )
+        .query(None, Key::SmartContract(package_key), &[])
         .expect("should query");
-    let account_query_result = builder
-        .borrow_mut()
-        .query(None, Key::from(*DEFAULT_ACCOUNT_ADDR), &[])
-        .expect("should query");
+    let contract_package_hash = package_key;
 
-    let contract_package_hash = if let StoredValue::Account(acc) = account_query_result {
-        let key = acc
-            .named_keys()
-            .get(MESSAGE_EMITTER_PACKAGE_HASH_KEY_NAME)
-            .expect("Expected account to have named key");
-        if let Key::Hash(package_addr_hash) = key {
-            *package_addr_hash
-        } else {
-            panic!("Not expected key variant: {key}");
-        }
-    } else {
-        panic!("Stored value is not an account {:?}", account_query_result);
-    };
-
-    let message_emitter_package = if let StoredValue::ContractPackage(package) = query_result {
+    let message_emitter_package = if let StoredValue::SmartContract(package) = query_result {
         package
     } else {
         panic!("Stored value is not a contract package: {:?}", query_result);
@@ -100,20 +91,38 @@ fn install_messages_emitter_contract_with_metadata(
     // Get the contract hash of the messages_emitter contract.
     let contract_hash = message_emitter_package
         .versions()
-        .values()
+        .iter_entries()
         .last()
-        .map(|contract_hash| AddressableEntityHash::new(contract_hash.value()))
+        .map(|(_, entity_addr)| AddressableEntityHash::new(entity_addr.value()))
         .expect("Should have contract hash");
-    let val = builder
-        .borrow_mut()
-        .query(None, Key::Hash(contract_hash.value()), &[])
-        .unwrap();
-    let wasm_addr_hash = if let StoredValue::Contract(contract) = val {
-        contract.contract_wasm_hash().value()
-    } else {
-        panic!("No contract found!")
+    // The system install messages carry the keys the engine wrote: entity and byte-code keys when
+    // the contract is stored as an addressable entity, `Key::Hash` for legacy `Contract` records.
+    let (contract_key, wasm_key) = match builder.borrow_mut().query(
+        None,
+        Key::AddressableEntity(EntityAddr::SmartContract(contract_hash.value())),
+        &[],
+    ) {
+        Ok(StoredValue::AddressableEntity(entity)) => (
+            Key::AddressableEntity(EntityAddr::SmartContract(contract_hash.value())),
+            Key::ByteCode(ByteCodeAddr::new_wasm_addr(entity.byte_code_addr())),
+        ),
+        _ => match builder
+            .borrow_mut()
+            .query(None, Key::Hash(contract_hash.value()), &[])
+        {
+            Ok(StoredValue::Contract(contract)) => (
+                Key::Hash(contract_hash.value()),
+                Key::Hash(contract.contract_wasm_hash().value()),
+            ),
+            other => panic!("No contract found: {:?}", other),
+        },
     };
-    (contract_hash, contract_package_hash, wasm_addr_hash)
+    (
+        contract_hash,
+        Key::Hash(contract_package_hash).to_formatted_string(),
+        contract_key.to_formatted_string(),
+        wasm_key.to_formatted_string(),
+    )
 }
 
 fn install_messages_emitter_contract(
@@ -161,16 +170,25 @@ fn upgrade_messages_emitter_contract(
     }
 
     // Get the contract package for the upgraded messages emitter contract.
+    let entity = builder
+        .borrow_mut()
+        .get_entity_with_named_keys_by_account_hash(*DEFAULT_ACCOUNT_ADDR)
+        .expect("must have entity");
+
+    let package_key = entity
+        .named_keys()
+        .get(MESSAGE_EMITTER_PACKAGE_HASH_KEY_NAME)
+        .expect("must have package key")
+        .into_hash_addr()
+        .expect("must have hash addr");
+
+    // Get the contract package for the messages_emitter.
     let query_result = builder
         .borrow_mut()
-        .query(
-            None,
-            Key::from(*DEFAULT_ACCOUNT_ADDR),
-            &[MESSAGE_EMITTER_PACKAGE_HASH_KEY_NAME.into()],
-        )
+        .query(None, Key::SmartContract(package_key), &[])
         .expect("should query");
 
-    let message_emitter_package = if let StoredValue::ContractPackage(package) = query_result {
+    let message_emitter_package = if let StoredValue::SmartContract(package) = query_result {
         package
     } else {
         panic!("Stored value is not a contract package: {:?}", query_result);
@@ -179,9 +197,9 @@ fn upgrade_messages_emitter_contract(
     // Get the contract hash of the latest version of the messages emitter contract.
     message_emitter_package
         .versions()
-        .values()
+        .iter_entries()
         .last()
-        .map(|contract_hash| AddressableEntityHash::new(contract_hash.value()))
+        .map(|(_, addr)| AddressableEntityHash::new(addr.value()))
         .expect("Should have contract hash")
 }
 
@@ -1284,7 +1302,7 @@ fn on_install_should_emit_system_messages() {
         .borrow_mut()
         .run_genesis(LOCAL_GENESIS_REQUEST.clone());
 
-    let (contract_hash, contract_package_addr, wasm_addr) =
+    let (contract_hash, package_key, contract_key, wasm_key) =
         install_messages_emitter_contract_with_metadata(&builder, true);
 
     let query_view = ContractQueryView::new(&builder, contract_hash);
@@ -1306,7 +1324,7 @@ fn on_install_should_emit_system_messages() {
 
     expect_message_on_topic_and_index(
         &query_view,
-        &format!("hash-{}", base16::encode_lower(&contract_package_addr)),
+        &package_key,
         "package_key",
         system_account_entity,
         0,
@@ -1314,7 +1332,7 @@ fn on_install_should_emit_system_messages() {
     );
     expect_message_on_topic_and_index(
         &query_view,
-        &format!("hash-{}", base16::encode_lower(&contract_hash.value())),
+        &contract_key,
         "contract_key",
         system_account_entity,
         1,
@@ -1322,7 +1340,7 @@ fn on_install_should_emit_system_messages() {
     );
     expect_message_on_topic_and_index(
         &query_view,
-        &format!("hash-{}", base16::encode_lower(&wasm_addr)),
+        &wasm_key,
         "bytecode_key",
         system_account_entity,
         2,
@@ -1433,7 +1451,7 @@ fn after_upgrade_should_emit_system_messages() {
     );
 
     // Install a contract. The install should emit 4 system messages.
-    let (install_contract_hash, contract_package_addr, install_wasm_addr) =
+    let (install_contract_hash, package_key, install_contract_key, install_wasm_key) =
         install_messages_emitter_contract_with_metadata(&builder, false);
 
     let system_account_entity = EntityAddr::Account(PublicKey::System.to_account_hash().value());
@@ -1441,7 +1459,7 @@ fn after_upgrade_should_emit_system_messages() {
 
     expect_message_on_topic_and_index(
         &query_view,
-        &format!("hash-{}", base16::encode_lower(&contract_package_addr)),
+        &package_key,
         "package_key",
         system_account_entity,
         0,
@@ -1449,10 +1467,7 @@ fn after_upgrade_should_emit_system_messages() {
     );
     expect_message_on_topic_and_index(
         &query_view,
-        &format!(
-            "hash-{}",
-            base16::encode_lower(&install_contract_hash.value())
-        ),
+        &install_contract_key,
         "contract_key",
         system_account_entity,
         1,
@@ -1460,7 +1475,7 @@ fn after_upgrade_should_emit_system_messages() {
     );
     expect_message_on_topic_and_index(
         &query_view,
-        &format!("hash-{}", base16::encode_lower(&install_wasm_addr)),
+        &install_wasm_key,
         "bytecode_key",
         system_account_entity,
         2,

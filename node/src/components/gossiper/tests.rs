@@ -18,7 +18,7 @@ use tokio::time;
 use tracing::debug;
 
 use casper_types::{
-    testing::TestRng, Block, BlockHash, BlockV2, Chainspec, ChainspecRawBytes, EraId,
+    testing::TestRng, Block, BlockHash, BlockV2, Chainspec, ChainspecRawBytes, EraId, EvmConfig,
     FinalitySignatureV2, ProtocolVersion, TimeDiff, Transaction, TransactionConfig,
 };
 
@@ -49,7 +49,7 @@ use crate::{
         network::{NetworkedReactor, TestingNetwork},
         ConditionCheckReactor, FakeTransactionAcceptor,
     },
-    types::{GossipedTransaction, NodeId, TransactionProvenance},
+    types::{EvmTransactionBatchId, GossipedTransaction, NodeId, TransactionProvenance},
     utils::WithDir,
     NodeRng,
 };
@@ -124,6 +124,7 @@ impl Unhandled for GossiperIncoming<BlockV2> {}
 impl Unhandled for GossiperIncoming<FinalitySignatureV2> {}
 impl Unhandled for GossiperIncoming<Transaction> {}
 impl Unhandled for GossiperIncoming<GossipedAddress> {}
+impl Unhandled for GossiperIncoming<EvmTransactionBatchId> {}
 impl Unhandled for NetRequestIncoming {}
 impl Unhandled for NetResponseIncoming {}
 impl Unhandled for TrieRequestIncoming {}
@@ -160,7 +161,7 @@ impl reactor::Reactor for Reactor {
 
     fn new(
         config: Self::Config,
-        _chainspec: Arc<Chainspec>,
+        chainspec: Arc<Chainspec>,
         _chainspec_raw_bytes: Arc<ChainspecRawBytes>,
         _network_identity: NetworkIdentity,
         registry: &Registry,
@@ -169,10 +170,17 @@ impl reactor::Reactor for Reactor {
     ) -> Result<(Self, Effects<Self::Event>), Self::Error> {
         let (storage_config, storage_tempdir) = storage::Config::new_for_tests(1);
         let storage_withdir = WithDir::new(storage_tempdir.path(), storage_config);
-        let storage = Storage::new(
+        let protocol_version = ProtocolVersion::from_parts(1, 0, 0);
+        let (storage_root, mut storage_block_store) =
+            storage::open_block_store(&storage_withdir, "test").unwrap();
+        storage_block_store
+            .prune_for_hard_reset(chainspec.hard_reset_to_start_of_era(), protocol_version)
+            .unwrap();
+        let mut storage = Storage::new(
             &storage_withdir,
-            None,
-            ProtocolVersion::from_parts(1, 0, 0),
+            storage_root,
+            storage_block_store,
+            protocol_version,
             EraId::default(),
             "test",
             MAX_TTL.into(),
@@ -180,8 +188,10 @@ impl reactor::Reactor for Reactor {
             Some(registry),
             false,
             TransactionConfig::default(),
+            EvmConfig::default(),
         )
         .unwrap();
+        storage.initialize_for_test();
 
         let fake_transaction_acceptor = FakeTransactionAcceptor::new();
         let transaction_gossiper =
@@ -278,11 +288,12 @@ impl reactor::Reactor for Reactor {
             ),
             Event::AcceptTransactionRequest(AcceptTransactionRequest {
                 transaction,
+                source,
                 responder,
             }) => {
                 let event = transaction_acceptor::Event::Accept {
                     transaction,
-                    source: Source::Client,
+                    source,
                     maybe_responder: Some(responder),
                     provenance: TransactionProvenance::Client,
                     maybe_block_hash: None,

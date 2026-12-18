@@ -2,9 +2,11 @@ use num_rational::Ratio;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+use crate::chainspec::migration_mode::EntityMigrationMode;
 use crate::{
-    system::auction::DelegationRate, ChainspecRegistry, Digest, EraId, FeeHandling,
-    HoldBalanceHandling, Key, ProtocolVersion, RewardsHandling, StoredValue,
+    bytesrepr::Bytes, evm, system::auction::DelegationRate, ChainspecRegistry, Digest, EraId,
+    EvmConfig, FeeHandling, HoldBalanceHandling, Key, ProtocolVersion, RewardsHandling,
+    StoredValue,
 };
 
 /// Represents the configuration of a protocol upgrade.
@@ -23,6 +25,8 @@ pub struct ProtocolUpgradeConfig {
     new_unbonding_delay: Option<u64>,
     global_state_update: BTreeMap<Key, StoredValue>,
     chainspec_registry: ChainspecRegistry,
+    evm_config: EvmConfig,
+    evm_preinstall_bytecodes: Vec<(evm::Hash, Bytes)>,
     fee_handling: FeeHandling,
     validator_minimum_bid_amount: u64,
     maximum_delegation_amount: u64,
@@ -30,6 +34,7 @@ pub struct ProtocolUpgradeConfig {
     enable_addressable_entity: bool,
     rewards_handling: RewardsHandling,
     minimum_delegation_rate: Option<DelegationRate>,
+    entity_migration_mode: EntityMigrationMode,
 }
 
 impl ProtocolUpgradeConfig {
@@ -49,6 +54,7 @@ impl ProtocolUpgradeConfig {
         new_unbonding_delay: Option<u64>,
         global_state_update: BTreeMap<Key, StoredValue>,
         chainspec_registry: ChainspecRegistry,
+        evm_config: EvmConfig,
         fee_handling: FeeHandling,
         validator_minimum_bid_amount: u64,
         maximum_delegation_amount: u64,
@@ -56,6 +62,7 @@ impl ProtocolUpgradeConfig {
         enable_addressable_entity: bool,
         rewards_handling: RewardsHandling,
         minimum_delegation_rate: Option<DelegationRate>,
+        entity_migration_mode: EntityMigrationMode,
     ) -> Self {
         ProtocolUpgradeConfig {
             pre_state_hash,
@@ -71,6 +78,8 @@ impl ProtocolUpgradeConfig {
             new_unbonding_delay,
             global_state_update,
             chainspec_registry,
+            evm_config,
+            evm_preinstall_bytecodes: Vec::new(),
             fee_handling,
             validator_minimum_bid_amount,
             maximum_delegation_amount,
@@ -78,6 +87,7 @@ impl ProtocolUpgradeConfig {
             enable_addressable_entity,
             rewards_handling,
             minimum_delegation_rate,
+            entity_migration_mode,
         }
     }
 
@@ -146,6 +156,22 @@ impl ProtocolUpgradeConfig {
         &self.chainspec_registry
     }
 
+    /// Returns the EVM config for the target protocol version.
+    pub fn evm_config(&self) -> &EvmConfig {
+        &self.evm_config
+    }
+
+    /// Returns runtime bytecode supplied separately from the chainspec.
+    pub fn evm_preinstall_bytecodes(&self) -> &[(evm::Hash, Bytes)] {
+        &self.evm_preinstall_bytecodes
+    }
+
+    /// Supplies runtime bytecode for the configured preinstall hashes.
+    pub fn with_evm_preinstall_bytecodes(mut self, bytecodes: Vec<(evm::Hash, Bytes)>) -> Self {
+        self.evm_preinstall_bytecodes = bytecodes;
+        self
+    }
+
     /// Sets new pre state hash.
     pub fn with_pre_state_hash(&mut self, pre_state_hash: Digest) {
         self.pre_state_hash = pre_state_hash;
@@ -182,5 +208,10 @@ impl ProtocolUpgradeConfig {
     /// Returns minimum_delegation_rate.
     pub fn new_minimum_delegation_rate(&self) -> Option<DelegationRate> {
         self.minimum_delegation_rate
+    }
+
+    /// Returns the migration mode for the protocol upgrade.
+    pub fn entity_migration_mode(&self) -> EntityMigrationMode {
+        self.entity_migration_mode
     }
 }

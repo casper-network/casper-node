@@ -1,4 +1,6 @@
 target_as
+/cache/
+/out/
 
 # Criterion puts results in wrong directories inside workspace: https://github.com/bheisler/criterion.rs/issues/192
 target
@@ -132,6 +134,7 @@ dist
 resources/production/*.wasm
 resources/node-storage/*
 resources/local/chainspec.toml
+resources/local/preinstalls/
 
 execution_engine_testing/test_support/resources/chainspec.toml
 

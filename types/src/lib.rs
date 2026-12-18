@@ -15,7 +15,7 @@
     html_favicon_url = "https://raw.githubusercontent.com/casper-network/casper-node/blob/dev/images/Casper_Logo_Favicon_48.png",
     html_logo_url = "https://raw.githubusercontent.com/casper-network/casper-node/blob/dev/images/Casper_Logo_Favicon.png"
 )]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg_attr(not(test), macro_use)]
 extern crate alloc;
@@ -54,6 +54,7 @@ mod deploy_info;
 mod digest;
 mod display_iter;
 mod era_id;
+pub mod evm;
 pub mod execution;
 #[cfg(any(feature = "std-fs-io", test))]
 pub mod file_utils;
@@ -135,16 +136,17 @@ pub use global_state::Pointer;
 pub use chainspec::{
     AccountConfig, AccountsConfig, ActivationPoint, AdministratorAccount, AuctionCosts,
     BrTableCost, Chainspec, ChainspecRawBytes, ChainspecRegistry, ConsensusProtocolName,
-    ControlFlowCosts, CoreConfig, DelegatorConfig, DeployConfig, FeeHandling, GenesisAccount,
-    GenesisConfig, GenesisValidator, GlobalStateUpdate, GlobalStateUpdateConfig,
-    GlobalStateUpdateError, HandlePaymentCosts, HighwayConfig, HoldBalanceHandling, HostFunction,
-    HostFunctionCost, HostFunctionCostsV1, HostFunctionCostsV2, HostFunctionV2,
-    LegacyRequiredFinality, MessageLimits, MintCosts, NetworkConfig, NextUpgrade, OpcodeCosts,
-    PricingHandling, ProtocolConfig, ProtocolUpgradeConfig, RefundHandling, RewardsHandling,
-    StandardPaymentCosts, StorageCosts, SystemConfig, TransactionConfig, TransactionLaneDefinition,
-    TransactionV1Config, VacancyConfig, ValidatorConfig, WasmConfig, WasmV1Config, WasmV2Config,
-    DEFAULT_BASELINE_MOTES_AMOUNT, DEFAULT_GAS_HOLD_INTERVAL, DEFAULT_HOST_FUNCTION_NEW_DICTIONARY,
-    DEFAULT_MINIMUM_BID_AMOUNT, DEFAULT_REFUND_HANDLING, REWARDS_HANDLING_RATIO_TAG,
+    ControlFlowCosts, CoreConfig, DelegatorConfig, DeployConfig, EntityMigrationMode, EvmConfig,
+    EvmSpec, FeeHandling, GenesisAccount, GenesisConfig, GenesisValidator, GlobalStateUpdate,
+    GlobalStateUpdateConfig, GlobalStateUpdateError, HandlePaymentCosts, HighwayConfig,
+    HoldBalanceHandling, HostFunction, HostFunctionCost, HostFunctionCostsV1, HostFunctionCostsV2,
+    HostFunctionV2, LegacyRequiredFinality, MessageLimits, MintCosts, NetworkConfig, NextUpgrade,
+    OpcodeCosts, PricingHandling, ProtocolConfig, ProtocolUpgradeConfig, RefundHandling,
+    RewardsHandling, StandardPaymentCosts, StorageCosts, SystemConfig, TransactionConfig,
+    TransactionLaneDefinition, TransactionV1Config, VacancyConfig, ValidatorConfig, WasmConfig,
+    WasmV1Config, WasmV2Config, DEFAULT_BASELINE_MOTES_AMOUNT, DEFAULT_GAS_HOLD_INTERVAL,
+    DEFAULT_HOST_FUNCTION_NEW_DICTIONARY, DEFAULT_MINIMUM_BID_AMOUNT, DEFAULT_REFUND_HANDLING,
+    DEFAULT_WEI_PER_MOTE, MINIMUM_WEI_PER_MOTE, REWARDS_HANDLING_RATIO_TAG,
 };
 #[cfg(any(all(feature = "std", feature = "testing"), test))]
 pub use chainspec::{
@@ -174,6 +176,10 @@ pub use digest::{
 };
 pub use display_iter::DisplayIter;
 pub use era_id::EraId;
+pub use evm::{
+    EvmAccessListItem, EvmAddr, EvmApproval, EvmFeeConfig, EvmTransaction, EvmTransactionError,
+    EvmTransactionHash, EvmTransactionKind, EVM_TRANSACTION_GAS_LIMIT,
+};
 pub use gas::Gas;
 #[cfg(feature = "json-schema")]
 pub use json_pretty_printer::json_pretty_print;
@@ -203,10 +209,11 @@ pub use timestamp::serde_option_time_diff;
 pub use timestamp::{TimeDiff, Timestamp};
 #[cfg(any(feature = "std", test))]
 pub use transaction::{calculate_lane_id_for_deploy, calculate_transaction_lane, GasLimited};
+#[allow(deprecated)]
 pub use transaction::{
-    AddressableEntityIdentifier, Approval, ApprovalsHash, Deploy, DeployDecodeFromJsonError,
-    DeployError, DeployExcessiveSizeError, DeployHash, DeployHeader, DeployId,
-    ExecutableDeployItem, ExecutableDeployItemIdentifier, ExecutionInfo, InitiatorAddr,
+    AddressableEntityIdentifier, Approval, ApprovalsHash, Deploy, DeployCategory,
+    DeployDecodeFromJsonError, DeployError, DeployExcessiveSizeError, DeployHash, DeployHeader,
+    DeployId, ExecutableDeployItem, ExecutableDeployItemIdentifier, ExecutionInfo, InitiatorAddr,
     InvalidDeploy, InvalidTransaction, InvalidTransactionV1, NamedArg, PackageIdentifier,
     PricingMode, PricingModeError, RuntimeArgs, Transaction, TransactionArgs,
     TransactionEntryPoint, TransactionHash, TransactionId, TransactionInvocationTarget,

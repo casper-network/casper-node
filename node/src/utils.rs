@@ -6,8 +6,10 @@ pub(crate) mod chain_specification;
 pub(crate) mod config_specification;
 mod display_error;
 pub(crate) mod ds;
+pub(crate) mod evm_preinstalls;
 mod external;
 pub(crate) mod fmt_limit;
+pub(crate) mod http_server;
 pub(crate) mod opt_display;
 #[cfg(target_os = "linux")]
 pub(crate) mod rlimit;
@@ -31,13 +33,15 @@ use std::{
 use std::{any, sync::Arc, time::Duration};
 
 use datasize::DataSize;
-use hyper::server::{conn::AddrIncoming, Builder, Server};
 #[cfg(test)]
 use once_cell::sync::Lazy;
 use prometheus::{self, Histogram, HistogramOpts, Registry};
 use serde::Serialize;
 use thiserror::Error;
-use tracing::{error, warn};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tracing::error;
+use tracing::warn;
 
 use crate::types::NodeId;
 pub(crate) use block_signatures::{check_sufficient_block_signatures, BlockSignatureError};
@@ -136,13 +140,13 @@ pub(crate) enum ListeningError {
     },
 }
 
-pub(crate) fn start_listening(address: &str) -> Result<Builder<AddrIncoming>, ListeningError> {
+pub(crate) fn start_listening(address: &str) -> Result<TcpListener, ListeningError> {
     let address = resolve_address(address).map_err(|error| {
         warn!(%error, %address, "failed to start HTTP server, cannot parse address");
         ListeningError::ResolveAddress(error)
     })?;
 
-    Server::try_bind(&address).map_err(|error| {
+    http_server::bind(address).map_err(|error| {
         warn!(%error, %address, "failed to start HTTP server");
         ListeningError::Listen {
             address,
@@ -257,6 +261,9 @@ impl<T> WithDir<T> {
 pub(crate) enum Source {
     /// A peer with the wrapped ID.
     PeerGossiped(NodeId),
+    /// A peer with the wrapped ID, which gossiped the item as part of an EVM transaction batch.
+    /// The batch is gossiped onwards as a whole, so the item is not gossiped on its own.
+    PeerBatched(NodeId),
     /// A peer with the wrapped ID.
     Peer(NodeId),
     /// A client.
@@ -270,14 +277,19 @@ impl Source {
     pub(crate) fn is_client(&self) -> bool {
         match self {
             Source::Client => true,
-            Source::PeerGossiped(_) | Source::Peer(_) | Source::Ourself => false,
+            Source::PeerGossiped(_)
+            | Source::PeerBatched(_)
+            | Source::Peer(_)
+            | Source::Ourself => false,
         }
     }
 
     /// If `self` represents a peer, returns its ID, otherwise returns `None`.
     pub(crate) fn node_id(&self) -> Option<NodeId> {
         match self {
-            Source::Peer(node_id) | Source::PeerGossiped(node_id) => Some(*node_id),
+            Source::Peer(node_id)
+            | Source::PeerGossiped(node_id)
+            | Source::PeerBatched(node_id) => Some(*node_id),
             Source::Client | Source::Ourself => None,
         }
     }
@@ -286,9 +298,9 @@ impl Source {
 impl Display for Source {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Source::PeerGossiped(node_id) | Source::Peer(node_id) => {
-                Display::fmt(node_id, formatter)
-            }
+            Source::PeerGossiped(node_id)
+            | Source::PeerBatched(node_id)
+            | Source::Peer(node_id) => Display::fmt(node_id, formatter),
             Source::Client => write!(formatter, "client"),
             Source::Ourself => write!(formatter, "ourself"),
         }

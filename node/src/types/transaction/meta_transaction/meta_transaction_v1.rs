@@ -47,6 +47,12 @@ impl MetaTransactionV1 {
         v1: &TransactionV1,
         chainspec: &Chainspec,
     ) -> Result<MetaTransactionV1, InvalidTransaction> {
+        if matches!(v1.initiator_addr(), InitiatorAddr::Eoa(_)) {
+            return Err(InvalidTransaction::V1(
+                InvalidTransactionV1::InvalidInitiatorAddr,
+            ));
+        }
+
         let transaction_v1_config = &chainspec.transaction_config.transaction_v1_config;
         let args_binary_len = v1
             .payload()
@@ -287,6 +293,8 @@ impl MetaTransactionV1 {
                     return Err(InvalidTransactionV1::InvalidInitiator);
                 }
             }
+            // `from_transaction_v1` already rejects EOA initiators for V1 transactions.
+            InitiatorAddr::Eoa(_) => return Err(InvalidTransactionV1::InvalidInitiatorAddr),
         }
 
         self.has_valid_hash().clone()?;
@@ -698,6 +706,7 @@ impl MetaTransactionV1 {
                 TransactionEntryPoint::Transfer => arg_handling::has_valid_transfer_args(
                     &self.args,
                     config.native_transfer_minimum_motes,
+                    chainspec.evm_config.enabled,
                 ),
                 TransactionEntryPoint::Burn => arg_handling::has_valid_burn_args(&self.args),
                 TransactionEntryPoint::AddBid => {
@@ -924,8 +933,8 @@ mod tests {
     use super::MetaTransactionV1;
     use crate::types::transaction::transaction_v1_builder::TransactionV1Builder;
     use casper_types::{
-        testing::TestRng, Chainspec, InvalidTransaction, InvalidTransactionV1, PricingMode,
-        SecretKey, TransactionInvocationTarget, TransactionLaneDefinition,
+        evm::Address, testing::TestRng, Chainspec, InvalidTransaction, InvalidTransactionV1,
+        PricingMode, SecretKey, TransactionInvocationTarget, TransactionLaneDefinition,
         TransactionRuntimeParams, TransactionV1Config,
     };
 
@@ -933,6 +942,32 @@ mod tests {
         let mut chainspec = Chainspec::default();
         chainspec.transaction_config.transaction_v1_config = config;
         chainspec
+    }
+
+    #[test]
+    fn eoa_initiator_should_be_rejected() {
+        let rng = &mut TestRng::new();
+        let secret_key = SecretKey::random(rng);
+        let transaction_v1 = TransactionV1Builder::new_session(
+            false,
+            vec![1; 30].into(),
+            TransactionRuntimeParams::VmCasperV1,
+        )
+        .with_chain_name("x".to_string())
+        .with_initiator_addr(Address::new([7; 20]))
+        .with_secret_key(&secret_key)
+        .build()
+        .unwrap();
+
+        assert!(matches!(
+            MetaTransactionV1::from_transaction_v1(
+                &transaction_v1,
+                &chainspec_with_v1_config(build_v1_config())
+            ),
+            Err(InvalidTransaction::V1(
+                InvalidTransactionV1::InvalidInitiatorAddr
+            ))
+        ));
     }
 
     #[test]

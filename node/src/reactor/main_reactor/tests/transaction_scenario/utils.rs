@@ -9,7 +9,7 @@ use casper_storage::{
 };
 use casper_types::{
     account::AccountHash, bytesrepr::Bytes, testing::TestRng, EraId, ExecutionInfo, FeeHandling,
-    InitiatorAddr, KeyTag, PricingHandling, PricingMode, PublicKey, RefundHandling, SecretKey,
+    InitiatorAddr, Key, KeyTag, PricingHandling, PricingMode, PublicKey, RefundHandling, SecretKey,
     TimeDiff, Timestamp, Transaction, TransactionHash, TransactionRuntimeParams, MINT_LANE_ID,
     U512,
 };
@@ -691,7 +691,16 @@ impl TestScenario {
         {
             TaggedValuesResult::Success { values, .. } => values
                 .iter()
-                .filter_map(|el| el.as_account().map(|el| el.account_hash()))
+                .filter_map(|el| {
+                    el.as_cl_value().map(|el| {
+                        AccountHash::new(
+                            el.to_t::<Key>()
+                                .expect("must get key")
+                                .into_entity_hash_addr()
+                                .unwrap(),
+                        )
+                    })
+                })
                 .collect(),
             _ => panic!("Couldn't get all account hashes"),
         }

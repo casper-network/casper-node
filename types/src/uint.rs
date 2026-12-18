@@ -32,7 +32,16 @@ use crate::bytesrepr::{self, Error, FromBytes, ToBytes, U8_SERIALIZED_LENGTH};
     clippy::range_plus_one,
     clippy::transmute_ptr_to_ptr,
     clippy::reversed_empty_ranges,
-    clippy::manual_div_ceil
+    clippy::manual_div_ceil,
+    // `construct_uint!` expands to code using the deprecated `iN::max_value()` associated
+    // functions instead of the `MAX` associated constant, and to a macro-generated trailing
+    // semicolon in expression position; both are internal to the `uint` crate's macro and
+    // outside our control. `semicolon_in_expressions_from_non_local_macros` doesn't exist on
+    // stable, so `unknown_lints` is needed there; on nightly (e.g. `make doc`) it silences the
+    // real lint, which fires even outside of rustdoc, so this can't be gated on `cfg(docsrs)`.
+    unknown_lints,
+    semicolon_in_expressions_from_non_local_macros,
+    deprecated
 )]
 mod macro_code {
     #[cfg(feature = "datasize")]
@@ -712,6 +721,14 @@ impl AsPrimitive<U256> for U512 {
 impl AsPrimitive<U512> for U512 {
     fn as_(self) -> U512 {
         self
+    }
+}
+
+impl From<U256> for U512 {
+    fn from(value: U256) -> Self {
+        let mut result = U512::zero();
+        result.0[..4].clone_from_slice(&value.0[..4]);
+        result
     }
 }
 

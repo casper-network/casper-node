@@ -1,6 +1,9 @@
-use crate::global_state::{
-    error::Error as GlobalStateError,
-    state::{CommitProvider, StateProvider},
+use crate::{
+    block_store::lmdb::LmdbBlockStore,
+    global_state::{
+        error::Error as GlobalStateError,
+        state::{CommitProvider, StateProvider},
+    },
 };
 use casper_types::{execution::Effects, Digest};
 
@@ -56,8 +59,8 @@ mod trie;
 pub use addressable_entity::{AddressableEntityRequest, AddressableEntityResult};
 pub use auction::{AuctionMethod, BiddingRequest, BiddingResult};
 pub use balance::{
-    BalanceHolds, BalanceHoldsWithProof, BalanceIdentifier, BalanceRequest, BalanceResult,
-    GasHoldBalanceHandling, ProofHandling, ProofsResult,
+    BalanceHolds, BalanceHoldsWithProof, BalanceIdentifier, BalanceIdentifierFromInitiatorError,
+    BalanceRequest, BalanceResult, GasHoldBalanceHandling, ProofHandling, ProofsResult,
 };
 pub use balance_hold::{
     BalanceHoldError, BalanceHoldKind, BalanceHoldMode, BalanceHoldRequest, BalanceHoldResult,
@@ -97,22 +100,11 @@ pub use system_entity_registry::{
 pub use total_supply::{TotalSupplyRequest, TotalSupplyResult};
 pub use trie::{PutTrieRequest, PutTrieResult, TrieElement, TrieRequest, TrieResult};
 
-/// Anchor struct for block store functionality.
-#[derive(Default, Copy, Clone)]
-pub struct BlockStore(());
-
-impl BlockStore {
-    /// Ctor.
-    pub fn new() -> Self {
-        BlockStore(())
-    }
-}
-
 /// Data access layer.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct DataAccessLayer<S> {
     /// Block store instance.
-    pub block_store: BlockStore,
+    pub block_store: LmdbBlockStore,
     /// Memoized state.
     pub state: S,
     /// Max query depth.
@@ -170,11 +162,7 @@ where
         hash: Digest,
     ) -> Result<Option<TrackingCopy<S::Reader>>, GlobalStateError> {
         match self.state.checkout(hash)? {
-            Some(reader) => Ok(Some(TrackingCopy::new(
-                reader,
-                self.max_query_depth,
-                self.enable_addressable_entity,
-            ))),
+            Some(reader) => Ok(Some(TrackingCopy::new(reader, self.max_query_depth))),
             None => Ok(None),
         }
     }

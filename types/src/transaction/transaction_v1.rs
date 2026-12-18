@@ -382,7 +382,21 @@ impl TransactionV1 {
             rng.gen_range(60_000..TransactionConfig::default().max_ttl.millis()),
             |ttl| ttl.millis(),
         );
-        let container = FieldsContainer::random_of_lane(rng, MINT_LANE_ID);
+        // Keep the transfer target to a non-EVM type, so the transaction stays valid on chains
+        // without EVM support and only its system initiator is at fault.
+        let container = loop {
+            let container = FieldsContainer::random_of_lane(rng, MINT_LANE_ID);
+            let has_evm_target = container
+                .args
+                .as_named()
+                .and_then(|args| args.get("target"))
+                .is_some_and(|target| {
+                    *target.cl_type() == crate::CLType::ByteArray(crate::evm::ADDRESS_LENGTH as u32)
+                });
+            if !has_evm_target {
+                break container;
+            }
+        };
         let initiator_addr_and_secret_key = InitiatorAddrAndSecretKey::SecretKey(&secret_key);
         let pricing_mode = PricingMode::PaymentLimited {
             payment_amount: 10_000_000_000u64,
@@ -506,6 +520,11 @@ impl TransactionV1 {
     }
 
     fn do_verify(&self) -> Result<(), InvalidTransactionV1> {
+        if self.initiator_addr().account_hash().is_none() {
+            trace!(?self, "transaction has an invalid V1 initiator address");
+            return Err(InvalidTransactionV1::InvalidInitiatorAddr);
+        }
+
         if self.approvals.is_empty() {
             trace!(?self, "transaction has no approvals");
             return Err(InvalidTransactionV1::EmptyApprovals);
@@ -522,6 +541,8 @@ impl TransactionV1 {
                     return Err(InvalidTransactionV1::InvalidInitiator);
                 }
             }
+            // Unreachable: rejected above by the `account_hash().is_none()` check.
+            InitiatorAddr::Eoa(_) => return Err(InvalidTransactionV1::InvalidInitiatorAddr),
         }
 
         self.has_valid_hash()?;

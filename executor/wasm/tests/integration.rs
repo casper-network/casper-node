@@ -74,7 +74,7 @@ static RUST_WORKSPACE_PATH: Lazy<PathBuf> = Lazy::new(|| {
 static RUST_WORKSPACE_WASM_PATH: Lazy<PathBuf> = Lazy::new(|| {
     let path = RUST_WORKSPACE_PATH
         .join("target")
-        .join("wasm32-unknown-unknown")
+        .join("wasm32v1-none")
         .join("release");
     assert!(
         path.exists() || RUST_TOOL_WASM_PATH.exists(),
@@ -421,6 +421,7 @@ fn make_global_state_with_genesis() -> (LmdbGlobalState, Digest, TempDir) {
 
     let genesis_config = GenesisConfig::new(
         default_accounts,
+        casper_types::EvmConfig::default(),
         WasmConfig::default(),
         SystemConfig::default(),
         10,

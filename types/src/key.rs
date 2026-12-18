@@ -48,6 +48,10 @@ use crate::{
     contract_messages::{self, MessageAddr, TopicNameHash, TOPIC_NAME_HASH_LENGTH},
     contract_wasm::ContractWasmHash,
     contracts::{ContractHash, ContractPackageHash},
+    evm::{
+        Address as EvmAddress, EvmAddr, Hash as EvmHash, StorageAddr as EvmStorageAddr,
+        ADDRESS_LENGTH as EVM_ADDRESS_LENGTH,
+    },
     package::PackageHash,
     system::{
         auction::{BidAddr, BidAddrTag},
@@ -55,7 +59,7 @@ use crate::{
     },
     uref::{self, URef, URefAddr, UREF_SERIALIZED_LENGTH},
     ByteCodeAddr, DeployHash, Digest, EraId, Tagged, TransferAddr, TransferFromStrError,
-    TRANSFER_ADDR_LENGTH, UREF_ADDR_LENGTH,
+    TRANSFER_ADDR_LENGTH, U256, UREF_ADDR_LENGTH,
 };
 
 const HASH_PREFIX: &str = "hash-";
@@ -80,6 +84,12 @@ const BLOCK_GLOBAL_PROTOCOL_VERSION_PREFIX: &str = "block-protocol-version-";
 const BLOCK_GLOBAL_ADDRESSABLE_ENTITY_PREFIX: &str = "block-addressable-entity-";
 const STATE_PREFIX: &str = "state-";
 const REWARDS_HANDLING_PREFIX: &str = "rewards-handling-";
+const EVM_ACCOUNT_PREFIX: &str = "evm-account-";
+const EVM_BYTE_CODE_PREFIX: &str = "evm-byte-code-";
+const EVM_STORAGE_PREFIX: &str = "evm-storage-";
+const EVM_NONCE_PREFIX: &str = "evm-nonce-";
+const EVM_CODE_HASH_PREFIX: &str = "evm-code-hash-";
+const EVM_STORAGE_FORMATTED_LENGTH: usize = EVM_ADDRESS_LENGTH + KEY_HASH_LENGTH;
 
 /// The number of bytes in a Blake2b hash
 pub const BLAKE2B_DIGEST_LENGTH: usize = 32;
@@ -97,6 +107,7 @@ pub const DICTIONARY_ITEM_KEY_MAX_LENGTH: usize = 128;
 pub const ADDR_LENGTH: usize = 32;
 const PADDING_BYTES: [u8; 32] = [0u8; 32];
 const BLOCK_GLOBAL_PADDING_BYTES: [u8; 31] = [0u8; 31];
+const BLOCK_GLOBAL_KEY_PAYLOAD_LENGTH: usize = PADDING_BYTES.len();
 const KEY_ID_SERIALIZED_LENGTH: usize = 1;
 // u8 used to determine the ID
 const KEY_HASH_SERIALIZED_LENGTH: usize = KEY_ID_SERIALIZED_LENGTH + KEY_HASH_LENGTH;
@@ -167,13 +178,14 @@ pub enum KeyTag {
     EntryPoint = 23,
     State = 24,
     RewardsHandling = 25,
+    Evm = 26,
 }
 
 impl KeyTag {
     /// Returns a random `KeyTag`.
     #[cfg(any(feature = "testing", test))]
     pub fn random(rng: &mut TestRng) -> Self {
-        match rng.gen_range(0..=23) {
+        match rng.gen_range(0..=26) {
             0 => KeyTag::Account,
             1 => KeyTag::Hash,
             2 => KeyTag::URef,
@@ -199,7 +211,9 @@ impl KeyTag {
             22 => KeyTag::BalanceHold,
             23 => KeyTag::EntryPoint,
             24 => KeyTag::State,
-            _ => panic!(),
+            25 => KeyTag::RewardsHandling,
+            26 => KeyTag::Evm,
+            _ => unreachable!(),
         }
     }
 }
@@ -233,6 +247,7 @@ impl Display for KeyTag {
             KeyTag::State => write!(f, "State"),
             KeyTag::EntryPoint => write!(f, "EntryPoint"),
             KeyTag::RewardsHandling => write!(f, "RewardsHandling"),
+            KeyTag::Evm => write!(f, "Evm"),
         }
     }
 }
@@ -284,6 +299,7 @@ impl FromBytes for KeyTag {
             tag if tag == KeyTag::EntryPoint as u8 => KeyTag::EntryPoint,
             tag if tag == KeyTag::State as u8 => KeyTag::State,
             tag if tag == KeyTag::RewardsHandling as u8 => KeyTag::RewardsHandling,
+            tag if tag == KeyTag::Evm as u8 => KeyTag::Evm,
             _ => return Err(Error::Formatting),
         };
         Ok((tag, rem))
@@ -350,6 +366,8 @@ pub enum Key {
     State(EntityAddr),
     /// A `Key` under which we store rewards handling information
     RewardsHandling,
+    /// A `Key` under which EVM account, bytecode, or storage data is stored.
+    Evm(EvmAddr),
 }
 
 #[cfg(feature = "json-schema")]
@@ -424,6 +442,16 @@ pub enum FromStrError {
     EntryPoint(String),
     /// State key parse error.
     State(String),
+    /// EVM account key parse error.
+    EvmAccount(String),
+    /// EVM bytecode key parse error.
+    EvmByteCode(String),
+    /// EVM storage key parse error.
+    EvmStorage(String),
+    /// EVM nonce key parse error.
+    EvmNonce(String),
+    /// EVM code hash key parse error.
+    EvmCodeHash(String),
     RewardsHandling(String),
     /// Unknown prefix.
     UnknownPrefix,
@@ -506,12 +534,33 @@ impl Display for FromStrError {
             }
             FromStrError::UnknownPrefix => write!(f, "unknown prefix for key"),
             FromStrError::State(error) => write!(f, "state-key from string error: {error}",),
+            FromStrError::EvmAccount(error) => {
+                write!(f, "evm-account-key from string error: {error}")
+            }
+            FromStrError::EvmByteCode(error) => {
+                write!(f, "evm-byte-code-key from string error: {error}")
+            }
+            FromStrError::EvmStorage(error) => {
+                write!(f, "evm-storage-key from string error: {error}")
+            }
+            FromStrError::EvmNonce(error) => {
+                write!(f, "evm-nonce-key from string error: {error}")
+            }
+            FromStrError::EvmCodeHash(error) => {
+                write!(f, "evm-code-hash-key from string error: {error}")
+            }
 
             FromStrError::RewardsHandling(error) => {
                 write!(f, "rewards-handling-key from string error: {error}")
             }
         }
     }
+}
+
+fn u256_to_padded_hex(value: U256) -> String {
+    let mut bytes = [0u8; KEY_HASH_LENGTH];
+    value.to_big_endian(&mut bytes);
+    base16::encode_lower(&bytes)
 }
 
 impl Key {
@@ -545,6 +594,7 @@ impl Key {
             Key::EntryPoint(_) => String::from("Key::EntryPoint"),
             Key::State(_) => String::from("Key::State"),
             Key::RewardsHandling => String::from("Key::RewardsHandling"),
+            Key::Evm(_) => String::from("Key::Evm"),
         }
     }
 
@@ -670,6 +720,26 @@ impl Key {
                     "{REWARDS_HANDLING_PREFIX}{}",
                     base16::encode_lower(&PADDING_BYTES)
                 )
+            }
+            Key::Evm(EvmAddr::Account(address)) => {
+                format!("{}{}", EVM_ACCOUNT_PREFIX, address.to_hex_string())
+            }
+            Key::Evm(EvmAddr::ByteCode(hash)) => {
+                format!("{}{}", EVM_BYTE_CODE_PREFIX, hash.to_hex_string())
+            }
+            Key::Evm(EvmAddr::Storage(addr)) => {
+                format!(
+                    "{}{}{}",
+                    EVM_STORAGE_PREFIX,
+                    addr.address().to_hex_string(),
+                    u256_to_padded_hex(addr.slot())
+                )
+            }
+            Key::Evm(EvmAddr::Nonce(address)) => {
+                format!("{}{}", EVM_NONCE_PREFIX, address.to_hex_string())
+            }
+            Key::Evm(EvmAddr::CodeHash(address)) => {
+                format!("{}{}", EVM_CODE_HASH_PREFIX, address.to_hex_string())
             }
         }
     }
@@ -1004,6 +1074,58 @@ impl Key {
             return Ok(Key::RewardsHandling);
         }
 
+        if let Some(hex) = input.strip_prefix(EVM_ACCOUNT_PREFIX) {
+            let bytes = checksummed_hex::decode(hex)
+                .map_err(|error| FromStrError::EvmAccount(error.to_string()))?;
+            let address = <[u8; EVM_ADDRESS_LENGTH]>::try_from(bytes.as_ref())
+                .map_err(|error| FromStrError::EvmAccount(error.to_string()))?;
+            return Ok(Key::Evm(EvmAddr::Account(EvmAddress::new(address))));
+        }
+
+        if let Some(hex) = input.strip_prefix(EVM_BYTE_CODE_PREFIX) {
+            let bytes = checksummed_hex::decode(hex)
+                .map_err(|error| FromStrError::EvmByteCode(error.to_string()))?;
+            let hash = <[u8; KEY_HASH_LENGTH]>::try_from(bytes.as_ref())
+                .map_err(|error| FromStrError::EvmByteCode(error.to_string()))?;
+            return Ok(Key::Evm(EvmAddr::ByteCode(EvmHash::new(hash))));
+        }
+
+        if let Some(hex) = input.strip_prefix(EVM_STORAGE_PREFIX) {
+            let bytes = checksummed_hex::decode(hex)
+                .map_err(|error| FromStrError::EvmStorage(error.to_string()))?;
+            if bytes.len() != EVM_STORAGE_FORMATTED_LENGTH {
+                return Err(FromStrError::EvmStorage(format!(
+                    "expected {} bytes, got {}",
+                    EVM_STORAGE_FORMATTED_LENGTH,
+                    bytes.len()
+                )));
+            }
+            let address = <[u8; EVM_ADDRESS_LENGTH]>::try_from(&bytes[..EVM_ADDRESS_LENGTH])
+                .map_err(|error| FromStrError::EvmStorage(error.to_string()))?;
+            let slot = <[u8; KEY_HASH_LENGTH]>::try_from(&bytes[EVM_ADDRESS_LENGTH..])
+                .map_err(|error| FromStrError::EvmStorage(error.to_string()))?;
+            return Ok(Key::Evm(EvmAddr::Storage(EvmStorageAddr::new(
+                EvmAddress::new(address),
+                U256::from_big_endian(&slot),
+            ))));
+        }
+
+        if let Some(hex) = input.strip_prefix(EVM_NONCE_PREFIX) {
+            let bytes = checksummed_hex::decode(hex)
+                .map_err(|error| FromStrError::EvmNonce(error.to_string()))?;
+            let address = <[u8; EVM_ADDRESS_LENGTH]>::try_from(bytes.as_ref())
+                .map_err(|error| FromStrError::EvmNonce(error.to_string()))?;
+            return Ok(Key::Evm(EvmAddr::Nonce(EvmAddress::new(address))));
+        }
+
+        if let Some(hex) = input.strip_prefix(EVM_CODE_HASH_PREFIX) {
+            let bytes = checksummed_hex::decode(hex)
+                .map_err(|error| FromStrError::EvmCodeHash(error.to_string()))?;
+            let address = <[u8; EVM_ADDRESS_LENGTH]>::try_from(bytes.as_ref())
+                .map_err(|error| FromStrError::EvmCodeHash(error.to_string()))?;
+            return Ok(Key::Evm(EvmAddr::CodeHash(EvmAddress::new(address))));
+        }
+
         Err(FromStrError::UnknownPrefix)
     }
 
@@ -1139,6 +1261,24 @@ impl Key {
     pub fn as_message_topic_name_hash(&self) -> Option<TopicNameHash> {
         if let Self::Message(addr) = self {
             Some(addr.topic_name_hash())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the EVM address if this key stores an EVM account.
+    pub fn as_evm_account(&self) -> Option<&EvmAddress> {
+        if let Self::Evm(EvmAddr::Account(address)) = self {
+            Some(address)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the EVM storage owner and slot if this key stores an EVM storage value.
+    pub fn as_evm_storage(&self) -> Option<&EvmStorageAddr> {
+        if let Self::Evm(EvmAddr::Storage(addr)) = self {
+            Some(addr)
         } else {
             None
         }
@@ -1322,7 +1462,8 @@ impl Key {
             | Key::Dictionary(_)
             | Key::Message(_)
             | Key::BlockGlobal(_)
-            | Key::EntryPoint(_) => true,
+            | Key::EntryPoint(_)
+            | Key::Evm(_) => true,
             _ => false,
         };
         if !ret {
@@ -1479,6 +1620,15 @@ impl Display for Key {
                 "Key::RewardsHandling({})",
                 base16::encode_lower(&PADDING_BYTES),
             ),
+            Key::Evm(EvmAddr::Account(address)) => write!(f, "Key::Evm(Account({}))", address),
+            Key::Evm(EvmAddr::ByteCode(hash)) => write!(f, "Key::Evm(ByteCode({}))", hash),
+            Key::Evm(EvmAddr::Storage(addr)) => {
+                write!(f, "Key::Evm(Storage({}-{}))", addr.address(), addr.slot())
+            }
+            Key::Evm(EvmAddr::Nonce(address)) => write!(f, "Key::Evm(Nonce({}))", address),
+            Key::Evm(EvmAddr::CodeHash(address)) => {
+                write!(f, "Key::Evm(CodeHash({}))", address)
+            }
         }
     }
 }
@@ -1518,6 +1668,7 @@ impl Tagged<KeyTag> for Key {
             Key::EntryPoint(_) => KeyTag::EntryPoint,
             Key::State(_) => KeyTag::State,
             Key::RewardsHandling => KeyTag::RewardsHandling,
+            Key::Evm(_) => KeyTag::Evm,
         }
     }
 }
@@ -1623,11 +1774,7 @@ impl ToBytes for Key {
             Key::NamedKey(named_key_addr) => {
                 KEY_ID_SERIALIZED_LENGTH + named_key_addr.serialized_length()
             }
-            Key::BlockGlobal(addr) => {
-                KEY_ID_SERIALIZED_LENGTH
-                    + addr.serialized_length()
-                    + BLOCK_GLOBAL_PADDING_BYTES.len()
-            }
+            Key::BlockGlobal(_) => KEY_ID_SERIALIZED_LENGTH + BLOCK_GLOBAL_KEY_PAYLOAD_LENGTH,
             Key::BalanceHold(balance_hold_addr) => {
                 KEY_ID_SERIALIZED_LENGTH + balance_hold_addr.serialized_length()
             }
@@ -1636,6 +1783,7 @@ impl ToBytes for Key {
             }
             Key::State(entity_addr) => KEY_ID_SERIALIZED_LENGTH + entity_addr.serialized_length(),
             Key::RewardsHandling => KEY_REWARDS_HANDLING_SERIALIZED_LENGTH,
+            Key::Evm(addr) => KEY_ID_SERIALIZED_LENGTH + addr.serialized_length(),
         }
     }
 
@@ -1671,6 +1819,7 @@ impl ToBytes for Key {
             Key::BalanceHold(balance_hold_addr) => balance_hold_addr.write_bytes(writer),
             Key::EntryPoint(entry_point_addr) => entry_point_addr.write_bytes(writer),
             Key::State(entity_addr) => entity_addr.write_bytes(writer),
+            Key::Evm(addr) => addr.write_bytes(writer),
         }
     }
 }
@@ -1773,8 +1922,9 @@ impl FromBytes for Key {
                 Ok((Key::NamedKey(named_key_addr), rem))
             }
             KeyTag::BlockGlobal => {
-                let (addr, rem) = BlockGlobalAddr::from_bytes(remainder)?;
-                let (_, rem) = <[u8; 31]>::from_bytes(rem)?; // strip padding
+                let (serialized_addr, rem) =
+                    <[u8; BLOCK_GLOBAL_KEY_PAYLOAD_LENGTH]>::from_bytes(remainder)?;
+                let (addr, _) = BlockGlobalAddr::from_bytes(&serialized_addr)?;
                 Ok((Key::BlockGlobal(addr), rem))
             }
             KeyTag::BalanceHold => {
@@ -1792,6 +1942,10 @@ impl FromBytes for Key {
             KeyTag::RewardsHandling => {
                 let (_, rem) = <[u8; 32]>::from_bytes(remainder)?;
                 Ok((Key::RewardsHandling, rem))
+            }
+            KeyTag::Evm => {
+                let (addr, rem) = EvmAddr::from_bytes(remainder)?;
+                Ok((Key::Evm(addr), rem))
             }
         }
     }
@@ -1828,13 +1982,14 @@ fn please_add_to_distribution_impl(key: Key) {
         Key::EntryPoint(_) => unimplemented!(),
         Key::State(_) => unimplemented!(),
         Key::RewardsHandling => unimplemented!(),
+        Key::Evm(_) => unimplemented!(),
     }
 }
 
 #[cfg(any(feature = "testing", test))]
 impl Distribution<Key> for Standard {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Key {
-        match rng.gen_range(0..=24) {
+        match rng.gen_range(0..=26) {
             0 => Key::Account(rng.gen()),
             1 => Key::Hash(rng.gen()),
             2 => Key::URef(rng.gen()),
@@ -1860,6 +2015,8 @@ impl Distribution<Key> for Standard {
             22 => Key::BalanceHold(rng.gen()),
             23 => Key::EntryPoint(rng.gen()),
             24 => Key::State(rng.gen()),
+            25 => Key::RewardsHandling,
+            26 => Key::Evm(rng.gen()),
             _ => unreachable!(),
         }
     }
@@ -1897,6 +2054,7 @@ mod serde_helpers {
         EntryPoint(&'a EntryPointAddr),
         State(&'a EntityAddr),
         RewardsHandling,
+        Evm(&'a EvmAddr),
     }
 
     #[derive(Deserialize)]
@@ -1928,6 +2086,7 @@ mod serde_helpers {
         EntryPoint(EntryPointAddr),
         State(EntityAddr),
         RewardsHandling,
+        Evm(EvmAddr),
     }
 
     impl<'a> From<&'a Key> for BinarySerHelper<'a> {
@@ -1963,6 +2122,7 @@ mod serde_helpers {
                 Key::EntryPoint(entry_point_addr) => BinarySerHelper::EntryPoint(entry_point_addr),
                 Key::State(entity_addr) => BinarySerHelper::State(entity_addr),
                 Key::RewardsHandling => BinarySerHelper::RewardsHandling,
+                Key::Evm(addr) => BinarySerHelper::Evm(addr),
             }
         }
     }
@@ -2002,6 +2162,7 @@ mod serde_helpers {
                 }
                 BinaryDeserHelper::State(entity_addr) => Key::State(entity_addr),
                 BinaryDeserHelper::RewardsHandling => Key::RewardsHandling,
+                BinaryDeserHelper::Evm(addr) => Key::Evm(addr),
             }
         }
     }
@@ -2318,7 +2479,7 @@ mod tests {
             format!(
                 "Key::BlockGlobal({}-{})",
                 BlockGlobalAddr::BlockTime,
-                base16::encode_lower(&BLOCK_GLOBAL_PADDING_BYTES)
+                base16::encode_lower(&[0u8; 31])
             )
         );
         assert_eq!(
@@ -2326,7 +2487,7 @@ mod tests {
             format!(
                 "Key::BlockGlobal({}-{})",
                 BlockGlobalAddr::MessageCount,
-                base16::encode_lower(&BLOCK_GLOBAL_PADDING_BYTES)
+                base16::encode_lower(&[0u8; 31])
             )
         );
     }
@@ -2734,6 +2895,8 @@ mod tests {
         bytesrepr::test_serialization_roundtrip(&MESSAGE_TOPIC_KEY);
         bytesrepr::test_serialization_roundtrip(&MESSAGE_KEY);
         bytesrepr::test_serialization_roundtrip(&NAMED_KEY);
+        bytesrepr::test_serialization_roundtrip(&BLOCK_TIME_KEY);
+        bytesrepr::test_serialization_roundtrip(&BLOCK_MESSAGE_COUNT_KEY);
         bytesrepr::test_serialization_roundtrip(&STATE_KEY);
     }
 

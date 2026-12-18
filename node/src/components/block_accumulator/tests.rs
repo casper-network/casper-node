@@ -16,8 +16,8 @@ use tokio::time;
 
 use casper_types::{
     generate_ed25519_keypair, testing::TestRng, ActivationPoint, BlockV2, ChainNameDigest,
-    Chainspec, ChainspecRawBytes, FinalitySignature, FinalitySignatureV2, ProtocolVersion,
-    PublicKey, SecretKey, Signature, TestBlockBuilder, TransactionConfig, U512,
+    Chainspec, ChainspecRawBytes, EvmConfig, FinalitySignature, FinalitySignatureV2,
+    ProtocolVersion, PublicKey, SecretKey, Signature, TestBlockBuilder, TransactionConfig, U512,
 };
 use reactor::ReactorEvent;
 
@@ -187,10 +187,17 @@ impl Reactor for MockReactor {
         )
         .unwrap();
 
-        let storage = Storage::new(
+        let protocol_version = ProtocolVersion::from_parts(1, 0, 0);
+        let (storage_root, mut storage_block_store) =
+            storage::open_block_store(&storage_withdir, "test").unwrap();
+        storage_block_store
+            .prune_for_hard_reset(chainspec.hard_reset_to_start_of_era(), protocol_version)
+            .unwrap();
+        let mut storage = Storage::new(
             &storage_withdir,
-            None,
-            ProtocolVersion::from_parts(1, 0, 0),
+            storage_root,
+            storage_block_store,
+            protocol_version,
             EraId::default(),
             "test",
             chainspec.transaction_config.max_ttl.into(),
@@ -198,8 +205,10 @@ impl Reactor for MockReactor {
             Some(registry),
             false,
             TransactionConfig::default(),
+            EvmConfig::default(),
         )
         .unwrap();
+        storage.initialize_for_test();
 
         let reactor = MockReactor {
             storage,
@@ -1405,10 +1414,10 @@ fn accumulator_purge() {
         // Change the timestamps to old ones so that all blocks would normally
         // get purged.
         let last_progress = time_before_insertion.saturating_sub(purge_interval * 10);
-        for (_, acceptor) in block_accumulator.block_acceptors.iter_mut() {
+        for acceptor in block_accumulator.block_acceptors.values_mut() {
             acceptor.set_last_progress(last_progress);
         }
-        for (_, timestamps) in block_accumulator.peer_block_timestamps.iter_mut() {
+        for timestamps in block_accumulator.peer_block_timestamps.values_mut() {
             for (_, timestamp) in timestamps.iter_mut() {
                 *timestamp = last_progress;
             }
@@ -1533,10 +1542,10 @@ fn accumulator_purge() {
         // Change the timestamps to old ones so that all blocks would normally
         // get purged.
         let last_progress = time_before_insertion.saturating_sub(purge_interval * 10);
-        for (_, acceptor) in block_accumulator.block_acceptors.iter_mut() {
+        for acceptor in block_accumulator.block_acceptors.values_mut() {
             acceptor.set_last_progress(last_progress);
         }
-        for (_, timestamps) in block_accumulator.peer_block_timestamps.iter_mut() {
+        for timestamps in block_accumulator.peer_block_timestamps.values_mut() {
             for (_, timestamp) in timestamps.iter_mut() {
                 *timestamp = last_progress;
             }

@@ -7,7 +7,6 @@ use std::{
     fmt::Debug,
     ops::Range,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 use tracing::{debug, error, info};
 
@@ -33,13 +32,11 @@ use crate::{
 use casper_binary_port::SpeculativeExecutionResult;
 use casper_execution_engine::engine_state::{ExecutionEngineV1, WasmV1Result};
 use casper_storage::{
-    data_access_layer::{
-        DataAccessLayer, FlushRequest, FlushResult, ProtocolUpgradeRequest, ProtocolUpgradeResult,
-        TransferResult,
-    },
-    global_state::state::{lmdb::LmdbGlobalState, CommitProvider, StateProvider},
+    data_access_layer::{DataAccessLayer, TransferResult},
+    eip2935,
+    global_state::state::lmdb::LmdbGlobalState,
 };
-use casper_types::{BlockHash, Chainspec, Digest, EraId, Gas, Key, ProtocolUpgradeConfig};
+use casper_types::{BlockHash, Chainspec, EraId, Gas, Key};
 
 /// Maximum number of resource intensive tasks that can be run in parallel.
 ///
@@ -48,6 +45,10 @@ const MAX_PARALLEL_INTENSIVE_TASKS: usize = 4;
 /// Semaphore enforcing maximum number of parallel resource intensive tasks.
 static INTENSIVE_TASKS_SEMAPHORE: Lazy<tokio::sync::Semaphore> =
     Lazy::new(|| tokio::sync::Semaphore::new(MAX_PARALLEL_INTENSIVE_TASKS));
+
+fn block_hash_history_range(block_height: u64) -> Range<u64> {
+    block_height.saturating_sub(eip2935::HISTORY_BUFFER_LENGTH)..block_height
+}
 
 /// Asynchronously runs a resource intensive task.
 /// At most `MAX_PARALLEL_INTENSIVE_TASKS` are being run in parallel at any time.
@@ -219,6 +220,45 @@ pub(super) async fn exec_and_check_next<REv>(
         + Send,
 {
     debug!("ContractRuntime: execute_finalized_block_or_requeue");
+
+    if executable_block
+        .transactions
+        .iter()
+        .any(|transaction| transaction.as_evm().is_some())
+    {
+        let block_height = executable_block.height;
+        let block_history_range = block_hash_history_range(block_height);
+        let block_history_start = block_history_range.start;
+        let first_missing_block_header_height = data_access_layer
+            .block_store
+            .first_missing_block_header_height(block_history_range);
+
+        match first_missing_block_header_height {
+            Ok(Some(missing_block_height)) => {
+                info!(
+                    %block_height,
+                    %missing_block_height,
+                    %block_history_start,
+                    "ContractRuntime: not enough block history to execute block containing EVM \
+                    transactions. Abandoning the execution."
+                );
+                effect_builder
+                    .announce_not_executing_block(block_height)
+                    .await;
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return fatal!(
+                    effect_builder,
+                    "failed to check EVM block hash history for block {}: {}",
+                    block_height,
+                    error
+                )
+                .await;
+            }
+        }
+    }
 
     // FIRST determine if we are aware of the last switch block header
     let era_id = executable_block.era_id;
@@ -437,75 +477,6 @@ pub(super) async fn exec_and_check_next<REv>(
     }
 }
 
-pub(super) async fn handle_protocol_upgrade<REv>(
-    effect_builder: EffectBuilder<REv>,
-    data_access_layer: Arc<DataAccessLayer<LmdbGlobalState>>,
-    metrics: Arc<Metrics>,
-    upgrade_config: ProtocolUpgradeConfig,
-    next_block_height: u64,
-    parent_hash: BlockHash,
-    parent_seed: Digest,
-) where
-    REv: From<ContractRuntimeRequest>
-        + From<ContractRuntimeAnnouncement>
-        + From<StorageRequest>
-        + From<MetaBlockAnnouncement>
-        + From<FatalAnnouncement>
-        + Send,
-{
-    debug!(?upgrade_config, "upgrade");
-    let start = Instant::now();
-    let upgrade_request = ProtocolUpgradeRequest::new(upgrade_config);
-
-    let result = run_intensive_task(move || {
-        let result = data_access_layer.protocol_upgrade(upgrade_request);
-        if result.is_success() {
-            info!("committed upgrade");
-            metrics
-                .commit_upgrade
-                .observe(start.elapsed().as_secs_f64());
-            let flush_req = FlushRequest::new();
-            if let FlushResult::Failure(err) = data_access_layer.flush(flush_req) {
-                return Err(format!("{:?}", err));
-            }
-        }
-
-        Ok(result)
-    })
-    .await;
-
-    match result {
-        Err(error_msg) => {
-            // The only way this happens is if there is a problem in the flushing.
-            error!(%error_msg, ":Error in post upgrade flush");
-            fatal!(effect_builder, "{}", error_msg).await;
-        }
-        Ok(result) => match result {
-            ProtocolUpgradeResult::RootNotFound => {
-                let error_msg = "Root not found for protocol upgrade";
-                fatal!(effect_builder, "{}", error_msg).await;
-            }
-            ProtocolUpgradeResult::Failure(err) => {
-                fatal!(effect_builder, "{:?}", err).await;
-            }
-            ProtocolUpgradeResult::Success {
-                post_state_hash, ..
-            } => {
-                let post_upgrade_state = ExecutionPreState::new(
-                    next_block_height,
-                    post_state_hash,
-                    parent_hash,
-                    parent_seed,
-                );
-
-                effect_builder
-                    .update_contract_runtime_state(post_upgrade_state)
-                    .await
-            }
-        },
-    }
-}
-
 fn generate_range_by_index(
     highest_era: u64,
     batch_size: u64,
@@ -597,6 +568,14 @@ pub(crate) fn spec_exec_from_wasm_v1_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_hash_history_ranges_cover_boundary_heights() {
+        assert_eq!(block_hash_history_range(0), 0..0);
+        assert_eq!(block_hash_history_range(1), 0..1);
+        assert_eq!(block_hash_history_range(8_191), 0..8_191);
+        assert_eq!(block_hash_history_range(8_192), 1..8_192);
+    }
 
     #[test]
     fn calculation_is_safe_with_invalid_input() {

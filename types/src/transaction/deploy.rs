@@ -6,6 +6,9 @@ mod deploy_id;
 mod error;
 mod executable_deploy_item;
 
+#[allow(deprecated)]
+pub use deploy_category::DeployCategory;
+
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{
     cmp,
@@ -215,7 +218,7 @@ impl Deploy {
 
         let account = match initiator_addr_and_secret_key.initiator_addr() {
             InitiatorAddr::PublicKey(public_key) => public_key,
-            InitiatorAddr::AccountHash(_) => unreachable!(),
+            InitiatorAddr::AccountHash(_) | InitiatorAddr::Eoa(_) => unreachable!(),
         };
 
         let dependencies = dependencies.into_iter().unique().collect();

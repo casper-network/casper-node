@@ -1,6 +1,7 @@
 mod approvals_hashes;
 mod block_hash_height_and_era;
 mod deploy_metadata_v1;
+mod transaction_header;
 mod transfers;
 
 use std::{
@@ -10,16 +11,12 @@ use std::{
 
 pub use approvals_hashes::{ApprovalsHashes, ApprovalsHashesValidationError};
 pub use block_hash_height_and_era::BlockHashHeightAndEra;
-use casper_types::{
-    execution::ExecutionResult, Approval, Block, BlockHash, BlockHeader, TransactionHash, Transfer,
-};
+use casper_types::{execution::ExecutionResult, Approval, BlockHash, TransactionHash, Transfer};
 
 pub(crate) use approvals_hashes::LegacyApprovalsHashes;
 pub(crate) use deploy_metadata_v1::DeployMetadataV1;
+pub use transaction_header::{EvmTransactionMetadata, TransactionHeader, TransactionMetadata};
 pub(in crate::block_store) use transfers::Transfers;
-
-/// Exeuction results.
-pub type ExecutionResults = HashMap<TransactionHash, ExecutionResult>;
 
 /// Transaction finalized approvals.
 pub struct TransactionFinalizedApprovals {
@@ -34,7 +31,7 @@ pub struct BlockExecutionResults {
     /// Block info.
     pub block_info: BlockHashHeightAndEra,
     /// Execution results.
-    pub exec_results: ExecutionResults,
+    pub exec_results: HashMap<TransactionHash, ExecutionResult>,
 }
 
 /// Block transfers.
@@ -62,18 +59,3 @@ impl StateStoreKey {
         StateStoreKey(key)
     }
 }
-
-/// Block tip anchor.
-pub struct Tip;
-
-/// Latest switch block anchor.
-pub struct LatestSwitchBlock;
-
-/// Block height.
-pub type BlockHeight = u64;
-
-/// Switch block header alias.
-pub type SwitchBlockHeader = BlockHeader;
-
-/// Switch block alias.
-pub type SwitchBlock = Block;

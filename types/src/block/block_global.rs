@@ -13,7 +13,7 @@ use crate::{
 
 use core::{
     convert::TryFrom,
-    fmt::{Debug, Display, Formatter},
+    fmt::{Display, Formatter},
 };
 #[cfg(feature = "datasize")]
 use datasize::DataSize;
@@ -53,7 +53,7 @@ impl BlockGlobalAddrTag {
     /// The length in bytes of a [`BlockGlobalAddrTag`].
     pub const BLOCK_GLOBAL_ADDR_TAG_LENGTH: usize = 1;
 
-    /// Attempts to map `BalanceHoldAddrTag` from a u8.
+    /// Attempts to map a `u8` to a `BlockGlobalAddrTag`.
     pub fn try_from_u8(value: u8) -> Option<Self> {
         // TryFrom requires std, so doing this instead.
         if value == BLOCK_TIME_TAG {
@@ -115,7 +115,9 @@ impl FromBytes for BlockGlobalAddrTag {
 /// Address for singleton values associated to specific block. These are values which are
 /// calculated or set during the execution of a block such as the block timestamp, or the
 /// total count of messages emitted during the execution of the block, and so on.
-#[derive(PartialOrd, Ord, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, PartialOrd, Ord, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize, Default,
+)]
 #[cfg_attr(feature = "datasize", derive(DataSize))]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
 pub enum BlockGlobalAddr {
@@ -131,13 +133,8 @@ pub enum BlockGlobalAddr {
 }
 
 impl BlockGlobalAddr {
-    /// The length in bytes of a [`BlockGlobalAddr`].
+    /// The serialized length of a tag-only [`BlockGlobalAddr`].
     pub const BLOCK_GLOBAL_ADDR_LENGTH: usize = BlockGlobalAddrTag::BLOCK_GLOBAL_ADDR_TAG_LENGTH;
-
-    /// How long is be the serialized value for this instance.
-    pub fn serialized_length(&self) -> usize {
-        Self::BLOCK_GLOBAL_ADDR_LENGTH
-    }
 
     /// Returns the tag of this instance.
     pub fn tag(&self) -> BlockGlobalAddrTag {
@@ -181,7 +178,6 @@ impl BlockGlobalAddr {
             FromStrError::BlockGlobal("failed to parse block global addr tag".to_string())
         })?;
 
-        // if more tags are added, extend the below logic to handle every case.
         match tag {
             BlockGlobalAddrTag::BlockTime => Ok(BlockGlobalAddr::BlockTime),
             BlockGlobalAddrTag::MessageCount => Ok(BlockGlobalAddr::MessageCount),
@@ -194,18 +190,23 @@ impl BlockGlobalAddr {
 impl ToBytes for BlockGlobalAddr {
     fn to_bytes(&self) -> Result<Vec<u8>, bytesrepr::Error> {
         let mut buffer = bytesrepr::allocate_buffer(self)?;
-        buffer.push(self.tag() as u8);
+        self.write_bytes(&mut buffer)?;
         Ok(buffer)
     }
 
     fn serialized_length(&self) -> usize {
-        self.serialized_length()
+        Self::BLOCK_GLOBAL_ADDR_LENGTH
+    }
+
+    fn write_bytes(&self, writer: &mut Vec<u8>) -> Result<(), bytesrepr::Error> {
+        writer.push(self.tag() as u8);
+        Ok(())
     }
 }
 
 impl FromBytes for BlockGlobalAddr {
     fn from_bytes(bytes: &[u8]) -> Result<(Self, &[u8]), bytesrepr::Error> {
-        let (tag, remainder): (u8, &[u8]) = FromBytes::from_bytes(bytes)?;
+        let (tag, remainder) = u8::from_bytes(bytes)?;
         match tag {
             tag if tag == BlockGlobalAddrTag::BlockTime as u8 => {
                 Ok((BlockGlobalAddr::BlockTime, remainder))
@@ -245,19 +246,7 @@ impl TryFrom<Key> for BlockGlobalAddr {
 
 impl Display for BlockGlobalAddr {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        let tag = self.tag();
-        write!(f, "{tag}")
-    }
-}
-
-impl Debug for BlockGlobalAddr {
-    fn fmt(&self, f: &mut Formatter) -> core::fmt::Result {
-        match self {
-            BlockGlobalAddr::BlockTime => write!(f, "BlockTime",),
-            BlockGlobalAddr::MessageCount => write!(f, "MessageCount",),
-            BlockGlobalAddr::ProtocolVersion => write!(f, "ProtocolVersion"),
-            BlockGlobalAddr::AddressableEntity => write!(f, "AddressableEntity"),
-        }
+        write!(f, "{}", self.tag())
     }
 }
 
@@ -276,7 +265,10 @@ impl Distribution<BlockGlobalAddr> for Standard {
 
 #[cfg(test)]
 mod tests {
-    use crate::{block::block_global::BlockGlobalAddr, bytesrepr};
+    use crate::{
+        block::block_global::BlockGlobalAddr,
+        bytesrepr::{self, FromBytes, ToBytes},
+    };
 
     #[test]
     fn serialization_roundtrip() {
@@ -289,6 +281,26 @@ mod tests {
         let addr = BlockGlobalAddr::AddressableEntity;
         bytesrepr::test_serialization_roundtrip(&addr);
     }
+
+    #[test]
+    fn variants_keep_tag_only_serialization() {
+        let variants = [
+            (BlockGlobalAddr::BlockTime, 0),
+            (BlockGlobalAddr::MessageCount, 1),
+            (BlockGlobalAddr::ProtocolVersion, 2),
+            (BlockGlobalAddr::AddressableEntity, 3),
+        ];
+
+        for (addr, tag) in variants {
+            assert_eq!(addr.to_bytes().unwrap(), vec![tag]);
+            assert_eq!(addr.serialized_length(), 1);
+
+            let bytes = [tag, 0xaa, 0xbb];
+            let (decoded, remainder) = BlockGlobalAddr::from_bytes(&bytes).unwrap();
+            assert_eq!(decoded, addr);
+            assert_eq!(remainder, &[0xaa, 0xbb]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,7 +311,7 @@ mod prop_test_gas {
 
     proptest! {
         #[test]
-        fn test_variant_gas(addr in gens::balance_hold_addr_arb()) {
+        fn serialization_roundtrip(addr in gens::block_global_addr_arb()) {
             bytesrepr::test_serialization_roundtrip(&addr);
         }
     }

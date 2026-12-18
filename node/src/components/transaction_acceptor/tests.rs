@@ -8,11 +8,18 @@ use std::{
     time::Duration,
 };
 
+use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+use alloy_eips::Encodable2718;
+use alloy_primitives::{
+    Address as AlloyAddress, Bytes as AlloyBytes, Signature as AlloySignature, TxKind,
+    U256 as AlloyU256,
+};
 use derive_more::From;
 use futures::{
     channel::oneshot::{self, Sender},
     FutureExt,
 };
+use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
 use prometheus::Registry;
 use reactor::ReactorEvent;
 use serde::Serialize;
@@ -34,13 +41,15 @@ use casper_types::{
     contracts::{
         ContractHash, ContractPackage, ContractPackageStatus, ContractVersionKey, NamedKeys,
     },
+    evm,
     global_state::TrieMerkleProof,
     testing::TestRng,
-    Block, BlockV2, CLValue, Chainspec, ChainspecRawBytes, Contract, Deploy, EraId, Groups,
-    HashAddr, InvalidDeploy, InvalidTransaction, InvalidTransactionV1, Key, PackageAddr,
-    PricingHandling, PricingMode, ProtocolVersion, PublicKey, SecretKey, StoredValue,
-    TestBlockBuilder, TimeDiff, Timestamp, Transaction, TransactionArgs, TransactionConfig,
-    TransactionRuntimeParams, TransactionV1, URef, DEFAULT_BASELINE_MOTES_AMOUNT,
+    Block, BlockV2, CLValue, Chainspec, ChainspecRawBytes, Contract, Deploy, EraId, EvmConfig,
+    EvmTransaction, EvmTransactionError, Groups, HashAddr, InitiatorAddr, InvalidDeploy,
+    InvalidTransaction, InvalidTransactionV1, Key, PackageAddr, PricingHandling, PricingMode,
+    ProtocolVersion, PublicKey, SecretKey, StoredValue, TestBlockBuilder, TimeDiff, Timestamp,
+    Transaction, TransactionArgs, TransactionConfig, TransactionRuntimeParams, TransactionV1, URef,
+    DEFAULT_BASELINE_MOTES_AMOUNT,
 };
 
 use super::*;
@@ -69,6 +78,7 @@ use crate::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
+const EVM_TEST_CHAIN_ID: u64 = 1_129_533_695;
 
 /// Top-level event for the reactor.
 #[derive(Debug, From, Serialize)]
@@ -194,6 +204,8 @@ enum TxnType {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum TestScenario {
+    FromPeerEvmStaleNonce,
+    FromPeerEvmFutureNonce,
     FromPeerInvalidTransaction(TxnType),
     FromPeerInvalidTransactionZeroPayment(TxnType),
     FromPeerExpired(TxnType),
@@ -207,6 +219,10 @@ enum TestScenario {
     FromPeerSessionContract(TxnType, ContractScenario),
     FromPeerSessionContractPackage(TxnType, ContractPackageScenario),
     FromClientInvalidTransaction(TxnType),
+    FromClientEvmStaleNonce,
+    FromClientEvmFutureNonce,
+    FromClientEvmNonceTooFarAhead,
+    FromClientEvmMissingIdentityWithCodeHash,
     FromClientInvalidTransactionZeroPayment(TxnType),
     FromClientSlightlyFutureDatedTransaction(TxnType),
     FromClientFutureDatedTransaction(TxnType),
@@ -265,6 +281,8 @@ impl TestScenario {
     fn source(&self, rng: &mut NodeRng) -> Source {
         match self {
             TestScenario::FromPeerInvalidTransaction(_)
+            | TestScenario::FromPeerEvmStaleNonce
+            | TestScenario::FromPeerEvmFutureNonce
             | TestScenario::FromPeerInvalidTransactionZeroPayment(_)
             | TestScenario::FromPeerExpired(_)
             | TestScenario::FromPeerValidTransaction(_)
@@ -281,6 +299,10 @@ impl TestScenario {
             | TestScenario::FromPeerInsufficientBalance(_)
             | TestScenario::FromPeerWithSystemInitiator(_) => Source::Peer(NodeId::random(rng)),
             TestScenario::FromClientInvalidTransaction(_)
+            | TestScenario::FromClientEvmStaleNonce
+            | TestScenario::FromClientEvmFutureNonce
+            | TestScenario::FromClientEvmNonceTooFarAhead
+            | TestScenario::FromClientEvmMissingIdentityWithCodeHash
             | TestScenario::FromClientInvalidTransactionZeroPayment(_)
             | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
             | TestScenario::FromClientFutureDatedTransaction(_)
@@ -324,7 +346,12 @@ impl TestScenario {
         }
     }
 
-    fn transaction(&self, rng: &mut TestRng, admin: &SecretKey) -> Transaction {
+    fn transaction(
+        &self,
+        rng: &mut TestRng,
+        admin: &SecretKey,
+        evm_gas_price: u128,
+    ) -> Transaction {
         let secret_key = SecretKey::random(rng);
         match self {
             TestScenario::FromPeerInvalidTransaction(TxnType::Deploy)
@@ -360,6 +387,14 @@ impl TestScenario {
                     )
                 };
                 Transaction::from(txn)
+            }
+            TestScenario::FromPeerEvmStaleNonce
+            | TestScenario::FromClientEvmStaleNonce
+            | TestScenario::FromPeerEvmFutureNonce
+            | TestScenario::FromClientEvmFutureNonce
+            | TestScenario::FromClientEvmNonceTooFarAhead
+            | TestScenario::FromClientEvmMissingIdentityWithCodeHash => {
+                Transaction::from(signed_evm_legacy_transaction(1, evm_gas_price))
             }
             TestScenario::FromClientInvalidTransactionZeroPayment(TxnType::V1) => {
                 let txn = TransactionV1Builder::new_session(
@@ -938,13 +973,19 @@ impl TestScenario {
                     | TestScenario::FromClientRepeatedValidTransaction(_)
                     | TestScenario::FromClientValidTransaction(_)
                     | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
+                    | TestScenario::FromClientEvmMissingIdentityWithCodeHash
+                    | TestScenario::FromPeerEvmFutureNonce
+                    | TestScenario::FromClientEvmFutureNonce
                     | TestScenario::FromClientSignedByAdmin(..) => true,
             TestScenario::FromPeerInvalidTransaction(_)
+                    | TestScenario::FromPeerEvmStaleNonce
                     | TestScenario::FromPeerInvalidTransactionZeroPayment(_)
                     | TestScenario::FromClientInsufficientBalance(_)
                     | TestScenario::FromPeerInsufficientBalance(_)
                     | TestScenario::FromClientMissingAccount(_)
                     | TestScenario::FromClientInvalidTransaction(_)
+                    | TestScenario::FromClientEvmStaleNonce
+                    | TestScenario::FromClientEvmNonceTooFarAhead
                     | TestScenario::FromClientInvalidTransactionZeroPayment(_)
                     | TestScenario::FromClientFutureDatedTransaction(_)
                     | TestScenario::FromClientAccountWithInsufficientWeight(_)
@@ -1035,6 +1076,44 @@ impl TestScenario {
     fn is_v2_casper_vm(&self) -> bool {
         matches!(self, TestScenario::VmCasperV2ByPackageHash)
     }
+
+    fn is_evm(&self) -> bool {
+        matches!(
+            self,
+            TestScenario::FromPeerEvmStaleNonce
+                | TestScenario::FromClientEvmStaleNonce
+                | TestScenario::FromPeerEvmFutureNonce
+                | TestScenario::FromClientEvmFutureNonce
+                | TestScenario::FromClientEvmNonceTooFarAhead
+                | TestScenario::FromClientEvmMissingIdentityWithCodeHash
+        )
+    }
+}
+
+fn signed_evm_legacy_transaction(nonce: u64, gas_price: u128) -> EvmTransaction {
+    let recipient = evm::Address::new([1; evm::ADDRESS_LENGTH]);
+    let transaction = TxLegacy {
+        chain_id: Some(EVM_TEST_CHAIN_ID),
+        nonce,
+        gas_price,
+        gas_limit: 21_000,
+        to: TxKind::Call(AlloyAddress::from(recipient.value())),
+        value: AlloyU256::ZERO,
+        input: AlloyBytes::new(),
+    };
+    let signing_key =
+        SigningKey::from_slice(&[0x11; 32]).expect("test EVM private key should be valid");
+    let (signature, recovery_id) = signing_key
+        .sign_prehash(transaction.signature_hash().as_ref())
+        .expect("test EVM transaction signing should succeed");
+    let signed = transaction.into_signed(AlloySignature::from((signature, recovery_id)));
+    let envelope = TxEnvelope::from(signed);
+    EvmTransaction::from_signed_rlp(
+        envelope.encoded_2718(),
+        Timestamp::now(),
+        TimeDiff::from_seconds(300),
+    )
+    .expect("test EVM transaction should decode")
 }
 
 fn create_account(account_hash: AccountHash, test_scenario: &TestScenario) -> Account {
@@ -1108,9 +1187,24 @@ impl reactor::Reactor for Reactor {
                     request: query_request,
                     responder,
                 } => {
-                    let query_result = if let Key::Hash(_) | Key::SmartContract(_) =
+                    let query_result = if let Key::Evm(EvmAddr::Account(address)) =
                         query_request.key()
                     {
+                        if matches!(
+                            self.test_scenario,
+                            TestScenario::FromClientEvmMissingIdentityWithCodeHash
+                        ) {
+                            QueryResult::ValueNotFound("missing EVM identity".to_string())
+                        } else {
+                            let main_purse = evm::deterministic_purse(address);
+                            QueryResult::Success {
+                                value: Box::new(StoredValue::CLValue(
+                                    CLValue::from_t(Key::URef(main_purse)).unwrap(),
+                                )),
+                                proofs: vec![],
+                            }
+                        }
+                    } else if let Key::Hash(_) | Key::SmartContract(_) = query_request.key() {
                         match &self.test_scenario {
                             TestScenario::FromPeerCustomPaymentContractPackage(
                                 ContractPackageScenario::MissingPackageAtHash,
@@ -1179,8 +1273,35 @@ impl reactor::Reactor for Reactor {
                                 self.test_scenario
                             ),
                         }
+                    } else if let Key::Evm(EvmAddr::Nonce(_)) = query_request.key() {
+                        // Every EVM scenario submits nonce 1.
+                        let nonce = match self.test_scenario {
+                            TestScenario::FromClientEvmMissingIdentityWithCodeHash => 1u64,
+                            TestScenario::FromPeerEvmStaleNonce
+                            | TestScenario::FromClientEvmStaleNonce => 2u64,
+                            _ => 0u64,
+                        };
+                        QueryResult::Success {
+                            value: Box::new(StoredValue::CLValue(CLValue::from_t(nonce).unwrap())),
+                            proofs: vec![],
+                        }
+                    } else if let Key::Evm(EvmAddr::CodeHash(_)) = query_request.key() {
+                        let code_hash = if matches!(
+                            self.test_scenario,
+                            TestScenario::FromClientEvmMissingIdentityWithCodeHash
+                        ) {
+                            evm::Hash::new([0x11; evm::HASH_LENGTH])
+                        } else {
+                            evm::EMPTY_CODE_HASH
+                        };
+                        QueryResult::Success {
+                            value: Box::new(StoredValue::CLValue(
+                                CLValue::from_t(code_hash).unwrap(),
+                            )),
+                            proofs: vec![],
+                        }
                     } else {
-                        panic!("expect only queries using Key::Package variant");
+                        panic!("unexpected query: {query_request:?}");
                     };
                     responder.respond(query_result).ignore()
                 }
@@ -1391,10 +1512,17 @@ impl reactor::Reactor for Reactor {
         let transaction_acceptor =
             TransactionAcceptor::new(Config::default(), Arc::clone(&chainspec), registry)?;
 
-        let storage = Storage::new(
+        let protocol_version = ProtocolVersion::from_parts(1, 0, 0);
+        let (storage_root, mut storage_block_store) =
+            storage::open_block_store(&storage_with_dir, "test").unwrap();
+        storage_block_store
+            .prune_for_hard_reset(chainspec.hard_reset_to_start_of_era(), protocol_version)
+            .unwrap();
+        let mut storage = Storage::new(
             &storage_with_dir,
-            None,
-            ProtocolVersion::from_parts(1, 0, 0),
+            storage_root,
+            storage_block_store,
+            protocol_version,
             EraId::default(),
             "test",
             chainspec.transaction_config.max_ttl.into(),
@@ -1402,8 +1530,10 @@ impl reactor::Reactor for Reactor {
             Some(registry),
             false,
             TransactionConfig::default(),
+            EvmConfig::default(),
         )
         .unwrap();
+        storage.initialize_for_test();
 
         let reactor = Reactor {
             storage,
@@ -1515,7 +1645,7 @@ fn inject_balance_check_for_peer(
 
 async fn run_transaction_acceptor_without_timeout(
     test_scenario: TestScenario,
-) -> Result<(), super::Error> {
+) -> Result<(), Box<super::Error>> {
     let _ = logging::init();
     let rng = &mut TestRng::new();
 
@@ -1529,6 +1659,19 @@ async fn run_transaction_acceptor_without_timeout(
         }
         test_scenario if test_scenario.is_v2_casper_vm() => {
             chainspec.with_vm_casper_v2(true);
+            chainspec
+        }
+        test_scenario if test_scenario.is_evm() => {
+            chainspec.evm_config.enabled = true;
+            chainspec.evm_config.chain_id = EVM_TEST_CHAIN_ID;
+            // Every EVM scenario submits nonce 1 against a stored nonce of 0 unless stated
+            // otherwise, so a gap of 1 is exactly at the limit.
+            chainspec.evm_config.max_nonce_gap =
+                if matches!(test_scenario, TestScenario::FromClientEvmNonceTooFarAhead) {
+                    0
+                } else {
+                    1
+                };
             chainspec
         }
         _ => chainspec,
@@ -1567,7 +1710,7 @@ async fn run_transaction_acceptor_without_timeout(
     let txn_responder = Responder::without_shutdown(txn_sender);
 
     // Create a transaction specific to the test scenario
-    let txn = test_scenario.transaction(rng, &admin);
+    let txn = test_scenario.transaction(rng, &admin, chainspec.evm_config.base_fee_wei());
     // Mark the source as either a peer or a client depending on the scenario.
     let source = test_scenario.source(rng);
 
@@ -1615,6 +1758,8 @@ async fn run_transaction_acceptor_without_timeout(
             // Check that invalid transactions sent by a client raise the `InvalidTransaction`
             // announcement with the appropriate source.
             TestScenario::FromClientInvalidTransaction(_)
+            | TestScenario::FromClientEvmStaleNonce
+            | TestScenario::FromClientEvmNonceTooFarAhead
             | TestScenario::FromClientInvalidTransactionZeroPayment(_)
             | TestScenario::FromClientFutureDatedTransaction(_)
             | TestScenario::FromClientMissingAccount(_)
@@ -1706,6 +1851,7 @@ async fn run_transaction_acceptor_without_timeout(
             // Check that invalid transactions sent by a peer raise the `InvalidTransaction`
             // announcement with the appropriate source.
             TestScenario::FromPeerInvalidTransaction(_)
+            | TestScenario::FromPeerEvmStaleNonce
             | TestScenario::FromPeerInvalidTransactionZeroPayment(_)
             | TestScenario::FromPeerMissingAccount(_)
             | TestScenario::FromPeerAccountWithInvalidAssociatedKeys(_)
@@ -1726,6 +1872,7 @@ async fn run_transaction_acceptor_without_timeout(
             // `AcceptedNewTransaction` announcement with the appropriate source.
             TestScenario::FromPeerValidTransaction(_)
             | TestScenario::BalanceCheckForDeploySentByPeer
+            | TestScenario::FromPeerEvmFutureNonce
             | TestScenario::FromPeerExpired(_) => {
                 matches!(
                     event,
@@ -1749,6 +1896,8 @@ async fn run_transaction_acceptor_without_timeout(
             // `AcceptedNewTransaction` announcement with the appropriate source.
             TestScenario::FromClientValidTransaction(_)
             | TestScenario::FromClientSlightlyFutureDatedTransaction(_)
+            | TestScenario::FromClientEvmMissingIdentityWithCodeHash
+            | TestScenario::FromClientEvmFutureNonce
             | TestScenario::FromClientSignedByAdmin(_) => {
                 matches!(
                     event,
@@ -1882,9 +2031,10 @@ async fn run_transaction_acceptor_without_timeout(
         }
     }
 
-    txn_receiver.await.unwrap()
+    txn_receiver.await.unwrap().map_err(Box::new)
 }
 
+#[allow(clippy::result_large_err)]
 async fn run_transaction_acceptor(test_scenario: TestScenario) -> Result<(), super::Error> {
     time::timeout(
         TIMEOUT,
@@ -1892,6 +2042,7 @@ async fn run_transaction_acceptor(test_scenario: TestScenario) -> Result<(), sup
     )
     .await
     .unwrap()
+    .map_err(|b_e| *b_e)
 }
 
 #[tokio::test]
@@ -1927,6 +2078,20 @@ async fn should_reject_invalid_transaction_v1_from_peer() {
     assert!(matches!(
         result,
         Err(super::Error::InvalidTransaction(InvalidTransaction::V1(_)))
+    ))
+}
+
+#[tokio::test]
+async fn should_reject_evm_transaction_with_stale_nonce_from_peer() {
+    let result = run_transaction_acceptor(TestScenario::FromPeerEvmStaleNonce).await;
+    assert!(matches!(
+        result,
+        Err(super::Error::InvalidTransaction(InvalidTransaction::Evm(
+            EvmTransactionError::InvalidNonce {
+                expected: 2,
+                actual: 1
+            }
+        )))
     ))
 }
 
@@ -2064,6 +2229,54 @@ async fn should_reject_invalid_transaction_v1_from_client() {
         result,
         Err(super::Error::InvalidTransaction(InvalidTransaction::V1(_)))
     ))
+}
+
+#[tokio::test]
+async fn should_reject_evm_transaction_with_stale_nonce_from_client() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmStaleNonce).await;
+    assert!(matches!(
+        result,
+        Err(super::Error::InvalidTransaction(InvalidTransaction::Evm(
+            EvmTransactionError::InvalidNonce {
+                expected: 2,
+                actual: 1
+            }
+        )))
+    ))
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_with_future_nonce_from_peer() {
+    let result = run_transaction_acceptor(TestScenario::FromPeerEvmFutureNonce).await;
+    assert!(result.is_ok())
+}
+
+#[tokio::test]
+async fn should_accept_evm_transaction_with_future_nonce_from_client() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmFutureNonce).await;
+    assert!(result.is_ok())
+}
+
+#[tokio::test]
+async fn should_reject_evm_transaction_with_nonce_too_far_ahead_from_client() {
+    let result = run_transaction_acceptor(TestScenario::FromClientEvmNonceTooFarAhead).await;
+    assert!(matches!(
+        result,
+        Err(super::Error::InvalidTransaction(InvalidTransaction::Evm(
+            EvmTransactionError::NonceTooFarAhead {
+                current: 0,
+                actual: 1,
+                max_nonce_gap: 0
+            }
+        )))
+    ))
+}
+
+#[tokio::test]
+async fn should_accept_missing_evm_identity_with_split_nonce_and_code_hash() {
+    let result =
+        run_transaction_acceptor(TestScenario::FromClientEvmMissingIdentityWithCodeHash).await;
+    assert!(result.is_ok())
 }
 
 #[tokio::test]
