@@ -69,7 +69,9 @@ impl FakeTransactionAcceptor {
         )
         .unwrap();
         let provenance = match source {
-            Source::PeerGossiped(_) | Source::Peer(_) => TransactionProvenance::Gossiped,
+            Source::PeerGossiped(_) | Source::PeerBatched(_) | Source::Peer(_) => {
+                TransactionProvenance::Gossiped
+            }
             Source::Client | Source::Ourself => TransactionProvenance::Client,
         };
         let event_metadata = Box::new(EventMetadata::new(

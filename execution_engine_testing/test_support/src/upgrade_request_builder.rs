@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use num_rational::Ratio;
 
 use casper_types::{
-    system::auction::DelegationRate, ChainspecRegistry, Digest, EraId, FeeHandling,
-    HoldBalanceHandling, Key, ProtocolUpgradeConfig, ProtocolVersion, RewardsHandling, StoredValue,
+    system::auction::DelegationRate, ChainspecRegistry, Digest, EntityMigrationMode, EraId,
+    EvmConfig, FeeHandling, HoldBalanceHandling, Key, ProtocolUpgradeConfig, ProtocolVersion,
+    RewardsHandling, StoredValue,
 };
 
 /// Builds an `UpgradeConfig`.
@@ -22,6 +23,7 @@ pub struct UpgradeRequestBuilder {
     new_unbonding_delay: Option<u64>,
     global_state_update: BTreeMap<Key, StoredValue>,
     chainspec_registry: ChainspecRegistry,
+    evm_config: EvmConfig,
     fee_handling: FeeHandling,
     validator_minimum_bid_amount: u64,
     maximum_delegation_amount: u64,
@@ -29,6 +31,7 @@ pub struct UpgradeRequestBuilder {
     enable_addressable_entity: bool,
     rewards_handling: RewardsHandling,
     new_minimum_delegation_rate: Option<DelegationRate>,
+    entity_migration_mode: EntityMigrationMode,
 }
 
 impl UpgradeRequestBuilder {
@@ -157,12 +160,27 @@ impl UpgradeRequestBuilder {
         self
     }
 
+    /// Sets the EVM config for the upgraded protocol version.
+    pub fn with_evm_config(mut self, evm_config: EvmConfig) -> Self {
+        self.evm_config = evm_config;
+        self
+    }
+
     /// Sets the minimum delegation rate for validator bids and reservations.
     pub fn with_new_minimum_delegation_rate(
         mut self,
         new_minimum_delegation_rate: DelegationRate,
     ) -> Self {
         self.new_minimum_delegation_rate = Some(new_minimum_delegation_rate);
+        self
+    }
+
+    /// Set the entity migration mode to either on use or at protocol upgrade.
+    pub fn with_entity_migration_mode(
+        mut self,
+        entity_migration_mode: EntityMigrationMode,
+    ) -> Self {
+        self.entity_migration_mode = entity_migration_mode;
         self
     }
 
@@ -182,6 +200,7 @@ impl UpgradeRequestBuilder {
             self.new_unbonding_delay,
             self.global_state_update,
             self.chainspec_registry,
+            self.evm_config,
             self.fee_handling,
             self.validator_minimum_bid_amount,
             self.maximum_delegation_amount,
@@ -189,6 +208,7 @@ impl UpgradeRequestBuilder {
             self.enable_addressable_entity,
             self.rewards_handling,
             self.new_minimum_delegation_rate,
+            self.entity_migration_mode,
         )
     }
 }
@@ -209,13 +229,15 @@ impl Default for UpgradeRequestBuilder {
             new_unbonding_delay: None,
             global_state_update: Default::default(),
             chainspec_registry: ChainspecRegistry::new_with_optional_global_state(&[], None),
+            evm_config: EvmConfig::default(),
             fee_handling: FeeHandling::default(),
             validator_minimum_bid_amount: 2_500_000_000_000u64,
             maximum_delegation_amount: u64::MAX,
             minimum_delegation_amount: 0,
-            enable_addressable_entity: false,
+            enable_addressable_entity: true,
             rewards_handling: RewardsHandling::Standard,
             new_minimum_delegation_rate: None,
+            entity_migration_mode: EntityMigrationMode::OnUse,
         }
     }
 }

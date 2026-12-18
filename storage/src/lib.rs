@@ -5,7 +5,7 @@
     html_favicon_url = "https://raw.githubusercontent.com/casper-network/casper-node/master/images/CasperLabs_Logo_Favicon_RGB_50px.png",
     html_logo_url = "https://raw.githubusercontent.com/casper-network/casper-node/master/images/CasperLabs_Logo_Symbol_RGB.png"
 )]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
 /// Address generator logic.
@@ -14,6 +14,10 @@ pub mod address_generator;
 pub mod block_store;
 /// Data access layer logic.
 pub mod data_access_layer;
+/// EIP-2935 block hash history predeploy support.
+pub mod eip2935;
+/// EIP-4788 beacon roots predeploy support.
+pub mod eip4788;
 /// Global state logic.
 pub mod global_state;
 /// Storage layer logic.

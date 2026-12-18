@@ -15,7 +15,7 @@ casper-engine-test-support = { path = "../../execution_engine_testing/test_suppo
 casper-execution-engine = { path = "../../execution_engine" }
 casper-storage = { path = "../../storage" }
 casper-types = { path = "../../types" }
-clap = "2.33"
+clap = { version = "4.5.21", features = ["cargo"] }
 lmdb-rkv = "0.14"
 rand = "0.8"
 serde = "1"

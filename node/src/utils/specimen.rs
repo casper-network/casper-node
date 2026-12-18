@@ -40,8 +40,8 @@ use crate::{
     },
     protocol::Message,
     types::{
-        transaction::ProposedTransaction, BlockExecutionResultsOrChunk, BlockPayload,
-        FinalizedBlock, InternalEraReport, LegacyDeploy, SyncLeap, TrieOrChunk,
+        transaction::ProposedTransaction, BatchedTransaction, BlockExecutionResultsOrChunk,
+        BlockPayload, FinalizedBlock, InternalEraReport, LegacyDeploy, SyncLeap, TrieOrChunk,
     },
 };
 use casper_storage::block_store::types::ApprovalsHashes;
@@ -842,6 +842,7 @@ impl LargestSpecimen for BlockPayload {
                     cache,
                 )))
             }
+            Transaction::Evm(transaction) => Transaction::Evm(transaction),
         };
 
         let large_txn_hash_with_approvals = (large_txn.hash(), large_txn.approvals());
@@ -1199,6 +1200,9 @@ pub(crate) fn largest_get_request<E: SizeEstimator>(estimator: &E, cache: &mut C
             Tag::BlockExecutionResults => Message::new_get_request::<BlockExecutionResultsOrChunk>(
                 &LargestSpecimen::largest_specimen(estimator, cache),
             ),
+            Tag::BatchedTransaction => Message::new_get_request::<BatchedTransaction>(
+                &LargestSpecimen::largest_specimen(estimator, cache),
+            ),
         }
         .expect("did not expect new_get_request from largest deploy to fail")
     })
@@ -1240,6 +1244,9 @@ pub(crate) fn largest_get_response<E: SizeEstimator>(estimator: &E, cache: &mut 
                     &LargestSpecimen::largest_specimen(estimator, cache),
                 )
             }
+            Tag::BatchedTransaction => Message::new_get_response::<BatchedTransaction>(
+                &LargestSpecimen::largest_specimen(estimator, cache),
+            ),
         }
         .expect("did not expect new_get_response from largest deploy to fail")
     })

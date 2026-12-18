@@ -11,7 +11,7 @@ pub(crate) use gossiped_transaction::{
 };
 #[cfg(test)]
 pub(crate) use meta_transaction::calculate_transaction_lane_for_transaction;
-pub(crate) use meta_transaction::{MetaTransaction, TransactionHeader};
+pub(crate) use meta_transaction::MetaTransaction;
 pub(crate) use proposed_transaction::ProposedTransaction;
 pub(crate) use transaction_footprint::TransactionFootprint;
 #[cfg(test)]

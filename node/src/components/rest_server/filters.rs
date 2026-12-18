@@ -1,12 +1,10 @@
 use futures::FutureExt;
-use http::Response;
-use hyper::Body;
 use tracing::warn;
 use warp::{
     filters::BoxedFilter,
     http::StatusCode,
     reject::Rejection,
-    reply::{self, Reply},
+    reply::{self, Reply, Response},
     Filter,
 };
 
@@ -34,7 +32,7 @@ pub const CHAINSPEC_API_PATH: &str = "chainspec";
 pub(super) fn create_status_filter<REv: ReactorEventT>(
     effect_builder: EffectBuilder<REv>,
     api_version: ProtocolVersion,
-) -> BoxedFilter<(Response<Body>,)> {
+) -> BoxedFilter<(Response,)> {
     warp::get()
         .and(warp::path(STATUS_API_PATH))
         .and_then(move || {
@@ -53,7 +51,7 @@ pub(super) fn create_status_filter<REv: ReactorEventT>(
 
 pub(super) fn create_metrics_filter<REv: ReactorEventT>(
     effect_builder: EffectBuilder<REv>,
-) -> BoxedFilter<(Response<Body>,)> {
+) -> BoxedFilter<(Response,)> {
     warp::get()
         .and(warp::path(METRICS_API_PATH))
         .and_then(move || {
@@ -82,7 +80,7 @@ pub(super) fn create_metrics_filter<REv: ReactorEventT>(
 pub(super) fn create_validator_changes_filter<REv: ReactorEventT>(
     effect_builder: EffectBuilder<REv>,
     api_version: ProtocolVersion,
-) -> BoxedFilter<(Response<Body>,)> {
+) -> BoxedFilter<(Response,)> {
     warp::get()
         .and(warp::path(VALIDATOR_CHANGES_API_PATH))
         .and_then(move || {
@@ -99,7 +97,7 @@ pub(super) fn create_validator_changes_filter<REv: ReactorEventT>(
 pub(super) fn create_chainspec_filter<REv: ReactorEventT>(
     effect_builder: EffectBuilder<REv>,
     api_version: ProtocolVersion,
-) -> BoxedFilter<(Response<Body>,)> {
+) -> BoxedFilter<(Response,)> {
     warp::get()
         .and(warp::path(CHAINSPEC_API_PATH))
         .and_then(move || {

@@ -1,13 +1,14 @@
 mod lmdb_ext;
-mod temp_map;
+mod recent_block_hashes;
 mod versioned_databases;
 
-mod indexed_lmdb_block_store;
 mod lmdb_block_store;
 
 use core::convert::TryFrom;
-pub use indexed_lmdb_block_store::IndexedLmdbBlockStore;
-pub use lmdb_block_store::LmdbBlockStore;
+pub use lmdb_block_store::{
+    EraExecutionGap, ExecutionResultWithTransactionHeader, LmdbBlockStore, SyncLeapLookup,
+    TransactionWithApprovals,
+};
 
 #[cfg(test)]
 use rand::Rng;

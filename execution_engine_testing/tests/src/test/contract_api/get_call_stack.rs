@@ -1,18 +1,23 @@
 use num_traits::One;
 
 use casper_engine_test_support::{
-    ExecuteRequest, ExecuteRequestBuilder, LmdbWasmTestBuilder, DEFAULT_ACCOUNT_ADDR,
-    LOCAL_GENESIS_REQUEST,
+    ExecuteRequest, ExecuteRequestBuilder, LmdbWasmTestBuilder, UpgradeRequestBuilder,
+    DEFAULT_ACCOUNT_ADDR,
 };
-use casper_execution_engine::{engine_state::Error as CoreError, execution::ExecError};
+use casper_execution_engine::{
+    engine_state::{EngineConfigBuilder, Error as CoreError},
+    execution::ExecError,
+};
 use casper_types::{
     account::{Account, AccountHash},
     contracts::{ContractHash, ContractPackageHash},
     runtime_args,
     system::{Caller, CallerInfo},
-    CLValue, EntityAddr, EntryPointType, HashAddr, Key, PackageHash, StoredValue, U512,
+    CLValue, EntityAddr, EntryPointType, HashAddr, HoldBalanceHandling, Key, PackageHash,
+    ProtocolVersion, StoredValue, Timestamp, U512,
 };
 
+use crate::lmdb_fixture;
 use get_call_stack_recursive_subcall::{
     Call, ContractAddress, ARG_CALLS, ARG_CURRENT_DEPTH, METHOD_FORWARDER_CONTRACT_NAME,
     METHOD_FORWARDER_SESSION_NAME,
@@ -305,8 +310,29 @@ impl BuilderExt for LmdbWasmTestBuilder {
 }
 
 fn setup() -> LmdbWasmTestBuilder {
-    let mut builder = LmdbWasmTestBuilder::default();
-    builder.run_genesis(LOCAL_GENESIS_REQUEST.clone());
+    let (mut builder, _, _) = lmdb_fixture::builder_from_global_state_fixture("call_stack_fixture");
+    builder.with_block_time_ae_flag(false);
+    builder.with_block_time(Timestamp::now().into());
+    builder.with_gas_hold_config(HoldBalanceHandling::default(), 1200u64);
+
+    // Upgrade the fixture as a live network would before accepting new installs; the upgrade
+    // registers the system messaging topics that contract installs emit to.
+    let new_version = ProtocolVersion::from_parts(
+        builder.engine_config().protocol_version().value().major + 1,
+        builder.engine_config().protocol_version().value().minor,
+        builder.engine_config().protocol_version().value().patch,
+    );
+    let mut upgrade_request = UpgradeRequestBuilder::new()
+        .with_current_protocol_version(builder.engine_config().protocol_version())
+        .with_new_protocol_version(new_version)
+        .with_enable_addressable_entity(false)
+        .build();
+    builder
+        .upgrade(&mut upgrade_request)
+        .expect_upgrade_success()
+        .commit();
+    builder.with_engine_config(EngineConfigBuilder::new().with_enable_entity(false).build());
+
     store_contract(&mut builder, CONTRACT_RECURSIVE_SUBCALL);
     builder
 }
@@ -1126,7 +1152,7 @@ mod session {
 
             let effects = builder.get_effects().last().unwrap().clone();
 
-            let key = if builder.chainspec().core_config.enable_addressable_entity {
+            let key = if builder.get_enable_addressable_entity_from_block_global() {
                 Key::SmartContract(current_contract_package_hash)
             } else {
                 Key::Hash(current_contract_package_hash)

@@ -1,11 +1,11 @@
 use crate::types::MetaTransaction;
-#[cfg(test)]
-use casper_types::{testing::TestRng, U512};
 use casper_types::{
-    Approval, Chainspec, Digest, Gas, InvalidTransaction, InvalidTransactionV1, TimeDiff,
+    evm, Approval, Chainspec, Digest, Gas, InvalidTransaction, InvalidTransactionV1, TimeDiff,
     Timestamp, Transaction, TransactionHash, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID,
     MINT_LANE_ID,
 };
+#[cfg(test)]
+use casper_types::{testing::TestRng, U512};
 use datasize::DataSize;
 #[cfg(test)]
 use rand::Rng;
@@ -17,23 +17,26 @@ use std::collections::BTreeSet;
 /// The block footprint of a transaction.
 pub(crate) struct TransactionFootprint {
     /// The identifying hash.
-    pub(crate) transaction_hash: TransactionHash,
+    transaction_hash: TransactionHash,
     /// Transaction payload hash.
-    pub(crate) payload_hash: Digest,
+    payload_hash: Digest,
     /// The estimated gas consumption.
-    pub(crate) gas_limit: Gas,
+    gas_limit: Gas,
     /// The gas tolerance.
-    pub(crate) gas_price_tolerance: u8,
+    gas_price_tolerance: u8,
     /// The bytesrepr serialized length.
-    pub(crate) size_estimate: usize,
+    size_estimate: usize,
     /// The transaction lane_id.
-    pub(crate) lane_id: u8,
+    lane_id: u8,
     /// Timestamp of the transaction.
-    pub(crate) timestamp: Timestamp,
+    timestamp: Timestamp,
     /// Time to live for the transaction.
-    pub(crate) ttl: TimeDiff,
+    ttl: TimeDiff,
     /// The approvals.
-    pub(crate) approvals: BTreeSet<Approval>,
+    approvals: BTreeSet<Approval>,
+    /// The sender and nonce of an EVM transaction, used to keep a sender's transactions in
+    /// nonce order when assembling a proposal.
+    evm_sender_nonce: Option<(evm::Address, u64)>,
 }
 
 impl TransactionFootprint {
@@ -56,22 +59,26 @@ impl TransactionFootprint {
         let gas_price_tolerance = transaction.gas_price_tolerance()?;
         let gas_limit = transaction.gas_limit(chainspec)?;
         let lane_id = transaction.transaction_lane();
-        if !chainspec
-            .transaction_config
-            .transaction_v1_config
-            .is_supported(lane_id)
-        {
+        if !chainspec.is_supported(lane_id) {
             return Err(InvalidTransaction::V1(
                 InvalidTransactionV1::InvalidTransactionLane(lane_id),
             ));
         }
-
+        // A transaction fetched while validating a proposed block may not have passed through the
+        // transaction acceptor. EVM chainspec compliance does not depend on the validation time,
+        // so enforce it here before the transaction can enter a block or the transaction buffer.
+        if matches!(transaction, MetaTransaction::Evm(_)) {
+            transaction.is_config_compliant(chainspec, TimeDiff::ZERO, transaction.timestamp())?;
+        }
         let transaction_hash = transaction.hash();
         let size_estimate = transaction.size_estimate();
         let payload_hash = transaction.payload_hash();
         let timestamp = transaction.timestamp();
         let ttl = transaction.ttl();
         let approvals = transaction.approvals();
+        let evm_sender_nonce = transaction
+            .as_evm()
+            .map(|evm_transaction| (evm_transaction.from(), evm_transaction.nonce()));
         Ok(TransactionFootprint {
             transaction_hash,
             payload_hash,
@@ -82,6 +89,7 @@ impl TransactionFootprint {
             timestamp,
             ttl,
             approvals,
+            evm_sender_nonce,
         })
     }
 
@@ -89,6 +97,51 @@ impl TransactionFootprint {
     pub(crate) fn with_approvals(mut self, approvals: BTreeSet<Approval>) -> Self {
         self.approvals = approvals;
         self
+    }
+
+    /// The identifying hash.
+    pub(crate) fn transaction_hash(&self) -> TransactionHash {
+        self.transaction_hash
+    }
+
+    /// Transaction payload hash.
+    pub(crate) fn payload_hash(&self) -> &Digest {
+        &self.payload_hash
+    }
+
+    /// The estimated gas consumption.
+    pub(crate) fn gas_limit(&self) -> Gas {
+        self.gas_limit
+    }
+
+    /// The bytesrepr serialized length.
+    pub(crate) fn size_estimate(&self) -> usize {
+        self.size_estimate
+    }
+
+    /// The transaction lane_id.
+    pub(crate) fn lane_id(&self) -> u8 {
+        self.lane_id
+    }
+
+    /// Timestamp of the transaction.
+    pub(crate) fn timestamp(&self) -> Timestamp {
+        self.timestamp
+    }
+
+    /// Time to live for the transaction.
+    pub(crate) fn ttl(&self) -> TimeDiff {
+        self.ttl
+    }
+
+    /// The approvals.
+    pub(crate) fn approvals(&self) -> &BTreeSet<Approval> {
+        &self.approvals
+    }
+
+    /// The sender and nonce, if this is an EVM transaction.
+    pub(crate) fn evm_sender_nonce(&self) -> Option<(evm::Address, u64)> {
+        self.evm_sender_nonce
     }
 
     /// The approval count, if known.
@@ -135,6 +188,16 @@ impl TransactionFootprint {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_gas_limit(&mut self, gas_limit: Gas) {
+        self.gas_limit = gas_limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_size_estimate(&mut self, size_estimate: usize) {
+        self.size_estimate = size_estimate;
+    }
+
+    #[cfg(test)]
     pub fn random_of_lane(lane_id: u8, rng: &mut TestRng) -> Self {
         let transaction_hash = TransactionHash::random(rng);
         let payload_hash = Digest::random(rng);
@@ -155,6 +218,20 @@ impl TransactionFootprint {
             timestamp,
             ttl,
             approvals,
+            evm_sender_nonce: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn random_evm(
+        lane_id: u8,
+        sender: evm::Address,
+        nonce: u64,
+        rng: &mut TestRng,
+    ) -> Self {
+        let mut footprint = Self::random_of_lane(lane_id, rng);
+        footprint.gas_price_tolerance = u8::MAX;
+        footprint.evm_sender_nonce = Some((sender, nonce));
+        footprint
     }
 }

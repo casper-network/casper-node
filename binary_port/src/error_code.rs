@@ -1,6 +1,6 @@
 use core::{convert::TryFrom, fmt};
 
-use casper_types::{InvalidDeploy, InvalidTransaction, InvalidTransactionV1};
+use casper_types::{EvmTransactionError, InvalidDeploy, InvalidTransaction, InvalidTransactionV1};
 
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
@@ -378,6 +378,42 @@ pub enum ErrorCode {
         "the Transaction::Deploy contains a runtime argument name that is used more than once"
     )]
     InvalidDeployDuplicateArg = 120,
+    /// EVM address transfer target is disabled for this deploy.
+    #[error("EVM address transfer target is disabled for this deploy")]
+    DeployEvmAddressTransferDisabled = 121,
+    /// EVM transaction nonce does not match the account nonce.
+    #[error("the EVM transaction nonce does not match the account nonce")]
+    InvalidTransactionEvmInvalidNonce = 122,
+    /// EOA initiators are not valid for V1 transactions.
+    #[error("invalid initiator address for Transaction::V1")]
+    InvalidTransactionInvalidInitiatorAddr = 123,
+    /// EVM transaction has a positive effective priority fee per gas.
+    #[error("the EVM transaction effective priority fee per gas is unsupported")]
+    InvalidTransactionEvmPositiveEffectivePriorityFeePerGas = 124,
+    /// EVM transaction maximum priority fee per gas exceeds its maximum total fee per gas.
+    #[error("the EVM transaction maximum priority fee per gas exceeds its maximum fee per gas")]
+    InvalidTransactionEvmMaxPriorityFeePerGasExceedsMaxFeePerGas = 125,
+    /// EVM transaction gas limit is lower than its intrinsic gas.
+    #[error("the EVM transaction intrinsic gas exceeds its gas limit")]
+    InvalidTransactionEvmIntrinsicGasExceedsGasLimit = 126,
+    /// EVM gas limit exceeds the protocol transaction gas limit.
+    #[error("EVM gas limit exceeds the protocol transaction gas limit")]
+    InvalidTransactionEvmGasLimitExceedsTransactionGasLimit = 127,
+    /// The response envelope exceeds the configured binary message size limit.
+    #[error("response exceeds the binary message size limit")]
+    ResponseTooLarge = 128,
+    /// EVM transaction nonce is further ahead of the account nonce than the chainspec allows.
+    #[error("the EVM transaction nonce is too far ahead of the account nonce")]
+    InvalidTransactionEvmNonceTooFarAhead = 129,
+    /// EVM transaction gas price is below the configured base fee.
+    #[error("the EVM transaction gas price is below the base fee")]
+    InvalidTransactionEvmGasPriceBelowBaseFee = 130,
+    /// EVM transaction does not include a chain ID.
+    #[error("the EVM transaction is missing a chain ID")]
+    InvalidTransactionEvmMissingChainId = 131,
+    /// EVM transaction value cannot be represented in whole motes.
+    #[error("the EVM transaction value must be a whole number of motes")]
+    InvalidTransactionEvmValueNotRepresentable = 132,
 }
 
 impl TryFrom<u16> for ErrorCode {
@@ -405,6 +441,36 @@ impl From<InvalidTransaction> for ErrorCode {
         match value {
             InvalidTransaction::Deploy(invalid_deploy) => ErrorCode::from(invalid_deploy),
             InvalidTransaction::V1(invalid_transaction) => ErrorCode::from(invalid_transaction),
+            InvalidTransaction::Evm(EvmTransactionError::InvalidNonce { .. }) => {
+                ErrorCode::InvalidTransactionEvmInvalidNonce
+            }
+            InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead { .. }) => {
+                ErrorCode::InvalidTransactionEvmNonceTooFarAhead
+            }
+            InvalidTransaction::Evm(EvmTransactionError::GasPriceBelowBaseFee { .. }) => {
+                ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+            }
+            InvalidTransaction::Evm(EvmTransactionError::MissingChainId) => {
+                ErrorCode::InvalidTransactionEvmMissingChainId
+            }
+            InvalidTransaction::Evm(EvmTransactionError::ValueNotRepresentable { .. }) => {
+                ErrorCode::InvalidTransactionEvmValueNotRepresentable
+            }
+            InvalidTransaction::Evm(EvmTransactionError::PositiveEffectivePriorityFeePerGas {
+                ..
+            }) => ErrorCode::InvalidTransactionEvmPositiveEffectivePriorityFeePerGas,
+            InvalidTransaction::Evm(
+                EvmTransactionError::MaxPriorityFeePerGasExceedsMaxFeePerGas { .. },
+            ) => ErrorCode::InvalidTransactionEvmMaxPriorityFeePerGasExceedsMaxFeePerGas,
+            InvalidTransaction::Evm(EvmTransactionError::GasLimitExceedsTransactionGasLimit {
+                ..
+            }) => ErrorCode::InvalidTransactionEvmGasLimitExceedsTransactionGasLimit,
+            InvalidTransaction::Evm(EvmTransactionError::IntrinsicGasExceedsGasLimit {
+                ..
+            }) => ErrorCode::InvalidTransactionEvmIntrinsicGasExceedsGasLimit,
+            InvalidTransaction::Evm(EvmTransactionError::MissingTransactionLane) => {
+                ErrorCode::InvalidTransactionNoLaneMatches
+            }
             _ => ErrorCode::InvalidTransactionOrDeployUnspecified,
         }
     }
@@ -482,6 +548,9 @@ impl From<InvalidTransactionV1> for ErrorCode {
             }
             InvalidTransactionV1::InvalidBodyHash => ErrorCode::InvalidTransactionBodyHash,
             InvalidTransactionV1::InvalidTransactionHash => ErrorCode::InvalidTransactionHash,
+            InvalidTransactionV1::InvalidInitiatorAddr => {
+                ErrorCode::InvalidTransactionInvalidInitiatorAddr
+            }
             InvalidTransactionV1::EmptyApprovals => ErrorCode::InvalidTransactionEmptyApprovals,
             InvalidTransactionV1::InvalidApproval { .. } => {
                 ErrorCode::InvalidTransactionInvalidApproval
@@ -593,8 +662,74 @@ mod tests {
     use std::convert::TryFrom;
 
     use crate::ErrorCode;
-    use casper_types::{InvalidDeploy, InvalidTransactionV1};
+    use casper_types::{
+        EvmTransactionError, InvalidDeploy, InvalidTransaction, InvalidTransactionV1,
+    };
     use strum::IntoEnumIterator;
+
+    #[test]
+    fn evm_missing_chain_id_has_specific_error_code() {
+        assert_eq!(
+            ErrorCode::from(InvalidTransaction::Evm(EvmTransactionError::MissingChainId)),
+            ErrorCode::InvalidTransactionEvmMissingChainId
+        );
+        assert_eq!(
+            ErrorCode::try_from(131u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmMissingChainId
+        );
+    }
+
+    #[test]
+    fn evm_value_not_representable_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::ValueNotRepresentable {
+            value: 1_000u64.into(),
+            wei_per_mote: 1_000_000_000,
+        });
+        assert_eq!(ErrorCode::from(error) as u16, 132);
+        assert_eq!(
+            ErrorCode::try_from(132u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmValueNotRepresentable
+        );
+    }
+
+    #[test]
+    fn evm_gas_price_below_base_fee_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::GasPriceBelowBaseFee {
+            gas_price: 100,
+            base_fee: 5_000,
+        });
+        assert_eq!(
+            ErrorCode::from(error),
+            ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+        );
+        assert_eq!(
+            ErrorCode::try_from(130u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmGasPriceBelowBaseFee
+        );
+    }
+
+    #[test]
+    fn osaka_transaction_cap_error_code_is_appended() {
+        let error =
+            InvalidTransaction::Evm(EvmTransactionError::GasLimitExceedsTransactionGasLimit {
+                gas_limit: 16_777_217,
+                transaction_gas_limit: 16_777_216,
+            });
+        assert_eq!(ErrorCode::from(error) as u16, 127);
+        assert_eq!(
+            ErrorCode::try_from(127u16).unwrap(),
+            ErrorCode::InvalidTransactionEvmGasLimitExceedsTransactionGasLimit
+        );
+    }
+
+    #[test]
+    fn response_too_large_error_code_is_appended() {
+        assert_eq!(ErrorCode::ResponseTooLarge as u16, 128);
+        assert_eq!(
+            ErrorCode::try_from(128u16).unwrap(),
+            ErrorCode::ResponseTooLarge
+        );
+    }
 
     #[test]
     fn verify_all_invalid_transaction_v1_errors_have_error_codes() {
@@ -628,6 +763,96 @@ mod tests {
                 "Seems like InvalidDeploy {error} has no corresponding error code"
             )
         }
+    }
+
+    #[test]
+    fn evm_invalid_nonce_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::InvalidNonce {
+            expected: 0,
+            actual: 1,
+        });
+
+        assert_eq!(
+            ErrorCode::from(error),
+            ErrorCode::InvalidTransactionEvmInvalidNonce
+        );
+    }
+
+    #[test]
+    fn evm_nonce_too_far_ahead_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::NonceTooFarAhead {
+            current: 0,
+            actual: 17,
+            max_nonce_gap: 16,
+        });
+        let code = ErrorCode::from(error);
+
+        assert_eq!(code, ErrorCode::InvalidTransactionEvmNonceTooFarAhead);
+        assert_eq!(code as u16, 129);
+    }
+
+    #[test]
+    fn evm_positive_effective_priority_fee_has_specific_error_code() {
+        let error =
+            InvalidTransaction::Evm(EvmTransactionError::PositiveEffectivePriorityFeePerGas {
+                priority_fee_per_gas: 1,
+            });
+        let code = ErrorCode::from(error);
+
+        assert_eq!(
+            code,
+            ErrorCode::InvalidTransactionEvmPositiveEffectivePriorityFeePerGas
+        );
+        assert_eq!(code as u16, 124);
+    }
+
+    #[test]
+    fn evm_priority_cap_above_max_fee_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(
+            EvmTransactionError::MaxPriorityFeePerGasExceedsMaxFeePerGas {
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 1,
+            },
+        );
+        let code = ErrorCode::from(error);
+
+        assert_eq!(
+            code,
+            ErrorCode::InvalidTransactionEvmMaxPriorityFeePerGasExceedsMaxFeePerGas
+        );
+        assert_eq!(code as u16, 125);
+    }
+
+    #[test]
+    fn evm_intrinsic_gas_above_gas_limit_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::IntrinsicGasExceedsGasLimit {
+            intrinsic_gas: 25_300,
+            gas_limit: 21_000,
+        });
+        let code = ErrorCode::from(error);
+
+        assert_eq!(
+            code,
+            ErrorCode::InvalidTransactionEvmIntrinsicGasExceedsGasLimit
+        );
+        assert_eq!(code as u16, 126);
+    }
+
+    #[test]
+    fn evm_missing_lane_has_specific_error_code() {
+        let error = InvalidTransaction::Evm(EvmTransactionError::MissingTransactionLane);
+        assert_eq!(
+            ErrorCode::from(error),
+            ErrorCode::InvalidTransactionNoLaneMatches
+        );
+    }
+
+    #[test]
+    fn invalid_v1_eoa_initiator_has_specific_error_code() {
+        let code = ErrorCode::from(InvalidTransactionV1::InvalidInitiatorAddr);
+
+        assert_eq!(code, ErrorCode::InvalidTransactionInvalidInitiatorAddr);
+        assert_eq!(code as u16, 123);
     }
 
     #[test]

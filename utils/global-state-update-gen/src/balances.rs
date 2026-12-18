@@ -12,13 +12,37 @@ use crate::{
     utils::{hash_from_str, protocol_version_from_matches},
 };
 
-pub(crate) fn generate_balances_update(matches: &ArgMatches<'_>) {
-    let data_dir = matches.value_of("data_dir").unwrap_or(".");
-    let state_hash = hash_from_str(matches.value_of("hash").unwrap());
+pub(crate) fn generate_balances_update(matches: &ArgMatches) {
+    let data_dir = matches
+        .get_one::<String>("data_dir")
+        .map(String::as_str)
+        .unwrap_or(".");
+    let state_hash = hash_from_str(
+        matches
+            .get_one::<String>("hash")
+            .map(String::as_str)
+            .unwrap(),
+    );
 
-    let from_account = AccountHash::from_formatted_str(matches.value_of("from").unwrap()).unwrap();
-    let to_account = AccountHash::from_formatted_str(matches.value_of("to").unwrap()).unwrap();
-    let amount = U512::from_str_radix(matches.value_of("amount").unwrap(), 10).unwrap();
+    let from_account = AccountHash::from_formatted_str(
+        matches
+            .get_one::<String>("from")
+            .map(String::as_str)
+            .unwrap(),
+    )
+    .unwrap();
+    let to_account = AccountHash::from_formatted_str(
+        matches.get_one::<String>("to").map(String::as_str).unwrap(),
+    )
+    .unwrap();
+    let amount = U512::from_str_radix(
+        matches
+            .get_one::<String>("amount")
+            .map(String::as_str)
+            .unwrap(),
+        10,
+    )
+    .unwrap();
 
     let protocol_version = protocol_version_from_matches(matches);
 

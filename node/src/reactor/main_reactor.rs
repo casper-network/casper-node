@@ -6,6 +6,7 @@ mod error;
 mod event;
 mod fetchers;
 mod memory_metrics;
+mod protocol_upgrade;
 mod utils;
 
 mod catch_up;
@@ -15,7 +16,6 @@ mod reactor_state;
 #[cfg(test)]
 pub(crate) mod tests;
 mod upgrade_shutdown;
-mod upgrading_instruction;
 mod validate;
 
 use std::{collections::BTreeMap, convert::TryInto, sync::Arc, time::Instant};
@@ -43,12 +43,13 @@ use crate::{
         contract_runtime::ContractRuntime,
         diagnostics_port::DiagnosticsPort,
         event_stream_server::{self, EventStreamServer},
+        evm_transaction_batcher::{self, EvmTransactionBatcher},
         gossiper::{self, GossipItem, Gossiper},
         metrics::Metrics,
         network::{self, GossipedAddress, Identity as NetworkIdentity, Network},
         rest_server::RestServer,
         shutdown_trigger::{self, CompletedBlockInfo, ShutdownTrigger},
-        storage::Storage,
+        storage::{self, Storage},
         sync_leaper::SyncLeaper,
         transaction_acceptor::{self, TransactionAcceptor},
         transaction_buffer::{self, TransactionBuffer},
@@ -58,7 +59,7 @@ use crate::{
     effect::{
         announcements::{
             BlockAccumulatorAnnouncement, ConsensusAnnouncement, ContractRuntimeAnnouncement,
-            ControlAnnouncement, FetchedNewBlockAnnouncement,
+            ControlAnnouncement, EvmTransactionBatcherAnnouncement, FetchedNewBlockAnnouncement,
             FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement, MetaBlockAnnouncement,
             NonExecutableBlockAnnouncement, PeerBehaviorAnnouncement,
             TransactionAcceptorAnnouncement, TransactionBufferAnnouncement,
@@ -77,12 +78,17 @@ use crate::{
     reactor::{
         self,
         event_queue_metrics::EventQueueMetrics,
-        main_reactor::{fetchers::Fetchers, upgrade_shutdown::SignatureGossipTracker},
+        main_reactor::{
+            fetchers::Fetchers,
+            protocol_upgrade::{commit_upgrade_if_needed, PendingImmediateSwitchBlock},
+            upgrade_shutdown::SignatureGossipTracker,
+        },
         EventQueueHandle, QueueKind,
     },
     types::{
-        ForwardMetaBlock, GossipedTransaction, MetaBlock, MetaBlockState, SyncHandling,
-        TransactionProvenance, TrieOrChunk, ValidatorMatrix,
+        EvmTransactionBatchId, ForwardMetaBlock, GossipedTransaction, GossipedTransactionId,
+        MetaBlock, MetaBlockState, SyncHandling, TransactionProvenance, TrieOrChunk,
+        ValidatorMatrix,
     },
     utils::{Source, WithDir},
     NodeRng,
@@ -160,11 +166,14 @@ pub(crate) struct MainReactor {
     // transaction handling
     transaction_acceptor: TransactionAcceptor,
     transaction_buffer: TransactionBuffer,
+    evm_transaction_batcher: EvmTransactionBatcher,
 
     // gossiping components
     address_gossiper: Gossiper<{ GossipedAddress::ID_IS_COMPLETE_ITEM }, GossipedAddress>,
     transaction_gossiper:
         Gossiper<{ GossipedTransaction::ID_IS_COMPLETE_ITEM }, GossipedTransaction>,
+    evm_transaction_batch_gossiper:
+        Gossiper<{ EvmTransactionBatchId::ID_IS_COMPLETE_ITEM }, EvmTransactionBatchId>,
     block_gossiper: Gossiper<{ BlockV2::ID_IS_COMPLETE_ITEM }, BlockV2>,
     finality_signature_gossiper:
         Gossiper<{ FinalitySignatureV2::ID_IS_COMPLETE_ITEM }, FinalitySignatureV2>,
@@ -207,6 +216,18 @@ pub(crate) struct MainReactor {
     prevent_validator_shutdown: bool,
 
     force_catchup: bool,
+
+    /// Set when a protocol upgrade has been committed against global state but its immediate
+    /// switch block hasn't yet been produced, signed, and gossiped -- deferred until the node
+    /// can actually reach peers (see `MainReactor::maybe_finish_pending_upgrade`).
+    pending_immediate_switch_block: Option<PendingImmediateSwitchBlock>,
+
+    /// Set to the current time when the immediate switch block for a protocol upgrade is
+    /// enqueued for execution, and cleared once the upgrade is observed to be complete (i.e.
+    /// `should_commit_upgrade` becomes false again, meaning the local tip has advanced past the
+    /// switch block). If it takes longer than `upgrade_timeout` for that to happen, the reactor
+    /// bails out fatally rather than waiting forever.
+    upgrade_started_at: Option<Timestamp>,
 }
 
 impl reactor::Reactor for MainReactor {
@@ -329,7 +350,7 @@ impl reactor::Reactor for MainReactor {
                 self.upgrade_watcher
                     .handle_event(effect_builder, rng, req.into()),
             ),
-            MainEvent::UpgradeWatcherAnnouncement(UpgradeWatcherAnnouncement(
+            MainEvent::UpgradeWatcherAnnouncement(UpgradeWatcherAnnouncement::NextUpgrade(
                 maybe_next_upgrade,
             )) => {
                 // register activation point of upgrade w/ block accumulator
@@ -347,6 +368,16 @@ impl reactor::Reactor for MainReactor {
                     ),
                 )
             }
+            MainEvent::UpgradeWatcherAnnouncement(UpgradeWatcherAnnouncement::StagedProtocol(
+                protocol_version,
+            )) => reactor::wrap_effects(
+                MainEvent::EventStreamServer,
+                self.event_stream_server.handle_event(
+                    effect_builder,
+                    rng,
+                    event_stream_server::Event::StagedProtocol(protocol_version),
+                ),
+            ),
             MainEvent::RestServer(event) => reactor::wrap_effects(
                 MainEvent::RestServer,
                 self.rest_server.handle_event(effect_builder, rng, event),
@@ -735,14 +766,21 @@ impl reactor::Reactor for MainReactor {
             ),
             MainEvent::AcceptTransactionRequest(AcceptTransactionRequest {
                 transaction,
+                source,
                 responder,
             }) => {
-                let source = Source::Client;
+                // Transactions received as part of a peer's EVM transaction batch were gossiped,
+                // not submitted by a client.
+                let provenance = if matches!(source, Source::PeerBatched(_)) {
+                    TransactionProvenance::Gossiped
+                } else {
+                    TransactionProvenance::Client
+                };
                 let event = transaction_acceptor::Event::Accept {
                     transaction,
                     source,
                     maybe_responder: Some(responder),
-                    provenance: TransactionProvenance::Client,
+                    provenance,
                     maybe_block_hash: None,
                 };
                 reactor::wrap_effects(
@@ -778,20 +816,39 @@ impl reactor::Reactor for MainReactor {
                             ),
                         ));
                     }
-                    Source::Client | Source::PeerGossiped(_) => {
-                        let accepted_transaction =
-                            GossipedTransaction::new((*transaction).clone(), block_hash);
-
+                    Source::Client | Source::PeerGossiped(_) | Source::PeerBatched(_) => {
                         // we must attempt to gossip onwards
-                        effects.extend(self.dispatch_event(
-                            effect_builder,
-                            rng,
-                            MainEvent::GossipedTransactionGossiper(gossiper::Event::ItemReceived {
-                                item_id: accepted_transaction.gossip_id(),
-                                source,
-                                target: accepted_transaction.gossip_target(),
-                            }),
-                        ));
+                        if source.is_client() && transaction.as_evm().is_some() {
+                            // A client's EVM transactions are held briefly so a sender's
+                            // transactions can be gossiped as one batch.
+                            effects.extend(self.dispatch_event(
+                                effect_builder,
+                                rng,
+                                MainEvent::EvmTransactionBatcher(
+                                    evm_transaction_batcher::Event::ClientTransactionAccepted {
+                                        transaction: Arc::clone(&transaction),
+                                        block_hash,
+                                    },
+                                ),
+                            ));
+                        } else if matches!(source, Source::PeerBatched(_)) {
+                            // Part of a received batch, which is gossiped onwards as a whole
+                            // once all of its transactions have been accepted.
+                        } else {
+                            let accepted_transaction =
+                                GossipedTransaction::new((*transaction).clone(), block_hash);
+                            effects.extend(self.dispatch_event(
+                                effect_builder,
+                                rng,
+                                MainEvent::GossipedTransactionGossiper(
+                                    gossiper::Event::ItemReceived {
+                                        item_id: accepted_transaction.gossip_id(),
+                                        source,
+                                        target: accepted_transaction.gossip_target(),
+                                    },
+                                ),
+                            ));
+                        }
                         // notify event stream
                         effects.extend(self.dispatch_event(
                             effect_builder,
@@ -888,6 +945,107 @@ impl reactor::Reactor for MainReactor {
                     ),
                 );
                 self.dispatch_event(effect_builder, rng, reactor_event)
+            }
+            MainEvent::EvmTransactionBatcher(event) => reactor::wrap_effects(
+                MainEvent::EvmTransactionBatcher,
+                self.evm_transaction_batcher
+                    .handle_event(effect_builder, rng, event),
+            ),
+            MainEvent::EvmTransactionBatcherAnnouncement(
+                EvmTransactionBatcherAnnouncement::GossipTransaction {
+                    transaction_id,
+                    block_hash: Some(block_hash),
+                    source,
+                },
+            ) => {
+                // Gossiped like any other accepted transaction; it reaches the transaction buffer
+                // once gossiping finishes.
+                let item_id = GossipedTransactionId::new(transaction_id, block_hash);
+                self.dispatch_event(
+                    effect_builder,
+                    rng,
+                    MainEvent::GossipedTransactionGossiper(gossiper::Event::ItemReceived {
+                        item_id,
+                        source,
+                        target: GossipTarget::All,
+                    }),
+                )
+            }
+            MainEvent::EvmTransactionBatcherAnnouncement(
+                EvmTransactionBatcherAnnouncement::GossipTransaction {
+                    transaction_id,
+                    block_hash: None,
+                    ..
+                },
+            ) => {
+                // MERGE-TODO(feat-evm into dev): accepted transactions of a partially accepted
+                // peer batch have no acceptance block hash, which the `GossipedTransaction`
+                // gossiper requires, so they are only made proposable here and not gossiped on.
+                self.dispatch_event(
+                    effect_builder,
+                    rng,
+                    MainEvent::TransactionBuffer(
+                        transaction_buffer::Event::ReceiveTransactionGossiped(transaction_id),
+                    ),
+                )
+            }
+            MainEvent::EvmTransactionBatcherAnnouncement(
+                EvmTransactionBatcherAnnouncement::GossipBatch { batch_id, source },
+            ) => self.dispatch_event(
+                effect_builder,
+                rng,
+                MainEvent::EvmTransactionBatchGossiper(gossiper::Event::ItemReceived {
+                    item_id: batch_id,
+                    source,
+                    target: GossipTarget::All,
+                }),
+            ),
+            MainEvent::EvmTransactionBatchGossiper(event) => reactor::wrap_effects(
+                MainEvent::EvmTransactionBatchGossiper,
+                self.evm_transaction_batch_gossiper
+                    .handle_event(effect_builder, rng, event),
+            ),
+            MainEvent::EvmTransactionBatchGossiperIncoming(incoming) => reactor::wrap_effects(
+                MainEvent::EvmTransactionBatchGossiper,
+                self.evm_transaction_batch_gossiper.handle_event(
+                    effect_builder,
+                    rng,
+                    incoming.into(),
+                ),
+            ),
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(
+                GossiperAnnouncement::GossipReceived { .. },
+            ) => Effects::new(),
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(
+                GossiperAnnouncement::NewCompleteItem(batch_id),
+            ) => {
+                error!(%batch_id, "gossiper should not announce new EVM transaction batch");
+                Effects::new()
+            }
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(
+                GossiperAnnouncement::NewItemBody { item, sender },
+            ) => self.dispatch_event(
+                effect_builder,
+                rng,
+                MainEvent::EvmTransactionBatcher(evm_transaction_batcher::Event::BatchAnnounced {
+                    batch_id: *item,
+                    sender,
+                }),
+            ),
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(
+                GossiperAnnouncement::FinishedGossiping(batch_id),
+            ) => {
+                // The whole run reaches the transaction buffer through one event, so no proposal
+                // can see a later nonce without the earlier ones.
+                self.dispatch_event(
+                    effect_builder,
+                    rng,
+                    MainEvent::TransactionBuffer(
+                        transaction_buffer::Event::ReceiveTransactionBatchGossiped(
+                            batch_id.transaction_ids().to_vec(),
+                        ),
+                    ),
+                )
             }
             MainEvent::TransactionBuffer(event) => reactor::wrap_effects(
                 MainEvent::TransactionBuffer,
@@ -1093,6 +1251,8 @@ impl reactor::Reactor for MainReactor {
             | MainEvent::TransactionFetcherRequest(..)
             | MainEvent::ProposedTransactionFetcher(..)
             | MainEvent::ProposedTransactionFetcherRequest(..)
+            | MainEvent::BatchedTransactionFetcher(..)
+            | MainEvent::BatchedTransactionFetcherRequest(..)
             | MainEvent::BlockHeaderFetcher(..)
             | MainEvent::BlockHeaderFetcherRequest(..)
             | MainEvent::TrieOrChunkFetcher(..)
@@ -1159,10 +1319,52 @@ impl reactor::Reactor for MainReactor {
 
         let storage_config = WithDir::new(&root_dir, config.storage.clone());
 
-        let hard_reset_to_start_of_era = chainspec.hard_reset_to_start_of_era();
+        // Open (and, if necessary, build the disk-backed indexes of) the block store as early
+        // as possible, before anything else touches disk-backed state.
+        let (storage_root, mut block_store) =
+            storage::open_block_store(&storage_config, &chainspec.network_config.name)?;
+        block_store
+            .prune_for_hard_reset(chainspec.hard_reset_to_start_of_era(), protocol_version)
+            .map_err(storage::FatalStorageError::from)?;
+        block_store
+            .initialize_recent_history()
+            .map_err(storage::FatalStorageError::from)?;
+
+        let contract_runtime = ContractRuntime::new(
+            &storage_root,
+            &root_dir,
+            block_store.clone(),
+            &config.contract_runtime,
+            chainspec.clone(),
+            registry,
+        )?;
+
+        // If our local tip (post-prune) is the activation point, commit the protocol upgrade
+        // synchronously now. The resulting immediate switch block is *not* produced yet: that's
+        // deferred until the node can actually sign and gossip it
+        // (see `MainReactor::maybe_finish_pending_upgrade`).
+        let local_tip = block_store
+            .read_tip_block_header()
+            .map_err(storage::FatalStorageError::from)?;
+
+        // config.node.skip_protocol_upgrade allows to skip the protocol upgrade. In this flow we
+        // rely that the node will sync_leap the immediate switch blocks from peers.
+        let pending_immediate_switch_block = if config.node.skip_protocol_upgrade {
+            None
+        } else {
+            commit_upgrade_if_needed(
+                &contract_runtime,
+                &chainspec,
+                &chainspec_raw_bytes,
+                local_tip.as_ref(),
+                config.node.upgrade_timeout,
+            )?
+        };
+
         let storage = Storage::new(
             &storage_config,
-            hard_reset_to_start_of_era,
+            storage_root,
+            block_store,
             protocol_version,
             chainspec.protocol_config.activation_point.era_id(),
             &chainspec.network_config.name,
@@ -1171,13 +1373,7 @@ impl reactor::Reactor for MainReactor {
             Some(registry),
             config.node.force_resync,
             chainspec.transaction_config.clone(),
-        )?;
-
-        let contract_runtime = ContractRuntime::new(
-            storage.root_path(),
-            &config.contract_runtime,
-            chainspec.clone(),
-            registry,
+            chainspec.evm_config.clone(),
         )?;
 
         let allow_handshake = config.node.sync_handling != SyncHandling::Isolated;
@@ -1234,6 +1430,25 @@ impl reactor::Reactor for MainReactor {
             config.gossip,
             registry,
         )?;
+        // A batch's transactions are fetched before they are validated and stored, so the batch
+        // gossiper waits for both.
+        let evm_batch_fetch_deadline = evm_transaction_batcher::fetch_deadline(
+            config.fetcher.get_from_peer_timeout(),
+            config.evm_transaction_batcher.max_batch_size(),
+        );
+        let mut evm_transaction_batch_gossip_config = config.gossip;
+        evm_transaction_batch_gossip_config.validate_and_store_timeout += evm_batch_fetch_deadline;
+        let evm_transaction_batch_gossiper =
+            Gossiper::<{ EvmTransactionBatchId::ID_IS_COMPLETE_ITEM }, _>::new(
+                "evm_transaction_batch_gossiper",
+                evm_transaction_batch_gossip_config,
+                registry,
+            )?;
+        let evm_transaction_batcher = EvmTransactionBatcher::new(
+            config.evm_transaction_batcher,
+            Arc::clone(&chainspec),
+            evm_batch_fetch_deadline.into(),
+        );
         let finality_signature_gossiper = Gossiper::<
             { FinalitySignatureV2::ID_IS_COMPLETE_ITEM },
             _,
@@ -1300,9 +1515,11 @@ impl reactor::Reactor for MainReactor {
 
             block_gossiper,
             transaction_gossiper,
+            evm_transaction_batch_gossiper,
             finality_signature_gossiper,
             sync_leaper,
             transaction_buffer,
+            evm_transaction_batcher,
             consensus,
             block_validator,
             block_accumulator,
@@ -1331,6 +1548,8 @@ impl reactor::Reactor for MainReactor {
             finality_signature_creation: true,
             prevent_validator_shutdown,
             force_catchup: false,
+            pending_immediate_switch_block,
+            upgrade_started_at: None,
         };
         info!("MainReactor: instantiated");
 

@@ -20,15 +20,16 @@ use casper_execution_engine::engine_state::{
     EngineConfig, Error, ExecutionEngineV1, WasmV1Request, WasmV1Result, DEFAULT_MAX_QUERY_DEPTH,
 };
 use casper_storage::{
+    block_store::lmdb::LmdbBlockStore,
     data_access_layer::{
         balance::BalanceHandling, AuctionMethod, BalanceIdentifier, BalanceRequest, BalanceResult,
         BiddingRequest, BiddingResult, BidsRequest, BlockRewardsRequest, BlockRewardsResult,
-        BlockStore, DataAccessLayer, EraValidatorsRequest, EraValidatorsResult, FeeRequest,
-        FeeResult, FlushRequest, FlushResult, GenesisRequest, GenesisResult, HandleFeeMode,
-        HandleFeeRequest, HandleFeeResult, MessageTopicsRequest, MessageTopicsResult,
-        ProofHandling, ProtocolUpgradeRequest, ProtocolUpgradeResult, PruneRequest, PruneResult,
-        QueryRequest, QueryResult, RoundSeigniorageRateRequest, RoundSeigniorageRateResult,
-        StepRequest, StepResult, SystemEntityRegistryPayload, SystemEntityRegistryRequest,
+        DataAccessLayer, EraValidatorsRequest, EraValidatorsResult, FeeRequest, FeeResult,
+        FlushRequest, FlushResult, GenesisRequest, GenesisResult, HandleFeeMode, HandleFeeRequest,
+        HandleFeeResult, MessageTopicsRequest, MessageTopicsResult, ProofHandling,
+        ProtocolUpgradeRequest, ProtocolUpgradeResult, PruneRequest, PruneResult, QueryRequest,
+        QueryResult, RoundSeigniorageRateRequest, RoundSeigniorageRateResult, StepRequest,
+        StepResult, SystemEntityRegistryPayload, SystemEntityRegistryRequest,
         SystemEntityRegistryResult, SystemEntityRegistrySelector, TotalSupplyRequest,
         TotalSupplyResult, TransferRequest, TrieRequest,
     },
@@ -84,6 +85,9 @@ pub(crate) const DEFAULT_LMDB_PAGES: usize = 256_000_000;
 ///
 /// The default value is chosen to be the same as the node itself.
 pub(crate) const DEFAULT_MAX_READERS: u32 = 512;
+
+/// LMDB map size for the temporary block store used by test builders.
+const DEFAULT_BLOCK_STORE_SIZE: usize = 64 * 1024 * 1024;
 
 /// This is appended to the data dir path provided to the `LmdbWasmTestBuilder`".
 const GLOBAL_STATE_DIR: &str = "global_state";
@@ -316,8 +320,11 @@ impl LmdbWasmTestBuilder {
         )
         .expect("should create LmdbGlobalState");
 
+        let block_store = LmdbBlockStore::new_temporary(DEFAULT_BLOCK_STORE_SIZE)
+            .expect("should create block store");
+
         let data_access_layer = Arc::new(DataAccessLayer {
-            block_store: BlockStore::new(),
+            block_store,
             state: global_state,
             max_query_depth,
             enable_addressable_entity,
@@ -396,8 +403,11 @@ impl LmdbWasmTestBuilder {
             }
         };
 
+        let block_store = LmdbBlockStore::new_temporary(DEFAULT_BLOCK_STORE_SIZE)
+            .expect("should create block store");
+
         let data_access_layer = Arc::new(DataAccessLayer {
-            block_store: BlockStore::new(),
+            block_store,
             state: global_state,
             max_query_depth,
             enable_addressable_entity,
@@ -813,7 +823,11 @@ where
             .expect("builder must have a post-state hash");
 
         let transaction_hash = TransactionHash::V1(TransactionV1Hash::default());
-        let authorization_keys = BTreeSet::from_iter(iter::once(initiator.account_hash()));
+        let authorization_keys = BTreeSet::from_iter(iter::once(
+            initiator
+                .account_hash()
+                .expect("test bidding initiator must be a Casper account"),
+        ));
 
         let config = &self.chainspec;
         let fee_handling = config.core_config.fee_handling;
@@ -1337,6 +1351,26 @@ where
         self
     }
 
+    /// Sets blocktime into global state.
+    pub fn with_block_time_ae_flag(&mut self, ae_flag: bool) -> &mut Self {
+        if let Some(state_root_hash) = self.post_state_hash {
+            let mut tracking_copy = self
+                .data_access_layer
+                .tracking_copy(state_root_hash)
+                .expect("should not error on checkout")
+                .expect("should checkout tracking copy");
+
+            let cl_value = CLValue::from_t(ae_flag).expect("should get cl value");
+            tracking_copy.write(
+                Key::BlockGlobal(BlockGlobalAddr::AddressableEntity),
+                StoredValue::CLValue(cl_value),
+            );
+            self.commit_transforms(state_root_hash, tracking_copy.effects());
+        }
+
+        self
+    }
+
     /// Writes a set of keys and values to global state.
     pub fn write_data_and_commit(
         &mut self,
@@ -1638,35 +1672,46 @@ where
             .expect("account to exist")
     }
 
+    /// Retrieve the enable addressable entity flag from gs.
+    pub fn get_enable_addressable_entity_from_block_global(&self) -> bool {
+        let key = Key::BlockGlobal(BlockGlobalAddr::AddressableEntity);
+
+        self.query(None, key, &[])
+            .expect("must have stored value")
+            .as_cl_value()
+            .expect("must get cl_value")
+            .to_t()
+            .expect("must convert to bool")
+    }
+
     /// Queries for an addressable entity by `AddressableEntityHash`.
     pub fn get_addressable_entity(
         &self,
         entity_hash: AddressableEntityHash,
     ) -> Option<AddressableEntity> {
-        if !self.chainspec.core_config.enable_addressable_entity {
-            let contract_hash = ContractHash::new(entity_hash.value());
-            return self
-                .get_contract(contract_hash)
-                .map(AddressableEntity::from);
-        }
+        let enable_addressable_entity = self.get_enable_addressable_entity_from_block_global();
+        if enable_addressable_entity {
+            let entity_key = Key::addressable_entity_key(EntityKindTag::SmartContract, entity_hash);
 
-        let entity_key = Key::addressable_entity_key(EntityKindTag::SmartContract, entity_hash);
+            let value: StoredValue = match self.query(None, entity_key, &[]) {
+                Ok(stored_value) => stored_value,
+                Err(_) => self
+                    .query(
+                        None,
+                        Key::addressable_entity_key(EntityKindTag::System, entity_hash),
+                        &[],
+                    )
+                    .ok()?,
+            };
 
-        let value: StoredValue = match self.query(None, entity_key, &[]) {
-            Ok(stored_value) => stored_value,
-            Err(_) => self
-                .query(
-                    None,
-                    Key::addressable_entity_key(EntityKindTag::System, entity_hash),
-                    &[],
-                )
-                .ok()?,
-        };
-
-        if let StoredValue::AddressableEntity(entity) = value {
-            Some(entity)
+            if let StoredValue::AddressableEntity(entity) = value {
+                Some(entity)
+            } else {
+                None
+            }
         } else {
-            None
+            self.get_contract(ContractHash::new(entity_hash.value()))
+                .map(AddressableEntity::from)
         }
     }
 
@@ -1700,7 +1745,7 @@ where
 
     /// Queries for a contract package by `PackageHash`.
     pub fn get_package(&self, package_hash: PackageHash) -> Option<Package> {
-        let key = if self.chainspec.core_config.enable_addressable_entity {
+        let key = if self.get_enable_addressable_entity_from_block_global() {
             Key::SmartContract(package_hash.value())
         } else {
             Key::Hash(package_hash.value())

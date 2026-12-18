@@ -13,7 +13,7 @@ use crate::{
         binary_port, block_accumulator,
         block_synchronizer::{self, GlobalStateSynchronizerEvent, TrieAccumulatorEvent},
         block_validator, consensus, contract_runtime, diagnostics_port, event_stream_server,
-        fetcher, gossiper,
+        evm_transaction_batcher, fetcher, gossiper,
         network::{self, GossipedAddress},
         rest_server, shutdown_trigger, storage, sync_leaper, transaction_acceptor,
         transaction_buffer, upgrade_watcher,
@@ -21,11 +21,11 @@ use crate::{
     effect::{
         announcements::{
             BlockAccumulatorAnnouncement, ConsensusAnnouncement, ContractRuntimeAnnouncement,
-            ControlAnnouncement, FatalAnnouncement, FetchedNewBlockAnnouncement,
-            FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement, MetaBlockAnnouncement,
-            NonExecutableBlockAnnouncement, PeerBehaviorAnnouncement,
-            TransactionAcceptorAnnouncement, TransactionBufferAnnouncement,
-            UnexecutedBlockAnnouncement, UpgradeWatcherAnnouncement,
+            ControlAnnouncement, EvmTransactionBatcherAnnouncement, FatalAnnouncement,
+            FetchedNewBlockAnnouncement, FetchedNewFinalitySignatureAnnouncement,
+            GossiperAnnouncement, MetaBlockAnnouncement, NonExecutableBlockAnnouncement,
+            PeerBehaviorAnnouncement, TransactionAcceptorAnnouncement,
+            TransactionBufferAnnouncement, UnexecutedBlockAnnouncement, UpgradeWatcherAnnouncement,
         },
         diagnostics_port::DumpConsensusStateRequest,
         incoming::{
@@ -46,8 +46,8 @@ use crate::{
     protocol::Message,
     reactor::ReactorEvent,
     types::{
-        transaction::ProposedTransaction, BlockExecutionResultsOrChunk, GossipedTransaction,
-        LegacyDeploy, SyncLeap, TrieOrChunk,
+        transaction::ProposedTransaction, BatchedTransaction, BlockExecutionResultsOrChunk,
+        EvmTransactionBatchId, GossipedTransaction, LegacyDeploy, SyncLeap, TrieOrChunk,
     },
 };
 use casper_storage::block_store::types::ApprovalsHashes;
@@ -205,6 +205,18 @@ pub(crate) enum MainEvent {
         #[serde(skip_serializing)] GossiperAnnouncement<GossipedTransaction>,
     ),
     #[from]
+    EvmTransactionBatcher(#[serde(skip_serializing)] evm_transaction_batcher::Event),
+    #[from]
+    EvmTransactionBatcherAnnouncement(#[serde(skip_serializing)] EvmTransactionBatcherAnnouncement),
+    #[from]
+    EvmTransactionBatchGossiper(#[serde(skip_serializing)] gossiper::Event<EvmTransactionBatchId>),
+    #[from]
+    EvmTransactionBatchGossiperIncoming(GossiperIncoming<EvmTransactionBatchId>),
+    #[from]
+    EvmTransactionBatchGossiperAnnouncement(
+        #[serde(skip_serializing)] GossiperAnnouncement<EvmTransactionBatchId>,
+    ),
+    #[from]
     TransactionBuffer(#[serde(skip_serializing)] transaction_buffer::Event),
     #[from]
     TransactionBufferAnnouncement(#[serde(skip_serializing)] TransactionBufferAnnouncement),
@@ -216,6 +228,10 @@ pub(crate) enum MainEvent {
     TransactionFetcher(#[serde(skip_serializing)] fetcher::Event<Transaction>),
     #[from]
     TransactionFetcherRequest(#[serde(skip_serializing)] FetcherRequest<Transaction>),
+    #[from]
+    BatchedTransactionFetcher(#[serde(skip_serializing)] fetcher::Event<BatchedTransaction>),
+    #[from]
+    BatchedTransactionFetcherRequest(#[serde(skip_serializing)] FetcherRequest<BatchedTransaction>),
     #[from]
     TransactionBufferRequest(TransactionBufferRequest),
     #[from]
@@ -297,7 +313,17 @@ impl ReactorEvent for MainEvent {
             MainEvent::LegacyDeployFetcher(_) => "LegacyDeployFetcher",
             MainEvent::TransactionFetcher(_) => "TransactionFetcher",
             MainEvent::ProposedTransactionFetcher(_) => "ProposedTransactionFetcher",
+            MainEvent::BatchedTransactionFetcher(_) => "BatchedTransactionFetcher",
             MainEvent::TransactionGossiper(_) => "TransactionGossiper",
+            MainEvent::EvmTransactionBatcher(_) => "EvmTransactionBatcher",
+            MainEvent::EvmTransactionBatcherAnnouncement(_) => "EvmTransactionBatcherAnnouncement",
+            MainEvent::EvmTransactionBatchGossiper(_) => "EvmTransactionBatchGossiper",
+            MainEvent::EvmTransactionBatchGossiperIncoming(_) => {
+                "EvmTransactionBatchGossiperIncoming"
+            }
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(_) => {
+                "EvmTransactionBatchGossiperAnnouncement"
+            }
             MainEvent::FinalitySignatureGossiper(_) => "FinalitySignatureGossiper",
             MainEvent::AddressGossiper(_) => "AddressGossiper",
             MainEvent::BlockValidator(_) => "BlockValidator",
@@ -322,6 +348,7 @@ impl ReactorEvent for MainEvent {
             MainEvent::LegacyDeployFetcherRequest(_) => "LegacyDeployFetcherRequest",
             MainEvent::TransactionFetcherRequest(_) => "TransactionFetcherRequest",
             MainEvent::ProposedTransactionFetcherRequest(_) => "ProposedTransactionFetcherRequest",
+            MainEvent::BatchedTransactionFetcherRequest(_) => "BatchedTransactionFetcherRequest",
             MainEvent::FinalitySignatureFetcherRequest(_) => "FinalitySignatureFetcherRequest",
             MainEvent::SyncLeapFetcherRequest(_) => "SyncLeapFetcherRequest",
             MainEvent::ApprovalsHashesFetcherRequest(_) => "ApprovalsHashesFetcherRequest",
@@ -415,9 +442,25 @@ impl Display for MainEvent {
             MainEvent::ProposedTransactionFetcher(event) => {
                 write!(f, "proposed transaction fetcher: {}", event)
             }
+            MainEvent::BatchedTransactionFetcher(event) => {
+                write!(f, "batched transaction fetcher: {}", event)
+            }
             MainEvent::TransactionGossiper(event) => write!(f, "transaction gossiper: {}", event),
             MainEvent::GossipedTransactionGossiper(event) => {
                 write!(f, "accepted transaction gossiper: {}", event)
+            }
+            MainEvent::EvmTransactionBatcher(event) => {
+                write!(f, "EVM transaction batcher: {}", event)
+            }
+            MainEvent::EvmTransactionBatcherAnnouncement(ann) => {
+                write!(f, "EVM transaction batcher announcement: {}", ann)
+            }
+            MainEvent::EvmTransactionBatchGossiper(event) => {
+                write!(f, "EVM transaction batch gossiper: {}", event)
+            }
+            MainEvent::EvmTransactionBatchGossiperIncoming(inner) => Display::fmt(inner, f),
+            MainEvent::EvmTransactionBatchGossiperAnnouncement(ann) => {
+                write!(f, "EVM transaction batch gossiper announcement: {}", ann)
             }
             MainEvent::FinalitySignatureGossiper(event) => {
                 write!(f, "block signature gossiper: {}", event)
@@ -497,6 +540,9 @@ impl Display for MainEvent {
             }
             MainEvent::ProposedTransactionFetcherRequest(request) => {
                 write!(f, "proposed transaction fetcher request: {}", request)
+            }
+            MainEvent::BatchedTransactionFetcherRequest(request) => {
+                write!(f, "batched transaction fetcher request: {}", request)
             }
             MainEvent::FinalitySignatureFetcherRequest(request) => {
                 write!(f, "finality signature fetcher request: {}", request)
@@ -642,6 +688,12 @@ impl From<NetworkRequest<gossiper::Message<Transaction>>> for MainEvent {
 
 impl From<NetworkRequest<gossiper::Message<GossipedTransaction>>> for MainEvent {
     fn from(request: NetworkRequest<gossiper::Message<GossipedTransaction>>) -> Self {
+        MainEvent::NetworkRequest(request.map_payload(Message::from))
+    }
+}
+
+impl From<NetworkRequest<gossiper::Message<EvmTransactionBatchId>>> for MainEvent {
+    fn from(request: NetworkRequest<gossiper::Message<EvmTransactionBatchId>>) -> Self {
         MainEvent::NetworkRequest(request.map_payload(Message::from))
     }
 }

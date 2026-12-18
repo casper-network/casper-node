@@ -8,8 +8,9 @@ use once_cell::sync::Lazy;
 use tracing::{error, info, warn};
 
 use casper_types::{
-    system::auction::VESTING_SCHEDULE_LENGTH_MILLIS, Chainspec, ConsensusProtocolName, CoreConfig,
-    ProtocolConfig, TimeDiff, TransactionConfig, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID,
+    evm, system::auction::VESTING_SCHEDULE_LENGTH_MILLIS, Chainspec, ConsensusProtocolName,
+    CoreConfig, EvmConfig, ProtocolConfig, TimeDiff, TransactionConfig, TransactionLaneDefinition,
+    TransactionV1Config, AUCTION_LANE_ID, INSTALL_UPGRADE_LANE_ID, MINIMUM_WEI_PER_MOTE,
     MINT_LANE_ID,
 };
 
@@ -22,6 +23,11 @@ static RESERVED_LANE_IDS: Lazy<Vec<u8>> =
 #[tracing::instrument(ret, level = "info", skip(chainspec), fields(hash = % chainspec.hash()))]
 pub fn validate_chainspec(chainspec: &Chainspec) -> bool {
     info!("begin chainspec validation");
+
+    if chainspec.evm_config.enabled && !validate_evm_preinstalls(&chainspec.evm_config.preinstalls)
+    {
+        return false;
+    }
 
     if chainspec.core_config.unbonding_delay <= chainspec.core_config.auction_delay {
         warn!(
@@ -37,6 +43,26 @@ pub fn validate_chainspec(chainspec: &Chainspec) -> bool {
             < chainspec.core_config.minimum_block_time * chainspec.core_config.minimum_era_height
     {
         warn!("era duration is less than minimum era height * block time!");
+    }
+
+    if chainspec.evm_config.wei_per_mote < MINIMUM_WEI_PER_MOTE {
+        error!(
+            wei_per_mote = chainspec.evm_config.wei_per_mote,
+            minimum = MINIMUM_WEI_PER_MOTE,
+            "EVM wei-per-mote ratio must be at least the default mote/wei scale",
+        );
+        return false;
+    }
+
+    // EVM fee accounting uses u128/U512, but the current revm BlockEnv stores
+    // the block base fee as u64. Reject chainspecs this executor cannot run.
+    if u64::try_from(chainspec.evm_config.base_fee_wei()).is_err() {
+        error!(
+            base_fee = chainspec.evm_config.base_fee,
+            wei_per_mote = chainspec.evm_config.wei_per_mote,
+            "EVM base fee converted to wei exceeds the current revm BlockEnv base fee limit",
+        );
+        return false;
     }
 
     if chainspec.core_config.consensus_protocol == ConsensusProtocolName::Highway {
@@ -72,7 +98,23 @@ pub fn validate_chainspec(chainspec: &Chainspec) -> bool {
     network::within_message_size_limit_tolerance(chainspec)
         && validate_protocol_config(&chainspec.protocol_config)
         && validate_core_config(&chainspec.core_config)
-        && validate_transaction_config(&chainspec.transaction_config)
+        && validate_transaction_config(&chainspec.transaction_config, &chainspec.evm_config)
+        && validate_evm_transaction_lanes(
+            &chainspec.evm_config,
+            &chainspec.transaction_config.transaction_v1_config,
+        )
+}
+
+/// Checks that every preinstall address occurs once.
+pub(crate) fn validate_evm_preinstalls(preinstalls: &[(evm::Address, evm::Hash)]) -> bool {
+    let mut addresses = HashSet::new();
+    for (address, _) in preinstalls {
+        if !addresses.insert(address) {
+            error!(%address, "duplicate EVM preinstall address");
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks whether the values set in the config make sense and returns `false` if they don't.
@@ -141,12 +183,16 @@ pub(crate) fn validate_core_config(core_config: &CoreConfig) -> bool {
 }
 
 /// Validates `TransactionConfig` parameters
-pub(crate) fn validate_transaction_config(transaction_config: &TransactionConfig) -> bool {
+pub(crate) fn validate_transaction_config(
+    transaction_config: &TransactionConfig,
+    evm_config: &EvmConfig,
+) -> bool {
     // The total number of transactions should not exceed the number of approvals because each
     // transaction needs at least one approval to be valid.
     let total_txn_slots = transaction_config
         .transaction_v1_config
-        .get_max_block_count();
+        .get_max_block_count()
+        + evm_config.get_max_evm_transaction_count().unwrap_or(0);
     if transaction_config.block_max_approval_count < total_txn_slots as u32 {
         return false;
     }
@@ -185,9 +231,54 @@ pub(crate) fn validate_transaction_config(transaction_config: &TransactionConfig
     true
 }
 
+/// Validates `evm.transaction_lanes` parameters.
+///
+/// At most one EVM lane may be defined. Blocks execute lane by lane, so with several EVM lanes a
+/// sender's transactions could execute out of nonce order. The EVM lane id must not collide with
+/// any of the reserved native lane ids or any configured wasm lane id. There is no numeric
+/// convention enforced on the EVM lane id beyond that.
+pub(crate) fn validate_evm_transaction_lanes(
+    evm_config: &EvmConfig,
+    transaction_v1_config: &TransactionV1Config,
+) -> bool {
+    let evm_lanes = evm_config.transaction_lanes();
+    if evm_config.enabled && evm_lanes.is_empty() {
+        error!("EVM is enabled but evm.transaction_lanes chainspec config is empty.");
+        return false;
+    }
+    if evm_lanes.len() > 1 {
+        error!(
+            "evm.transaction_lanes chainspec config must define a single lane, found {}.",
+            evm_lanes.len()
+        );
+        return false;
+    }
+
+    let mut other_lane_ids: HashSet<u8> = RESERVED_LANE_IDS.iter().copied().collect();
+    other_lane_ids.extend(
+        transaction_v1_config
+            .wasm_lanes()
+            .iter()
+            .map(|lane| lane.id()),
+    );
+    if let Some(lane_id) = evm_lanes
+        .iter()
+        .map(TransactionLaneDefinition::id)
+        .find(|lane_id| other_lane_ids.contains(lane_id))
+    {
+        error!(
+            "The evm transaction lane has declared an id that collides with a native or wasm \
+             lane id. Offending lane id: {}",
+            lane_id
+        );
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{collections::BTreeMap, fs};
 
     use num_rational::Ratio;
     use once_cell::sync::Lazy;
@@ -305,6 +396,9 @@ mod tests {
             recover_secp256k1: HostFunction::new(331, [0, 1, 2, 3, 4, 5]),
             verify_signature: HostFunction::new(332, [0, 1, 2, 3, 4, 5]),
             call_package_version: HostFunction::new(105, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            alt_bn128_add: HostFunction::new(333, [0, 1, 2]),
+            alt_bn128_mul: HostFunction::new(334, [0, 1, 2]),
+            alt_bn128_pairing: HostFunction::new(335, [0, 1, 2]),
         });
     static EXPECTED_GENESIS_HOST_FUNCTION_COSTS_V2: Lazy<HostFunctionCostsV2> =
         Lazy::new(|| HostFunctionCostsV2 {
@@ -471,7 +565,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            !validate_transaction_config(&transaction_config),
+            !validate_transaction_config(&transaction_config, &EvmConfig::default()),
             "max approval count that is not at least equal to sum of `block_max_[txn type]_count`s \
             should be invalid"
         );
@@ -487,7 +581,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            validate_transaction_config(&transaction_config),
+            validate_transaction_config(&transaction_config, &EvmConfig::default()),
             "max approval count equal to sum of `block_max_[txn type]_count`s should be valid"
         );
 
@@ -501,7 +595,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            validate_transaction_config(&transaction_config),
+            validate_transaction_config(&transaction_config, &EvmConfig::default()),
             "max approval count greater than sum of `block_max_[txn type]_count`s should be valid"
         );
     }
@@ -616,13 +710,37 @@ mod tests {
     }
 
     #[test]
-    fn should_have_valid_production_chainspec() {
+    fn should_have_valid_bundled_chainspecs() {
         init_logging();
 
-        let (chainspec, _raw_bytes): (Chainspec, ChainspecRawBytes) =
-            Loadable::from_resources("production");
+        let validation_results: BTreeMap<_, _> = [
+            "evm",
+            "integration-test",
+            "local",
+            "mainnet",
+            "production",
+            "testnet",
+        ]
+        .into_iter()
+        .map(|network| {
+            let path = RESOURCES_PATH.join(network);
+            let (chainspec, _raw_bytes) = <(Chainspec, ChainspecRawBytes)>::from_path(&path)
+                .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
+            (network, validate_chainspec(&chainspec))
+        })
+        .collect();
 
-        assert!(validate_chainspec(&chainspec));
+        assert_eq!(
+            validation_results,
+            BTreeMap::from([
+                ("evm", true),
+                ("integration-test", true),
+                ("local", true),
+                ("mainnet", true),
+                ("production", true),
+                ("testnet", true),
+            ])
+        );
     }
 
     fn check_spec(spec: Chainspec, is_first_version: bool) {
@@ -738,7 +856,10 @@ mod tests {
             transaction_v1_config: v1_config.clone(),
             ..Default::default()
         };
-        assert!(validate_transaction_config(&transaction_config));
+        assert!(validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
         let mut definition_2 = definition_2.clone();
         definition_2.set_max_transaction_length(definition_1.max_transaction_length());
         v1_config.set_wasm_lanes(vec![
@@ -750,7 +871,10 @@ mod tests {
             transaction_v1_config: v1_config,
             ..Default::default()
         };
-        assert!(!validate_transaction_config(&transaction_config));
+        assert!(!validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
     }
 
     #[test]
@@ -768,7 +892,10 @@ mod tests {
             transaction_v1_config: v1_config.clone(),
             ..Default::default()
         };
-        assert!(validate_transaction_config(&transaction_config));
+        assert!(validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
         let mut definition_2 = definition_2.clone();
         definition_2.set_max_transaction_gas_limit(definition_1.max_transaction_gas_limit());
         v1_config.set_wasm_lanes(vec![
@@ -780,7 +907,10 @@ mod tests {
             transaction_v1_config: v1_config,
             ..Default::default()
         };
-        assert!(!validate_transaction_config(&transaction_config));
+        assert!(!validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
     }
 
     #[test]
@@ -788,6 +918,43 @@ mod tests {
         fail_validation_with_lane_id(MINT_LANE_ID);
         fail_validation_with_lane_id(AUCTION_LANE_ID);
         fail_validation_with_lane_id(INSTALL_UPGRADE_LANE_ID);
+    }
+
+    #[test]
+    fn should_fail_when_wei_per_mote_is_too_low() {
+        let (mut chainspec, _) = <(Chainspec, ChainspecRawBytes)>::from_resources("local");
+        chainspec.evm_config.wei_per_mote = MINIMUM_WEI_PER_MOTE - 1;
+
+        assert!(!validate_chainspec(&chainspec));
+    }
+
+    #[test]
+    fn should_fail_when_scaled_evm_base_fee_exceeds_revm_limit() {
+        let (mut chainspec, _) = <(Chainspec, ChainspecRawBytes)>::from_resources("local");
+        chainspec.evm_config.base_fee = u64::MAX;
+
+        assert!(!validate_chainspec(&chainspec));
+    }
+
+    #[test]
+    fn should_validate_evm_preinstall_addresses_only_when_enabled() {
+        let (mut chainspec, _) = <(Chainspec, ChainspecRawBytes)>::from_resources("local");
+        let address = evm::Address::new([0xaa; 20]);
+        let hash = evm::Hash::new([1; 32]);
+        for enabled in [false, true] {
+            chainspec.evm_config.enabled = enabled;
+            chainspec.evm_config.preinstalls =
+                vec![(address, hash), (evm::Address::new([0xbb; 20]), hash)];
+            assert!(validate_chainspec(&chainspec));
+            for duplicate_hash in [hash, evm::Hash::new([2; 32])] {
+                chainspec
+                    .evm_config
+                    .preinstalls
+                    .push((address, duplicate_hash));
+                assert_eq!(validate_chainspec(&chainspec), !enabled);
+                chainspec.evm_config.preinstalls.pop();
+            }
+        }
     }
 
     fn fail_validation_with_lane_id(lane_id: u8) {
@@ -798,7 +965,10 @@ mod tests {
             transaction_v1_config: v1_config.clone(),
             ..Default::default()
         };
-        assert!(!validate_transaction_config(&transaction_config));
+        assert!(!validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
     }
 
     #[test]
@@ -809,6 +979,138 @@ mod tests {
             transaction_v1_config: v1_config.clone(),
             ..Default::default()
         };
-        assert!(!validate_transaction_config(&transaction_config));
+        assert!(!validate_transaction_config(
+            &transaction_config,
+            &EvmConfig::default()
+        ));
+    }
+
+    fn evm_config_with_lanes(enabled: bool, lanes: Vec<TransactionLaneDefinition>) -> EvmConfig {
+        let mut evm_config = EvmConfig {
+            enabled,
+            ..Default::default()
+        };
+        evm_config.set_transaction_lanes(lanes);
+        evm_config
+    }
+
+    #[test]
+    fn should_pass_when_evm_disabled_and_lanes_empty() {
+        let evm_config = evm_config_with_lanes(false, vec![]);
+        assert!(validate_evm_transaction_lanes(
+            &evm_config,
+            &TransactionV1Config::default()
+        ));
+    }
+
+    #[test]
+    fn should_fail_when_evm_enabled_and_lanes_empty() {
+        let evm_config = evm_config_with_lanes(true, vec![]);
+        assert!(!validate_evm_transaction_lanes(
+            &evm_config,
+            &TransactionV1Config::default()
+        ));
+    }
+
+    #[test]
+    fn should_pass_with_valid_evm_lane() {
+        let evm_config = evm_config_with_lanes(
+            true,
+            vec![TransactionLaneDefinition::new(
+                100, 1000, 1000, 1_000_000, 10,
+            )],
+        );
+        assert!(validate_evm_transaction_lanes(
+            &evm_config,
+            &TransactionV1Config::default()
+        ));
+    }
+
+    #[test]
+    fn should_fail_with_more_than_one_evm_lane() {
+        let lanes = vec![
+            TransactionLaneDefinition::new(100, 1000, 1000, 1_000_000, 10),
+            TransactionLaneDefinition::new(101, 2000, 2000, 2_000_000, 5),
+        ];
+        for enabled in [true, false] {
+            let evm_config = evm_config_with_lanes(enabled, lanes.clone());
+            assert!(!validate_evm_transaction_lanes(
+                &evm_config,
+                &TransactionV1Config::default()
+            ));
+        }
+    }
+
+    #[test]
+    fn should_pass_with_evm_lane_id_below_100() {
+        // There is no numeric convention enforced on EVM lane ids: any id that doesn't
+        // collide with a reserved or wasm lane id is valid, including ids below 100.
+        let evm_config = evm_config_with_lanes(
+            true,
+            vec![TransactionLaneDefinition::new(
+                10, 1000, 1000, 1_000_000, 10,
+            )],
+        );
+        assert!(validate_evm_transaction_lanes(
+            &evm_config,
+            &TransactionV1Config::default()
+        ));
+    }
+
+    #[test]
+    fn should_fail_when_evm_lane_ids_collide_with_reserved() {
+        let evm_config = evm_config_with_lanes(
+            true,
+            vec![TransactionLaneDefinition::new(
+                MINT_LANE_ID,
+                1000,
+                1000,
+                1_000_000,
+                10,
+            )],
+        );
+        assert!(!validate_evm_transaction_lanes(
+            &evm_config,
+            &TransactionV1Config::default()
+        ));
+    }
+
+    #[test]
+    fn should_fail_when_evm_lane_ids_collide_with_wasm_lanes() {
+        let colliding_id = 150;
+        let mut v1_config = TransactionV1Config::default();
+        v1_config.set_wasm_lanes(vec![TransactionLaneDefinition::new(
+            colliding_id,
+            100,
+            100,
+            100,
+            10,
+        )]);
+
+        let non_colliding_evm_config = evm_config_with_lanes(
+            true,
+            vec![TransactionLaneDefinition::new(
+                100, 1000, 1000, 1_000_000, 10,
+            )],
+        );
+        assert!(validate_evm_transaction_lanes(
+            &non_colliding_evm_config,
+            &v1_config
+        ));
+
+        let colliding_evm_config = evm_config_with_lanes(
+            true,
+            vec![TransactionLaneDefinition::new(
+                colliding_id,
+                1000,
+                1000,
+                1_000_000,
+                10,
+            )],
+        );
+        assert!(!validate_evm_transaction_lanes(
+            &colliding_evm_config,
+            &v1_config
+        ));
     }
 }

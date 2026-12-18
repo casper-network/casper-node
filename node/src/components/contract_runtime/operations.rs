@@ -2,15 +2,24 @@ pub(crate) mod wasm_v2_request;
 
 use casper_executor_wasm::ExecutorV2;
 use itertools::Itertools;
-use std::{collections::BTreeMap, convert::TryInto, sync::Arc, time::Instant};
+use parking_lot::RwLock;
+use std::{
+    cell::RefCell, collections::BTreeMap, convert::TryInto, rc::Rc, sync::Arc, time::Instant,
+};
 use tracing::{debug, error, info, trace, warn};
 use wasm_v2_request::{WasmV2Request, WasmV2Result};
 
 use casper_execution_engine::engine_state::{
     BlockInfo, ExecutionEngineV1, WasmV1Request, WasmV1Result,
 };
+use casper_executor_evm::{
+    BlockContext as EvmBlockContext, CallRequest as EvmExecutorCallRequest,
+    CallValidation as EvmCallValidation, Error as EvmExecutorError, EvmExecutor,
+    ExecuteKind as EvmExecuteKind, ExecuteRequest as EvmExecuteRequest,
+    ExecutionStatus as EvmExecutionStatus,
+};
 use casper_storage::{
-    block_store::types::ApprovalsHashes,
+    block_store::{lmdb::LmdbBlockStore, types::ApprovalsHashes},
     data_access_layer::{
         balance::BalanceHandling,
         mint::{BalanceIdentifierTransferArgs, BurnRequest},
@@ -21,23 +30,35 @@ use casper_storage::{
         EraValidatorsRequest, EraValidatorsResult, EvictItem, FeeRequest, FeeResult, FlushRequest,
         HandleFeeMode, HandleFeeRequest, HandleRefundMode, HandleRefundRequest,
         InsufficientBalanceHandling, ProofHandling, PruneRequest, PruneResult, StepRequest,
-        StepResult, TransferRequest,
+        StepResult, SystemEntityRegistryPayload, SystemEntityRegistryRequest,
+        SystemEntityRegistryResult, SystemEntityRegistrySelector, TransferRequest,
     },
     global_state::state::{
         lmdb::LmdbGlobalState, scratch::ScratchGlobalState, CommitProvider, ScratchProvider,
         StateProvider, StateReader,
     },
-    system::runtime_native::Config as NativeRuntimeConfig,
-    tracking_copy::TrackingCopyEntityExt,
+    system::{
+        mint::Mint,
+        runtime_native::{Config as NativeRuntimeConfig, Id as NativeRuntimeId, RuntimeNative},
+    },
+    tracking_copy::{TrackingCopyEntityExt, TrackingCopyError},
+    AddressGenerator, TrackingCopy,
 };
 use casper_types::{
-    bytesrepr::{self, ToBytes, U32_SERIALIZED_LENGTH},
+    account::{Account, AccountHash},
+    bytesrepr::{self, Bytes, ToBytes, U32_SERIALIZED_LENGTH},
+    contracts::NamedKeys,
+    evm::{
+        Address as EvmAddress, HaltReason as EvmHaltReason, Hash as EvmHash, Receipt as EvmReceipt,
+        ReceiptStatus as EvmReceiptStatus,
+    },
     execution::{Effects, ExecutionResult, TransformKindV2, TransformV2},
-    system::handle_payment::ARG_AMOUNT,
+    system::{handle_payment::ARG_AMOUNT, MINT},
     BlockHash, BlockHeader, BlockTime, BlockV2, CLValue, Chainspec, ChecksumRegistry, Digest,
-    EntityAddr, EraEndV2, EraId, FeeHandling, Gas, InvalidTransaction, InvalidTransactionV1, Key,
-    Motes, ProtocolVersion, PublicKey, RefundHandling, TimeDiff, Transaction,
-    TransactionEntryPoint, AUCTION_LANE_ID, MINT_LANE_ID, U512,
+    EntityAddr, EraEndV2, EraId, EvmTransactionError as CasperEvmTransactionError, FeeHandling,
+    Gas, InvalidTransaction, InvalidTransactionV1, Key, Motes, Phase, ProtocolVersion, PublicKey,
+    RefundHandling, StoredValue, TimeDiff, Timestamp, Transaction, TransactionEntryPoint,
+    AUCTION_LANE_ID, MINT_LANE_ID, U512,
 };
 
 use super::{
@@ -51,6 +72,526 @@ use crate::{
     contract_runtime::types::ExecutionArtifactBuilder,
     types::{self, Chunkable, ExecutableBlock, InternalEraReport, MetaTransaction},
 };
+
+fn evm_block_context(
+    chainspec: &Chainspec,
+    block_height: u64,
+    block_time: BlockTime,
+    proposer: &PublicKey,
+    prevrandao: EvmHash,
+) -> EvmBlockContext {
+    EvmBlockContext {
+        number: block_height,
+        timestamp: block_time.value() / 1000,
+        beneficiary: EvmAddress::from_block_proposer_public_key(proposer),
+        gas_limit: Some(chainspec.evm_config.block_gas_limit),
+        base_fee: Some(chainspec.evm_config.base_fee_wei()),
+        prevrandao,
+    }
+}
+
+fn evm_prevrandao(parent_seed: Digest) -> EvmHash {
+    EvmHash::new(parent_seed.value())
+}
+
+fn speculative_evm_prevrandao(
+    block_store: &LmdbBlockStore,
+    block_header: &BlockHeader,
+    is_unsigned_call: bool,
+) -> Result<EvmHash, String> {
+    if !is_unsigned_call {
+        return Ok(evm_prevrandao(*block_header.accumulated_seed()));
+    }
+    if block_header.height() == 0 {
+        // The genesis block has no parent, so there is no PREVRANDAO value to return.
+        return Ok(EvmHash::ZERO);
+    }
+
+    let parent_hash = *block_header.parent_hash();
+    let parent_header = block_store
+        .read_block_header_by_hash(parent_hash)
+        .map_err(|error| format!("failed to read PREVRANDAO parent {parent_hash}: {error}"))?
+        .ok_or_else(|| format!("PREVRANDAO parent block {parent_hash} not found"))?;
+
+    Ok(evm_prevrandao(*parent_header.accumulated_seed()))
+}
+
+fn evm_precondition_receipt(effective_gas_price: u128) -> EvmReceipt {
+    EvmReceipt {
+        status: EvmReceiptStatus::Halt(EvmHaltReason::Unknown),
+        gas_used: 0,
+        effective_gas_price,
+        contract_address: None,
+        logs: Vec::new(),
+    }
+}
+
+fn execution_min_cost(
+    is_evm: bool,
+    gas_limit: Gas,
+    cost: U512,
+    baseline_motes_amount: U512,
+) -> U512 {
+    let min_cost = gas_limit.value().min(baseline_motes_amount);
+    // EVM cost is already converted to motes. Do not let the raw EVM gas
+    // limit raise the minimum above the maximum converted fee.
+    if is_evm {
+        min_cost.min(cost)
+    } else {
+        min_cost
+    }
+}
+
+fn evm_consumed_gas(status: EvmExecutionStatus, gas_used: u64, gas_limit: u64) -> u64 {
+    match status {
+        EvmExecutionStatus::Success | EvmExecutionStatus::Revert => gas_used,
+        EvmExecutionStatus::Halt(_) => gas_limit,
+    }
+}
+
+fn evm_transaction_precondition_failure<R, S>(
+    data_access_layer: &DataAccessLayer<S>,
+    tracking_copy: &mut TrackingCopy<R>,
+    protocol_version: ProtocolVersion,
+    chainspec: &Chainspec,
+    block_context: EvmBlockContext,
+    transaction: &MetaTransaction,
+    identity_plan: EvmIdentityPlan,
+) -> Result<Option<CasperEvmTransactionError>, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    let evm_transaction = transaction
+        .as_evm()
+        .ok_or(BlockExecutionError::InvalidTransactionVariant)?;
+    // Transactions obtained while validating a proposed block do not necessarily pass through
+    // the transaction acceptor. Repeat its chainspec checks so network-reachable policy failures
+    // are recorded on the transaction instead of reaching payment or execution.
+    let block_timestamp = Timestamp::from(block_context.timestamp.saturating_mul(1_000));
+    if let Err(error) =
+        transaction.is_config_compliant(chainspec, TimeDiff::default(), block_timestamp)
+    {
+        return match error {
+            InvalidTransaction::Evm(error) => Ok(Some(error)),
+            error => Err(BlockExecutionError::TransactionConversion(
+                error.to_string(),
+            )),
+        };
+    }
+
+    // Execution applies this plan immediately before entering the EVM. Apply it
+    // only to this disposable tracking copy so validation sees the same caller
+    // identity without committing identity state for a rejected transaction.
+    apply_evm_identity_plan(tracking_copy, protocol_version, identity_plan)?;
+
+    let result = EvmExecutor::new(chainspec.evm_config.clone()).validate_transaction(
+        data_access_layer,
+        tracking_copy,
+        EvmExecuteRequest {
+            block: block_context,
+            kind: EvmExecuteKind::Transaction(Box::new(evm_transaction.clone())),
+        },
+    );
+    let invalid_request = match result {
+        Ok(()) => return Ok(None),
+        Err(EvmExecutorError::Disabled) => CasperEvmTransactionError::Disabled,
+        Err(EvmExecutorError::InvalidTransaction(error)) => error,
+        Err(EvmExecutorError::Transaction(error)) => CasperEvmTransactionError::Validation(error),
+        Err(error) => {
+            return Err(BlockExecutionError::TransactionConversion(
+                error.to_string(),
+            ))
+        }
+    };
+    Ok(Some(invalid_request))
+}
+
+#[derive(Clone, Debug)]
+struct EvmOriginResolution {
+    // Concrete payer selected before payment checks. This is deliberately a
+    // data-access balance identifier, not an EVM-specific balance mode, so
+    // the rest of block execution can use the normal hold/refund/fee
+    // machinery.
+    balance_identifier: BalanceIdentifier,
+    // State mutation to perform later, inside the same tracking copy as EVM
+    // execution. Origin resolution itself is read-only so a rejected
+    // transaction does not create accounts or links as a side effect.
+    identity_plan: EvmIdentityPlan,
+}
+
+impl EvmOriginResolution {
+    fn new(balance_identifier: BalanceIdentifier, identity_plan: EvmIdentityPlan) -> Self {
+        Self {
+            balance_identifier,
+            identity_plan,
+        }
+    }
+}
+
+/// Deferred write needed to make an EVM sender's identity explicit in global state.
+///
+/// The runtime makes this decision because it has both pieces of context the
+/// executor should not need: the recovered transaction signer and the Casper
+/// account view at the current state root.
+#[derive(Clone, Copy, Debug)]
+enum EvmIdentityPlan {
+    /// No identity write is needed. Either the identity already exists, or the
+    /// address must remain EVM-native.
+    None,
+    /// The EVM address has no identity pointer yet, but the recovered signer
+    /// already has a Casper account. Link the address to that account hash.
+    LinkExisting {
+        address: EvmAddress,
+        account_hash: AccountHash,
+    },
+    /// Neither an identity pointer nor a Casper account exists for the
+    /// recovered signer. Create the Casper account and then link the EVM
+    /// address to it.
+    CreateAccount {
+        address: EvmAddress,
+        account_hash: AccountHash,
+        main_purse: casper_types::URef,
+    },
+}
+
+/// Resolves the payer and any deferred identity write for a signed EVM transaction.
+///
+/// This function only reads state. That matters because it runs before payment
+/// preconditions are known to pass. If execution is later allowed, the returned
+/// [`EvmIdentityPlan`] is applied in the tracking copy used for EVM execution.
+fn resolve_evm_origin(
+    scratch_state: &ScratchGlobalState,
+    state_root_hash: Digest,
+    protocol_version: ProtocolVersion,
+    transaction: &casper_types::EvmTransaction,
+) -> Result<EvmOriginResolution, BlockExecutionError> {
+    let address = transaction.from();
+    // The signer gives us a Casper `AccountHash` preimage from the secp256k1
+    // public key. That account hash is not derivable from the 20-byte EVM
+    // address alone, so identity linking must happen while the signed
+    // transaction is available.
+    let signer = transaction
+        .signer()
+        .map_err(|error| BlockExecutionError::TransactionConversion(error.to_string()))?;
+    let account_hash = signer.to_account_hash();
+    // Native EVM identities use a deterministic purse derived from the EVM
+    // address. Linked Casper accounts use the account's existing main purse
+    // instead, so the same key pair can spend the same funds from Casper and
+    // Ethereum-style transaction paths.
+    let deterministic_purse = casper_types::evm::deterministic_purse(address);
+    let mut tracking_copy = scratch_state
+        .tracking_copy(state_root_hash)?
+        .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+
+    // `EvmAddr::Account` is now only an identity pointer. It is either
+    // `Key::Account` for a linked Casper account or `Key::URef` for an
+    // EVM-native purse identity.
+    let identity_key = Key::Evm(casper_types::EvmAddr::Account(address));
+    match tracking_copy
+        .read(&identity_key)
+        .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?
+    {
+        Some(StoredValue::CLValue(cl_value)) => {
+            let key = cl_value
+                .into_t::<Key>()
+                .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
+            match key {
+                // Existing bridge records are authoritative. Once an EVM
+                // address is linked, the payer is the linked Casper account's
+                // main purse.
+                Key::Account(account_hash) => Ok(EvmOriginResolution::new(
+                    BalanceIdentifier::Account(account_hash),
+                    EvmIdentityPlan::None,
+                )),
+                // Existing EVM-native identities keep paying from their stored
+                // purse. We may still plan an upgrade to a Casper link, but
+                // only when doing so cannot steal a contract identity or move
+                // balances between distinct purses.
+                Key::URef(purse) => {
+                    let identity_plan = resolve_evm_native_identity_plan(
+                        &mut tracking_copy,
+                        protocol_version,
+                        address,
+                        account_hash,
+                        purse,
+                        deterministic_purse,
+                    )?;
+                    Ok(EvmOriginResolution::new(
+                        BalanceIdentifier::Purse(purse),
+                        identity_plan,
+                    ))
+                }
+                other => Err(BlockExecutionError::PaymentError(format!(
+                    "invalid EVM account identity key: {other}"
+                ))),
+            }
+        }
+        Some(stored_value) => Err(BlockExecutionError::PaymentError(format!(
+            "unexpected stored value for {identity_key}: expected StoredValue::CLValue(Key), found {}",
+            stored_value.type_name()
+        ))),
+        None => {
+            // No identity pointer plus non-empty EVM code means this address is
+            // already a contract/runtime-created EVM account. Contracts do not
+            // have a signing key, so they must remain EVM-native.
+            if evm_account_has_code(&mut tracking_copy, address)? {
+                return Ok(EvmOriginResolution::new(
+                    BalanceIdentifier::Purse(deterministic_purse),
+                    EvmIdentityPlan::None,
+                ));
+            }
+            match account_main_purse(&mut tracking_copy, protocol_version, account_hash)? {
+                // A Casper account exists for the recovered signer, but the EVM
+                // address has not been seen before. Use the account for payment
+                // immediately and write the bridge only if execution proceeds.
+                Some(_) => Ok(EvmOriginResolution::new(
+                    BalanceIdentifier::Account(account_hash),
+                    EvmIdentityPlan::LinkExisting {
+                        address,
+                        account_hash,
+                    },
+                )),
+                // First use of this signing pair on both sides. Runtime will
+                // create a Casper account whose main purse is the deterministic
+                // EVM purse, then write the bridge record.
+                None => Ok(EvmOriginResolution::new(
+                    BalanceIdentifier::Purse(deterministic_purse),
+                    EvmIdentityPlan::CreateAccount {
+                        address,
+                        account_hash,
+                        main_purse: deterministic_purse,
+                    },
+                )),
+            }
+        }
+    }
+}
+
+fn resolve_evm_native_identity_plan<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    protocol_version: ProtocolVersion,
+    address: EvmAddress,
+    account_hash: AccountHash,
+    purse: casper_types::URef,
+    deterministic_purse: casper_types::URef,
+) -> Result<EvmIdentityPlan, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    // Do not overwrite contract identities, and do not turn an arbitrary purse
+    // identity into a Casper account link. The only EVM-native identity that is
+    // safe to link is the deterministic purse for this address.
+    if evm_account_has_code(tracking_copy, address)? || purse.addr() != deterministic_purse.addr() {
+        return Ok(EvmIdentityPlan::None);
+    }
+
+    match account_main_purse(tracking_copy, protocol_version, account_hash)? {
+        // If the recovered Casper account already uses the same deterministic
+        // purse, replacing the pointer with `Key::Account` preserves the balance
+        // location and lets Casper-native flows see the account identity.
+        Some(main_purse) if main_purse.addr() == purse.addr() => {
+            Ok(EvmIdentityPlan::LinkExisting {
+                address,
+                account_hash,
+            })
+        }
+        // A Casper account exists, but its main purse differs from the existing
+        // EVM-native purse. Keep the EVM-native identity to avoid moving funds
+        // or changing ownership semantics behind the user's back.
+        Some(_) => Ok(EvmIdentityPlan::None),
+        // No Casper account exists yet, so creating one backed by the existing
+        // deterministic purse preserves balances while giving the signer a
+        // Casper account identity.
+        None => Ok(EvmIdentityPlan::CreateAccount {
+            address,
+            account_hash,
+            main_purse: purse,
+        }),
+    }
+}
+
+fn evm_account_has_code<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    address: EvmAddress,
+) -> Result<bool, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    // Code hash is the cheap contract/EOA discriminator for an EVM address. A
+    // non-empty code hash means the address is not a user-controlled signing
+    // identity, so runtime must not create or link a Casper account for it.
+    let key = Key::Evm(casper_types::EvmAddr::CodeHash(address));
+    match tracking_copy
+        .read(&key)
+        .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?
+    {
+        Some(StoredValue::CLValue(cl_value)) => {
+            let code_hash = cl_value
+                .into_t::<casper_types::evm::Hash>()
+                .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
+            Ok(code_hash != casper_types::evm::EMPTY_CODE_HASH)
+        }
+        Some(stored_value) => Err(BlockExecutionError::PaymentError(format!(
+            "unexpected stored value for {key}: expected StoredValue::CLValue(evm::Hash), found {}",
+            stored_value.type_name()
+        ))),
+        None => Ok(false),
+    }
+}
+
+fn read_evm_nonce<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    address: EvmAddress,
+) -> Result<Option<u64>, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    let key = Key::Evm(casper_types::EvmAddr::Nonce(address));
+    match tracking_copy
+        .read(&key)
+        .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?
+    {
+        Some(StoredValue::CLValue(cl_value)) => cl_value
+            .into_t::<u64>()
+            .map(Some)
+            .map_err(|error| BlockExecutionError::PaymentError(error.to_string())),
+        Some(stored_value) => Err(BlockExecutionError::PaymentError(format!(
+            "unexpected stored value for {key}: expected StoredValue::CLValue(u64), found {}",
+            stored_value.type_name()
+        ))),
+        None => Ok(None),
+    }
+}
+
+fn evm_account_has_nonce<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    address: EvmAddress,
+) -> Result<bool, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    Ok(read_evm_nonce(tracking_copy, address)?.is_some())
+}
+
+fn account_main_purse<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    protocol_version: ProtocolVersion,
+    account_hash: AccountHash,
+) -> Result<Option<casper_types::URef>, BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    // Runtime footprints cover both legacy `StoredValue::Account` accounts and
+    // addressable-entity-backed accounts, so this is the authoritative account
+    // existence check for identity linking.
+    match tracking_copy.runtime_footprint_by_account_hash(protocol_version, account_hash) {
+        Ok((_, entity)) => entity
+            .main_purse()
+            .map(Some)
+            .ok_or_else(|| BlockExecutionError::PaymentError("missing account main purse".into())),
+        Err(TrackingCopyError::KeyNotFound(_)) => Ok(None),
+        Err(error) => Err(BlockExecutionError::PaymentError(error.to_string())),
+    }
+}
+
+fn apply_evm_proposer_identity<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    protocol_version: ProtocolVersion,
+    proposer: &PublicKey,
+) -> Result<(), BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    let address = EvmAddress::from_block_proposer_public_key(proposer);
+    let account_hash = proposer.to_account_hash();
+    if account_main_purse(tracking_copy, protocol_version, account_hash)?.is_none() {
+        return Ok(());
+    }
+
+    let identity_key = Key::Evm(casper_types::EvmAddr::Account(address));
+    match tracking_copy
+        .read(&identity_key)
+        .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?
+    {
+        Some(StoredValue::CLValue(cl_value)) => {
+            let identity = cl_value
+                .into_t::<Key>()
+                .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
+            match identity {
+                Key::Account(_) | Key::URef(_) => Ok(()),
+                other => Err(BlockExecutionError::PaymentError(format!(
+                    "invalid EVM account identity key: {other}"
+                ))),
+            }
+        }
+        Some(stored_value) => Err(BlockExecutionError::PaymentError(format!(
+            "unexpected stored value for {identity_key}: expected StoredValue::CLValue(Key), found {}",
+            stored_value.type_name()
+        ))),
+        None => {
+            if evm_account_has_code(tracking_copy, address)?
+                || evm_account_has_nonce(tracking_copy, address)?
+            {
+                return Ok(());
+            }
+            write_evm_identity(tracking_copy, address, Key::Account(account_hash))
+        }
+    }
+}
+
+fn apply_evm_identity_plan<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    protocol_version: ProtocolVersion,
+    plan: EvmIdentityPlan,
+) -> Result<(), BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    // Identity writes are intentionally delayed until after payment
+    // preconditions pass. They are applied to the same tracking copy as EVM
+    // execution so the identity record and nonce/code/storage updates commit or
+    // discard together.
+    match plan {
+        EvmIdentityPlan::None => Ok(()),
+        EvmIdentityPlan::LinkExisting {
+            address,
+            account_hash,
+        } => write_evm_identity(tracking_copy, address, Key::Account(account_hash)),
+        EvmIdentityPlan::CreateAccount {
+            address,
+            account_hash,
+            main_purse,
+        } => {
+            // Another transaction in the same block may have already created
+            // the account through this scratch state. Avoid recreating it, but
+            // still write the EVM identity pointer below.
+            if account_main_purse(tracking_copy, protocol_version, account_hash)?.is_none() {
+                let account = Account::create(account_hash, NamedKeys::new(), main_purse);
+                tracking_copy
+                    .create_addressable_entity_from_account(account, protocol_version)
+                    .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
+            }
+            write_evm_identity(tracking_copy, address, Key::Account(account_hash))
+        }
+    }
+}
+
+fn write_evm_identity<R>(
+    tracking_copy: &mut TrackingCopy<R>,
+    address: EvmAddress,
+    identity: Key,
+) -> Result<(), BlockExecutionError>
+where
+    R: StateReader<Key, StoredValue, Error = casper_storage::global_state::error::Error>,
+{
+    // Keep the bridge record minimal: a CLValue containing the identity `Key`.
+    // Nonce, code hash, bytecode, and storage live under their own EVM keys.
+    let key = Key::Evm(casper_types::EvmAddr::Account(address));
+    let cl_value = CLValue::from_t(identity)
+        .map_err(|error| BlockExecutionError::PaymentError(error.to_string()))?;
+    tracking_copy.write(key, StoredValue::CLValue(cl_value));
+    Ok(())
+}
 
 /// Executes a finalized block.
 #[allow(clippy::too_many_arguments)]
@@ -208,6 +749,8 @@ pub fn execute_finalized_block(
     }
 
     for stored_transaction in executable_block.transactions {
+        let evm_transaction = stored_transaction.as_evm();
+        let is_evm = evm_transaction.is_some();
         let transaction = MetaTransaction::from_transaction(
             &stored_transaction,
             chainspec.core_config.pricing_handling,
@@ -215,11 +758,8 @@ pub fn execute_finalized_block(
         )
         .map_err(|err| BlockExecutionError::TransactionConversion(err.to_string()))?;
 
-        let initiator_addr = transaction.initiator_addr();
-        let transaction_hash = transaction.hash();
-        let transaction_args = transaction.session_args().clone();
-        let entry_point = transaction.entry_point();
-        let authorization_keys = transaction.signers();
+        let transaction_hash = stored_transaction.hash();
+        let authorization_keys = stored_transaction.authorization_keys();
 
         /*
         we solve for halting state using a `gas limit` which is the maximum amount of
@@ -243,47 +783,63 @@ pub fn execute_finalized_block(
         we check these top level concerns early so that we can skip if there is an error
         */
 
+        let lane_id = transaction.transaction_lane();
+
         let mut artifact_builder = {
             // NOTE: this is the allowed computation limit (gas limit)
-            let gas_limit = match transaction.gas_limit(chainspec) {
-                Ok(gas) => gas,
-                Err(ite) => {
-                    debug!(%transaction_hash, %ite, "invalid transaction (gas limit)");
-                    artifacts.push(
-                        ExecutionArtifactBuilder::pre_condition_failure(
-                            &stored_transaction,
-                            current_gas_price,
-                            ite,
-                        )
-                        .build(),
-                    );
-                    continue;
+            let gas_limit = if let Some(evm_transaction) = evm_transaction {
+                Gas::new(evm_transaction.gas_limit())
+            } else {
+                match transaction.gas_limit(chainspec) {
+                    Ok(gas) => gas,
+                    Err(ite) => {
+                        debug!(%transaction_hash, %ite, "invalid transaction (gas limit)");
+                        artifacts.push(
+                            ExecutionArtifactBuilder::pre_condition_failure(
+                                &stored_transaction,
+                                current_gas_price,
+                                ite,
+                            )
+                            .build(),
+                        );
+                        continue;
+                    }
                 }
             };
 
-            // NOTE: this is the actual adjusted cost that we charge for (gas limit * gas price)
-            let cost = match stored_transaction.gas_cost(
-                chainspec,
-                transaction.transaction_lane(),
-                current_gas_price,
-            ) {
-                Ok(motes) => motes.value(),
-                Err(ite) => {
-                    debug!(%transaction_hash, "invalid transaction (motes conversion)");
-                    artifacts.push(
-                        ExecutionArtifactBuilder::pre_condition_failure(
-                            &stored_transaction,
-                            current_gas_price,
-                            ite,
+            // NOTE: this is the maximum adjusted cost reserved before execution.
+            // Native transactions use gas limit * Casper gas price. EVM
+            // transactions reserve gas limit * the transaction's signed maximum
+            // price, converted from wei to motes. Post-processing applies the
+            // chainspec's refund and fee handling to the unused amount.
+            let cost = if let Some(evm_transaction) = evm_transaction {
+                evm_transaction
+                    .max_fee_amount(&chainspec.evm_config.fee_config())
+                    .ok_or_else(|| {
+                        BlockExecutionError::PaymentError(
+                            "EVM fee amount overflowed U512".to_string(),
                         )
-                        .build(),
-                    );
-                    continue;
+                    })?
+            } else {
+                match stored_transaction.gas_cost(chainspec, lane_id, current_gas_price) {
+                    Ok(motes) => motes.value(),
+                    Err(ite) => {
+                        debug!(%transaction_hash, "invalid transaction (motes conversion)");
+                        artifacts.push(
+                            ExecutionArtifactBuilder::pre_condition_failure(
+                                &stored_transaction,
+                                current_gas_price,
+                                ite,
+                            )
+                            .build(),
+                        );
+                        continue;
+                    }
                 }
             };
 
             // this is the minimum we will charge, even if 0 is consumed
-            let min_cost = gas_limit.value().min(baseline_motes_amount);
+            let min_cost = execution_min_cost(is_evm, gas_limit, cost, baseline_motes_amount);
             ExecutionArtifactBuilder::new(
                 &stored_transaction,
                 gas_limit,
@@ -293,10 +849,63 @@ pub fn execute_finalized_block(
             )
         };
 
+        // EVM transactions only execute when their nonce is exactly the sender's next nonce.
+        // The acceptor admits future nonces (up to `evm.max_nonce_gap`) and proposers are
+        // trusted, not required, to order a sender's transactions by nonce. Execution follows
+        // block order as-is, so a transaction that arrives here out of sequence (a gap, a
+        // duplicate, or a misordered proposal) is failed without being charged or touching
+        // state, instead of reaching revm's nonce check.
+        if let Some(evm_transaction) = evm_transaction {
+            let expected = {
+                let mut tracking_copy = scratch_state
+                    .tracking_copy(state_root_hash)?
+                    .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+                read_evm_nonce(&mut tracking_copy, evm_transaction.from())?.unwrap_or(0)
+            };
+            let actual = evm_transaction.nonce();
+            if actual != expected {
+                info!(
+                    %transaction_hash,
+                    sender = %evm_transaction.from(),
+                    "EVM transaction failed: {}",
+                    CasperEvmTransactionError::InvalidNonce { expected, actual }
+                );
+                let effective_gas_price =
+                    evm_transaction.effective_gas_price(chainspec.evm_config.base_fee_wei());
+                artifact_builder.with_zero_cost().with_evm_receipt(
+                    evm_precondition_receipt(effective_gas_price),
+                    U512::zero(),
+                    Effects::new(),
+                );
+                artifacts.push(artifact_builder.build());
+                continue;
+            }
+        }
+
         let is_standard_payment = transaction.is_standard_payment();
         let is_custom_payment = !is_standard_payment && transaction.is_custom_payment();
         let is_v1_wasm = transaction.is_v1_wasm();
         let is_v2_wasm = transaction.is_v2_wasm();
+        let initiator_addr = stored_transaction.initiator_addr();
+        let evm_origin_resolution = if let Some(evm_transaction) = evm_transaction {
+            Some(resolve_evm_origin(
+                &scratch_state,
+                state_root_hash,
+                protocol_version,
+                evm_transaction,
+            )?)
+        } else {
+            None
+        };
+        let payer_balance_identifier = if let Some(resolution) = &evm_origin_resolution {
+            resolution.balance_identifier.clone()
+        } else {
+            initiator_addr
+                .clone()
+                .try_into()
+                .map_err(|_| BlockExecutionError::InvalidTransactionVariant)?
+        };
+
         let refund_purse_active = is_custom_payment;
 
         // Authorize the declared initiator against the transaction's signer set *before* any
@@ -304,43 +913,51 @@ pub fn execute_finalized_block(
         // by an unrelated key) reaches block execution, contract-runtime selects the victim as
         // the standard-payment payer, the Wasm execution then fails with Authorization, and fee
         // finalization charges the victim's main purse for the full declared payment amount.
-        let initiator_account_hash = initiator_addr.clone().account_hash();
-        if initiator_account_hash != PublicKey::System.to_account_hash() {
-            let administrative_accounts: std::collections::BTreeSet<
-                casper_types::account::AccountHash,
-            > = chainspec
-                .core_config
-                .administrators
-                .iter()
-                .map(|pk| pk.to_account_hash())
-                .collect();
-            let admin_signed = !administrative_accounts.is_empty()
-                && administrative_accounts
-                    .intersection(&authorization_keys)
-                    .next()
-                    .is_some();
-            if !admin_signed {
-                let mut tc = match scratch_state.tracking_copy(state_root_hash) {
-                    Ok(Some(tc)) => tc,
-                    Ok(None) => return Err(BlockExecutionError::RootNotFound(state_root_hash)),
-                    Err(err) => {
-                        return Err(BlockExecutionError::BlockGlobal(format!("{:?}", err)));
+        //
+        // EVM transactions are exempt: their sender is recovered from the EVM signature and is
+        // validated by the EVM precondition checks instead of a Casper signer set.
+        if !is_evm {
+            let Some(initiator_account_hash) = initiator_addr.account_hash() else {
+                debug!(%transaction_hash, "non-EVM transaction without an account-hash initiator; skipping payment/fee");
+                artifact_builder.with_error_message("Authorization failure".to_string());
+                artifacts.push(artifact_builder.build());
+                continue;
+            };
+            if initiator_account_hash != PublicKey::System.to_account_hash() {
+                let administrative_accounts: std::collections::BTreeSet<AccountHash> = chainspec
+                    .core_config
+                    .administrators
+                    .iter()
+                    .map(|pk| pk.to_account_hash())
+                    .collect();
+                let admin_signed = !administrative_accounts.is_empty()
+                    && administrative_accounts
+                        .intersection(&authorization_keys)
+                        .next()
+                        .is_some();
+                if !admin_signed {
+                    let mut tc = match scratch_state.tracking_copy(state_root_hash) {
+                        Ok(Some(tc)) => tc,
+                        Ok(None) => return Err(BlockExecutionError::RootNotFound(state_root_hash)),
+                        Err(err) => {
+                            return Err(BlockExecutionError::BlockGlobal(format!("{:?}", err)));
+                        }
+                    };
+                    let authorized = match tc
+                        .runtime_footprint_by_account_hash(protocol_version, initiator_account_hash)
+                    {
+                        Ok((_addr, footprint)) => {
+                            footprint.can_authorize(&authorization_keys)
+                                && footprint.can_deploy_with(&authorization_keys)
+                        }
+                        Err(_) => false,
+                    };
+                    if !authorized {
+                        debug!(%transaction_hash, "forged-initiator authorization failure; skipping payment/fee");
+                        artifact_builder.with_error_message("Authorization failure".to_string());
+                        artifacts.push(artifact_builder.build());
+                        continue;
                     }
-                };
-                let authorized = match tc
-                    .runtime_footprint_by_account_hash(protocol_version, initiator_account_hash)
-                {
-                    Ok((_addr, footprint)) => {
-                        footprint.can_authorize(&authorization_keys)
-                            && footprint.can_deploy_with(&authorization_keys)
-                    }
-                    Err(_) => false,
-                };
-                if !authorized {
-                    debug!(%transaction_hash, "forged-initiator authorization failure; skipping payment/fee");
-                    artifact_builder.with_error_message("Authorization failure".to_string());
-                    artifacts.push(artifact_builder.build());
-                    continue;
                 }
             }
         }
@@ -351,7 +968,7 @@ pub fn execute_finalized_block(
             let initial_balance_result = scratch_state.balance(BalanceRequest::new(
                 state_root_hash,
                 protocol_version,
-                initiator_addr.clone().into(),
+                payer_balance_identifier.clone(),
                 balance_handling,
                 ProofHandling::NoProofs,
             ));
@@ -364,6 +981,16 @@ pub fn execute_finalized_block(
                 }
                 trace!(%transaction_hash, "insufficient initial balance");
                 debug!(%transaction_hash, ?initial_balance_result, %baseline_motes_amount, "insufficient initial balance");
+                if let Some(evm_transaction) = evm_transaction {
+                    artifact_builder.with_zero_cost().with_evm_receipt(
+                        evm_precondition_receipt(
+                            evm_transaction
+                                .effective_gas_price(chainspec.evm_config.base_fee_wei()),
+                        ),
+                        U512::zero(),
+                        Effects::new(),
+                    );
+                }
                 artifacts.push(artifact_builder.build());
                 // only reads have happened so far, and we can't charge due
                 // to insufficient balance, so move on with no effects committed
@@ -382,7 +1009,7 @@ pub fn execute_finalized_block(
                 protocol_version,
                 transaction_hash,
                 HandleRefundMode::SetRefundPurse {
-                    target: Box::new(initiator_addr.clone().into()),
+                    target: Box::new(payer_balance_identifier.clone()),
                 },
             );
             let handle_refund_result = scratch_state.handle_refund(handle_refund_request);
@@ -409,17 +1036,32 @@ pub fn execute_finalized_block(
         // not handed fresh to the session phase.
         let mut custom_payment_remaining_spending_limit: Option<U512> = None;
         let mut balance_identifier = {
-            if is_standard_payment {
+            if is_evm {
+                // EVM transactions intentionally do not participate in Casper custom payment
+                // or refund-purse setup. Ethereum payloads carry a gas limit and gas price fields,
+                // but this chain still owns the fee/refund policy through the same chainspec
+                // settings used by Deploy and native Transaction::V1 payloads. The EVM sender's
+                // main purse is therefore the payer for the processing hold, refund
+                // calculation, and final fee handling, while revm runs with gas fee
+                // charging disabled and only mutates EVM nonce, code, storage,
+                // logs, creates, and value transfers.
+                payer_balance_identifier.clone()
+            } else if is_standard_payment {
                 let contract_might_pay =
                     addressable_entity_enabled && transaction.is_contract_by_hash_invocation();
 
                 if contract_might_pay {
-                    match invoked_contract_will_pay(&scratch_state, state_root_hash, &transaction) {
+                    match invoked_contract_will_pay(
+                        &scratch_state,
+                        state_root_hash,
+                        protocol_version,
+                        &transaction,
+                    ) {
                         Ok(Some(entity_addr)) => BalanceIdentifier::Entity(entity_addr),
                         Ok(None) => {
                             // the initiating account pays using its main purse
                             trace!(%transaction_hash, "direct invocation with account payment");
-                            initiator_addr.clone().into()
+                            payer_balance_identifier.clone()
                         }
                         Err(err) => {
                             trace!(%transaction_hash, "failed to resolve contract self payment");
@@ -427,20 +1069,22 @@ pub fn execute_finalized_block(
                                 .with_state_result_error(err)
                                 .map_err(|_| BlockExecutionError::RootNotFound(state_root_hash))?;
                             BalanceIdentifier::PenalizedAccount(
-                                initiator_addr.clone().account_hash(),
+                                initiator_addr
+                                    .account_hash()
+                                    .ok_or(BlockExecutionError::InvalidTransactionVariant)?,
                             )
                         }
                     }
                 } else {
                     // the initiating account pays using its main purse
                     trace!(%transaction_hash, "account session with standard payment");
-                    initiator_addr.clone().into()
+                    payer_balance_identifier.clone()
                 }
             } else if is_v2_wasm {
                 // vm2 does not support custom payment, so it MUST be standard payment
                 // if transaction runtime is v2 then the initiating account will pay using
                 // the refund purse
-                initiator_addr.clone().into()
+                payer_balance_identifier.clone()
             } else if is_custom_payment {
                 // this is the custom payment flow
                 // the initiating account will pay, but wants to do so with a different purse or
@@ -525,7 +1169,7 @@ pub fn execute_finalized_block(
                         authorization_keys.clone(),
                         BalanceIdentifierTransferArgs::new(
                             None,
-                            initiator_addr.clone().into(),
+                            payer_balance_identifier.clone(),
                             BalanceIdentifier::Payment,
                             penalty_amount,
                             None,
@@ -588,7 +1232,11 @@ pub fn execute_finalized_block(
                     BalanceIdentifier::Payment
                 }
             } else {
-                BalanceIdentifier::PenalizedAccount(initiator_addr.clone().account_hash())
+                BalanceIdentifier::PenalizedAccount(
+                    initiator_addr
+                        .account_hash()
+                        .ok_or(BlockExecutionError::InvalidTransactionVariant)?,
+                )
             }
         };
 
@@ -612,20 +1260,76 @@ pub fn execute_finalized_block(
             post_payment_available
         };
         artifact_builder.with_available(transaction_available);
-        let lane_id = transaction.transaction_lane();
-
+        let is_valid_evm_request;
         let allow_execution = {
             let is_not_penalized = !balance_identifier.is_penalty();
+            // Transactions are accepted against a shared pre-state, but execute sequentially
+            // against the evolving block state. Run all EVM transaction preconditions here so
+            // any state-dependent mismatch becomes a per-transaction failure before a payment
+            // hold or other durable effect is created. This must also precede required-balance
+            // calculation: EVM validation rejects values that cannot be represented as motes,
+            // whereas required-balance calculation cannot report a transaction-scoped error.
+            is_valid_evm_request = if let (Some(_), Some(origin_resolution)) =
+                (evm_transaction, evm_origin_resolution.as_ref())
+            {
+                let block_context = evm_block_context(
+                    chainspec,
+                    block_height,
+                    block_time,
+                    &proposer,
+                    evm_prevrandao(parent_seed),
+                );
+                let mut tracking_copy = scratch_state
+                    .tracking_copy(state_root_hash)?
+                    .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+                match evm_transaction_precondition_failure(
+                    data_access_layer,
+                    &mut tracking_copy,
+                    protocol_version,
+                    chainspec,
+                    block_context,
+                    &transaction,
+                    origin_resolution.identity_plan,
+                )? {
+                    Some(invalid_request) => {
+                        debug!(%transaction_hash, %invalid_request, "invalid EVM request");
+                        artifact_builder.with_invalid_evm_request(&invalid_request);
+                        false
+                    }
+                    None => true,
+                }
+            } else {
+                true
+            };
             // in the case of custom payment, we do all payment processing up front after checking
             // if the initiator can cover the penalty payment, and then either charge the full
             // amount in the happy path or the penalty amount in the sad path...in whichever case
             // the sad path is handled by is_penalty and the balance in the payment purse is
             // the penalty payment or the full amount but is 'sufficient' either way
             let actual_cost = artifact_builder.actual_cost(); // use actual cost here
-            let is_sufficient_balance =
-                is_custom_payment || post_payment_balance_result.is_sufficient(actual_cost);
+            let is_sufficient_balance = if is_valid_evm_request {
+                let required_balance = if let Some(evm_transaction) = evm_transaction {
+                    evm_transaction
+                        .required_balance(actual_cost, &chainspec.evm_config.fee_config())
+                        .ok_or_else(|| {
+                            BlockExecutionError::PaymentError(
+                                "EVM value is not an exact mote amount or value plus fee overflowed U512"
+                                    .to_string(),
+                            )
+                        })?
+                } else {
+                    actual_cost
+                };
+                is_custom_payment || post_payment_balance_result.is_sufficient(required_balance)
+            } else {
+                // Preserve the EVM validation error already recorded on the artifact builder.
+                true
+            };
             let is_allowed_by_chainspec = chainspec.is_supported(lane_id);
-            let allow = is_not_penalized && is_sufficient_balance && is_allowed_by_chainspec;
+            let allow = is_not_penalized
+                && is_sufficient_balance
+                && is_allowed_by_chainspec
+                && is_valid_evm_request;
             if !allow {
                 let err_msg = {
                     if !is_sufficient_balance {
@@ -640,9 +1344,9 @@ pub fn execute_finalized_block(
                 if artifact_builder.error_message().is_none() {
                     artifact_builder.with_error_message(err_msg);
                 }
-                info!(%transaction_hash, ?balance_identifier, ?is_sufficient_balance, ?is_not_penalized, ?is_allowed_by_chainspec, "payment preprocessing unsuccessful");
+                info!(%transaction_hash, ?balance_identifier, ?is_sufficient_balance, ?is_not_penalized, ?is_allowed_by_chainspec, ?is_valid_evm_request, "payment preprocessing unsuccessful");
             } else {
-                debug!(%transaction_hash, ?balance_identifier, ?is_sufficient_balance, ?is_not_penalized, ?is_allowed_by_chainspec, "payment preprocessing successful");
+                debug!(%transaction_hash, ?balance_identifier, ?is_sufficient_balance, ?is_not_penalized, ?is_allowed_by_chainspec, ?is_valid_evm_request, "payment preprocessing successful");
             }
             allow
         };
@@ -670,6 +1374,7 @@ pub fn execute_finalized_block(
             trace!(%transaction_hash, ?lane_id, "eligible for execution");
             match lane_id {
                 lane_id if lane_id == MINT_LANE_ID => {
+                    let transaction_args = transaction.session_args();
                     let runtime_args = transaction_args
                         .as_named()
                         .ok_or(BlockExecutionError::InvalidTransactionArgs)?;
@@ -715,9 +1420,11 @@ pub fn execute_finalized_block(
                     }
                 }
                 lane_id if lane_id == AUCTION_LANE_ID => {
+                    let transaction_args = transaction.session_args();
                     let runtime_args = transaction_args
                         .as_named()
                         .ok_or(BlockExecutionError::InvalidTransactionArgs)?;
+                    let entry_point = transaction.entry_point();
                     match AuctionMethod::from_parts(entry_point, runtime_args, chainspec) {
                         Ok(auction_method) => {
                             let bidding_result = scratch_state.bidding(BiddingRequest::new(
@@ -747,6 +1454,102 @@ pub fn execute_finalized_block(
                             artifact_builder.with_auction_method_error(&ame);
                         }
                     };
+                }
+                _ if is_evm => {
+                    let evm_transaction = evm_transaction.expect("EVM transaction should exist");
+                    let base_fee_wei = chainspec.evm_config.base_fee_wei();
+                    let prevrandao = evm_prevrandao(parent_seed);
+                    let block_context = evm_block_context(
+                        chainspec,
+                        block_height,
+                        block_time,
+                        &proposer,
+                        prevrandao,
+                    );
+                    let request = EvmExecuteRequest {
+                        block: block_context,
+                        kind: EvmExecuteKind::Transaction(Box::new(evm_transaction.clone())),
+                    };
+                    let mut tracking_copy = scratch_state
+                        .tracking_copy(state_root_hash)?
+                        .ok_or(BlockExecutionError::RootNotFound(state_root_hash))?;
+                    if let Some(resolution) = &evm_origin_resolution {
+                        // Apply the deferred bridge/account creation only now,
+                        // after balance preconditions have allowed execution.
+                        // This keeps rejected EVM transactions from mutating
+                        // identity state and makes the identity write atomic
+                        // with the revm state transition below.
+                        apply_evm_identity_plan(
+                            &mut tracking_copy,
+                            protocol_version,
+                            resolution.identity_plan,
+                        )?;
+                    }
+                    apply_evm_proposer_identity(&mut tracking_copy, protocol_version, &proposer)?;
+                    let outcome = EvmExecutor::new(chainspec.evm_config.clone())
+                        .execute(data_access_layer, &mut tracking_copy, request)
+                        .map_err(|error| {
+                            BlockExecutionError::TransactionConversion(error.to_string())
+                        })?;
+                    let supply_reduction_motes =
+                        outcome.supply_reduction_motes().map_err(|error| {
+                            BlockExecutionError::EvmSupplyReduction(error.to_string())
+                        })?;
+                    // The executor already applied EVM burns and balance rounding. Call
+                    // mint without debiting a purse, using the same tracking copy so its
+                    // supply reduction commits with the EVM balance writes.
+                    // TODO: Move this mint runtime setup out of block execution once the
+                    // runtime refactor is complete.
+                    let execution_effects = if supply_reduction_motes.is_zero() {
+                        tracking_copy.effects()
+                    } else {
+                        let tracking_copy = Rc::new(RefCell::new(tracking_copy));
+                        let id = NativeRuntimeId::Transaction(transaction_hash);
+                        let phase = Phase::Session;
+                        let address_generator =
+                            Arc::new(RwLock::new(AddressGenerator::new(&id.seed(), phase)));
+                        let mut runtime = RuntimeNative::new_system_contract_runtime(
+                            native_runtime_config.clone(),
+                            protocol_version,
+                            id,
+                            address_generator,
+                            Rc::clone(&tracking_copy),
+                            phase,
+                            MINT,
+                        )
+                        .map_err(|error| {
+                            BlockExecutionError::EvmSupplyReduction(error.to_string())
+                        })?;
+                        runtime
+                            .reduce_total_supply(supply_reduction_motes)
+                            .map_err(|error| {
+                                BlockExecutionError::EvmSupplyReduction(error.to_string())
+                            })?;
+                        let effects = tracking_copy.borrow().effects();
+                        effects
+                    };
+                    state_root_hash =
+                        scratch_state.commit_effects(state_root_hash, execution_effects.clone())?;
+                    let effective_gas_price = evm_transaction.effective_gas_price(base_fee_wei);
+                    let consumed_gas = evm_consumed_gas(
+                        outcome.status,
+                        outcome.gas_used,
+                        evm_transaction.gas_limit(),
+                    );
+                    let consumed = evm_transaction
+                        .fee_amount(consumed_gas, &chainspec.evm_config.fee_config())
+                        .ok_or_else(|| {
+                            BlockExecutionError::PaymentError(
+                                "EVM fee amount overflowed U512".to_string(),
+                            )
+                        })?;
+                    let mut receipt = outcome.to_receipt(effective_gas_price);
+                    // A top-level exceptional halt consumes the full supplied gas under EVM
+                    // execution semantics. Casper refund and fee policy is applied afterward.
+                    if matches!(outcome.status, EvmExecutionStatus::Halt(_)) {
+                        receipt.gas_used = evm_transaction.gas_limit();
+                    }
+                    artifact_builder.with_evm_receipt(receipt, consumed, execution_effects);
                 }
                 _ if is_v1_wasm => {
                     let wasm_v1_start = Instant::now();
@@ -889,6 +1692,19 @@ pub fn execute_finalized_block(
             }
         }
 
+        if is_evm && !allow_execution {
+            let effective_gas_price = evm_transaction
+                .expect("EVM transaction should exist")
+                .effective_gas_price(chainspec.evm_config.base_fee_wei());
+            artifact_builder.with_zero_cost().with_evm_receipt(
+                evm_precondition_receipt(effective_gas_price),
+                U512::zero(),
+                Effects::new(),
+            );
+            artifacts.push(artifact_builder.build());
+            continue;
+        }
+
         // clear all holds on the balance_identifier purse before payment processing
         {
             let hold_request = BalanceHoldRequest::new_clear(
@@ -934,15 +1750,22 @@ pub fn execute_finalized_block(
                         None
                     }
                 }
-                RefundHandling::Burn { refund_ratio } => Some(HandleRefundMode::Burn {
-                    limit: artifact_builder.limit(),
-                    gas_price: current_gas_price,
-                    cost: artifact_builder.cost_to_use(),
-                    consumed,
-                    source: Box::new(balance_identifier.clone()),
-                    ratio: refund_ratio,
-                    available,
-                }),
+                RefundHandling::Burn { refund_ratio } => {
+                    let (limit, gas_price) = if is_evm {
+                        (artifact_builder.cost_to_use(), 1)
+                    } else {
+                        (artifact_builder.limit(), current_gas_price)
+                    };
+                    Some(HandleRefundMode::Burn {
+                        limit,
+                        gas_price,
+                        cost: artifact_builder.cost_to_use(),
+                        consumed,
+                        source: Box::new(balance_identifier.clone()),
+                        ratio: refund_ratio,
+                        available,
+                    })
+                }
                 RefundHandling::Refund { refund_ratio } => {
                     let source = Box::new(balance_identifier.clone());
                     if is_custom_payment {
@@ -979,9 +1802,14 @@ pub fn execute_finalized_block(
                         // the churn of taking the token up front via transfer (which writes
                         // multiple permanent records) and then transfer some of it back (which
                         // writes more permanent records).
+                        let (limit, gas_price) = if is_evm {
+                            (artifact_builder.cost_to_use(), 1)
+                        } else {
+                            (artifact_builder.limit(), current_gas_price)
+                        };
                         Some(HandleRefundMode::CalculateAmount {
-                            limit: artifact_builder.limit(),
-                            gas_price: current_gas_price,
+                            limit,
+                            gas_price,
                             consumed,
                             cost: artifact_builder.cost_to_use(),
                             ratio: refund_ratio,
@@ -1073,7 +1901,9 @@ pub fn execute_finalized_block(
                     protocol_version,
                     transaction_hash,
                     HandleFeeMode::pay(
-                        Box::new(initiator_addr.clone()),
+                        initiator_addr
+                            .account_hash()
+                            .map(|_| Box::new(initiator_addr.clone())),
                         balance_identifier,
                         BalanceIdentifier::Public(*(proposer.clone())),
                         fee_amount,
@@ -1090,7 +1920,9 @@ pub fn execute_finalized_block(
                     protocol_version,
                     transaction_hash,
                     HandleFeeMode::pay(
-                        Box::new(initiator_addr.clone()),
+                        initiator_addr
+                            .account_hash()
+                            .map(|_| Box::new(initiator_addr.clone())),
                         balance_identifier,
                         BalanceIdentifier::Accumulate,
                         fee_amount,
@@ -1516,7 +2348,7 @@ pub fn execute_finalized_block(
 ///
 /// Returns effects of the execution.
 pub(super) fn speculatively_execute<S>(
-    state_provider: &S,
+    data_access_layer: &DataAccessLayer<S>,
     chainspec: &Chainspec,
     execution_engine_v1: &ExecutionEngineV1,
     block_header: BlockHeader,
@@ -1545,14 +2377,15 @@ where
     let block_time = block_header
         .timestamp()
         .saturating_add(chainspec.core_config.minimum_block_time);
-    let gas_limit = match input_transaction.gas_limit(chainspec, transaction.transaction_lane()) {
-        Ok(gas_limit) => gas_limit,
-        Err(_) => {
-            return SpeculativeExecutionResult::invalid_gas_limit(input_transaction);
-        }
-    };
 
     if transaction.is_deploy_transaction() {
+        let gas_limit = match input_transaction.gas_limit(chainspec, transaction.transaction_lane())
+        {
+            Ok(gas_limit) => gas_limit,
+            Err(_) => {
+                return SpeculativeExecutionResult::invalid_gas_limit(input_transaction);
+            }
+        };
         if transaction.is_native() {
             let limit = Gas::from(chainspec.system_costs_config.mint_costs().transfer);
             let protocol_version = chainspec.protocol_version();
@@ -1569,7 +2402,7 @@ where
                 }
             };
 
-            let result = state_provider.transfer(TransferRequest::with_runtime_args(
+            let result = data_access_layer.transfer(TransferRequest::with_runtime_args(
                 native_runtime_config.clone(),
                 *state_root_hash,
                 protocol_version,
@@ -1597,7 +2430,9 @@ where
                 gas_limit,
                 &session_input_data,
             ) {
-                Ok(wasm_v1_request) => execution_engine_v1.execute(state_provider, wasm_v1_request),
+                Ok(wasm_v1_request) => {
+                    execution_engine_v1.execute(data_access_layer, wasm_v1_request)
+                }
                 Err(error) => WasmV1Result::invalid_executable_item(gas_limit, error),
             };
             SpeculativeExecutionResult::WasmV1(Box::new(utils::spec_exec_from_wasm_v1_result(
@@ -1606,6 +2441,13 @@ where
             )))
         }
     } else if transaction.is_wasm() {
+        let gas_limit = match input_transaction.gas_limit(chainspec, transaction.transaction_lane())
+        {
+            Ok(gas_limit) => gas_limit,
+            Err(_) => {
+                return SpeculativeExecutionResult::invalid_gas_limit(input_transaction);
+            }
+        };
         let block_info = BlockInfo::new(
             *state_root_hash,
             block_time.into(),
@@ -1619,13 +2461,15 @@ where
             gas_limit,
             &session_input_data,
         ) {
-            Ok(wasm_v1_request) => execution_engine_v1.execute(state_provider, wasm_v1_request),
+            Ok(wasm_v1_request) => execution_engine_v1.execute(data_access_layer, wasm_v1_request),
             Err(error) => WasmV1Result::invalid_executable_item(gas_limit, error),
         };
         SpeculativeExecutionResult::WasmV1(Box::new(utils::spec_exec_from_wasm_v1_result(
             wasm_v1_result,
             block_header.block_hash(),
         )))
+    } else if let Some(evm_transaction) = transaction.as_evm() {
+        speculatively_execute_evm(data_access_layer, chainspec, block_header, evm_transaction)
     } else {
         // TODO: placeholder error
         SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::V1(
@@ -1634,9 +2478,161 @@ where
     }
 }
 
+fn speculative_evm_block_context(
+    chainspec: &Chainspec,
+    block_header: &BlockHeader,
+    is_unsigned_call: bool,
+    prevrandao: EvmHash,
+) -> EvmBlockContext {
+    if is_unsigned_call {
+        let beneficiary = match block_header {
+            BlockHeader::V1(_) => EvmAddress::ZERO,
+            BlockHeader::V2(header) => {
+                EvmAddress::from_block_proposer_public_key(header.proposer())
+            }
+        };
+        EvmBlockContext {
+            number: block_header.height(),
+            timestamp: block_header.timestamp().millis() / 1_000,
+            beneficiary,
+            gas_limit: Some(chainspec.evm_config.block_gas_limit),
+            base_fee: Some(chainspec.evm_config.base_fee_wei()),
+            prevrandao,
+        }
+    } else {
+        let block_time = block_header
+            .timestamp()
+            .saturating_add(chainspec.core_config.minimum_block_time);
+        EvmBlockContext {
+            number: block_header.height(),
+            timestamp: block_time.millis() / 1000,
+            beneficiary: EvmAddress::ZERO,
+            gas_limit: Some(chainspec.evm_config.block_gas_limit),
+            base_fee: Some(chainspec.evm_config.base_fee_wei()),
+            prevrandao,
+        }
+    }
+}
+
+fn speculatively_execute_evm<S>(
+    data_access_layer: &DataAccessLayer<S>,
+    chainspec: &Chainspec,
+    block_header: BlockHeader,
+    evm_transaction: &casper_types::EvmTransaction,
+) -> SpeculativeExecutionResult
+where
+    S: StateProvider,
+{
+    if !chainspec.evm_config.enabled {
+        return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+            CasperEvmTransactionError::Disabled,
+        ));
+    }
+    if !evm_transaction.is_unsigned_call() {
+        if let Err(error) = chainspec
+            .evm_config
+            .validate_transaction_gas_limit(evm_transaction.gas_limit())
+        {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(error));
+        }
+    } else if evm_transaction.gas_limit() > chainspec.evm_config.block_gas_limit {
+        return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+            CasperEvmTransactionError::GasLimitExceedsBlockGasLimit {
+                gas_limit: evm_transaction.gas_limit(),
+                block_gas_limit: chainspec.evm_config.block_gas_limit,
+            },
+        ));
+    }
+
+    let state_root_hash = block_header.state_root_hash();
+    let mut tracking_copy = match data_access_layer.tracking_copy(*state_root_hash) {
+        Ok(Some(tracking_copy)) => tracking_copy,
+        Ok(None) => {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+                CasperEvmTransactionError::Decode(format!(
+                    "state root {state_root_hash} not found"
+                )),
+            ))
+        }
+        Err(error) => {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+                CasperEvmTransactionError::Decode(format!(
+                    "failed to check out EVM speculative execution state: {error}"
+                )),
+            ))
+        }
+    };
+    let base_fee_wei = chainspec.evm_config.base_fee_wei();
+    let is_unsigned_call = evm_transaction.is_unsigned_call();
+    let prevrandao = match speculative_evm_prevrandao(
+        &data_access_layer.block_store,
+        &block_header,
+        is_unsigned_call,
+    ) {
+        Ok(prevrandao) => prevrandao,
+        Err(error) => {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+                CasperEvmTransactionError::Decode(error),
+            ))
+        }
+    };
+    let block_context =
+        speculative_evm_block_context(chainspec, &block_header, is_unsigned_call, prevrandao);
+    let kind = if is_unsigned_call {
+        EvmExecuteKind::Call(EvmExecutorCallRequest {
+            from: evm_transaction.from(),
+            to: evm_transaction.to(),
+            value: evm_transaction.value(),
+            input: evm_transaction.input().to_vec(),
+            gas_limit: evm_transaction.gas_limit(),
+            gas_price: base_fee_wei,
+            nonce: evm_transaction.nonce(),
+            validation: EvmCallValidation::UncheckedSimulation,
+        })
+    } else {
+        EvmExecuteKind::Transaction(Box::new(evm_transaction.clone()))
+    };
+    let execute_request = EvmExecuteRequest {
+        block: block_context,
+        kind,
+    };
+    let outcome = match EvmExecutor::new(chainspec.evm_config.clone()).execute(
+        data_access_layer,
+        &mut tracking_copy,
+        execute_request,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return SpeculativeExecutionResult::invalid_transaction(InvalidTransaction::Evm(
+                CasperEvmTransactionError::Decode(error.to_string()),
+            ))
+        }
+    };
+    let effects = tracking_copy.effects();
+    let effective_gas_price = if is_unsigned_call {
+        base_fee_wei
+    } else {
+        evm_transaction.effective_gas_price(base_fee_wei)
+    };
+    let receipt = outcome.to_receipt(effective_gas_price);
+    let error = receipt.status.message().map(str::to_string);
+    SpeculativeExecutionResult::Evm(Box::new(
+        casper_binary_port::EvmSpeculativeExecutionResult::new(
+            block_header.block_hash(),
+            Gas::new(evm_transaction.gas_limit()),
+            Gas::new(outcome.gas_used),
+            effects,
+            error,
+            receipt,
+            Bytes::from(outcome.output),
+        ),
+    ))
+}
+
 fn invoked_contract_will_pay(
     state_provider: &ScratchGlobalState,
     state_root_hash: Digest,
+    protocol_version: ProtocolVersion,
     transaction: &MetaTransaction,
 ) -> Result<Option<EntityAddr>, StateResultError> {
     let (hash_addr, entry_point_name) = match transaction.contract_direct_address() {
@@ -1647,6 +2643,32 @@ fn invoked_contract_will_pay(
         }
         Some((hash_addr, entry_point_name)) => (hash_addr, entry_point_name),
     };
+
+    let registry_request = SystemEntityRegistryRequest::new(
+        state_root_hash,
+        protocol_version,
+        SystemEntityRegistrySelector::All,
+        state_provider.enable_addressable_entity,
+    );
+    let registry = state_provider.system_entity_registry(registry_request);
+    match registry {
+        SystemEntityRegistryResult::RootNotFound => {}
+        SystemEntityRegistryResult::SystemEntityRegistryNotFound => {}
+        SystemEntityRegistryResult::NamedEntityNotFound(_) => {}
+        SystemEntityRegistryResult::Success { payload, .. } => match payload {
+            SystemEntityRegistryPayload::All(registry) => {
+                if registry.exists(&hash_addr) {
+                    return Ok(None);
+                }
+            }
+            SystemEntityRegistryPayload::EntityKey(_) => {
+                let msg = "unable to get registry".to_string();
+                return Err(StateResultError::ValueNotFound(msg));
+            }
+        },
+        SystemEntityRegistryResult::Failure(tce) => return Err(StateResultError::Failure(tce)),
+    }
+
     let entity_addr = EntityAddr::new_smart_contract(hash_addr);
     let entry_point_request = EntryPointRequest::new(state_root_hash, entry_point_name, hash_addr);
     let entry_point_response = state_provider.entry_point(entry_point_request);
@@ -1751,4 +2773,217 @@ pub(crate) fn compute_execution_results_checksum<'a>(
     serialized.hash().map_err(|_| {
         BlockExecutionError::FailedToComputeExecutionResultsChecksum(bytesrepr::Error::OutOfMemory)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use casper_types::{BlockHeaderV2, EvmConfig, EvmSpec, Timestamp, DEFAULT_WEI_PER_MOTE};
+
+    #[test]
+    fn should_not_raise_evm_min_cost_above_converted_fee() {
+        let gas_limit = Gas::new(21_000);
+        let cost = U512::from(1);
+        let baseline_motes_amount = U512::from(1_000_000);
+
+        assert_eq!(
+            execution_min_cost(true, gas_limit, cost, baseline_motes_amount),
+            cost
+        );
+    }
+
+    #[test]
+    fn should_keep_native_min_cost_based_on_gas_limit() {
+        let gas_limit = Gas::new(21_000);
+        let cost = U512::from(1);
+        let baseline_motes_amount = U512::from(1_000_000);
+
+        assert_eq!(
+            execution_min_cost(false, gas_limit, cost, baseline_motes_amount),
+            U512::from(21_000)
+        );
+    }
+
+    #[test]
+    fn should_use_actual_gas_for_evm_success_and_revert() {
+        assert_eq!(
+            evm_consumed_gas(EvmExecutionStatus::Success, 21_000, 100_000),
+            21_000
+        );
+        assert_eq!(
+            evm_consumed_gas(EvmExecutionStatus::Revert, 30_000, 100_000),
+            30_000
+        );
+    }
+
+    #[test]
+    fn should_use_full_gas_limit_for_evm_halt() {
+        assert_eq!(
+            evm_consumed_gas(
+                EvmExecutionStatus::Halt(EvmHaltReason::StackUnderflow),
+                30_000,
+                100_000,
+            ),
+            100_000
+        );
+    }
+
+    #[test]
+    fn signed_evm_speculation_checks_osaka_cap_before_state_checkout_and_block_limit() {
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_primitives::{Address, Signature, TxKind};
+        use casper_types::{
+            EvmTransaction, EvmTransactionError, TimeDiff, EVM_TRANSACTION_GAS_LIMIT,
+        };
+        let (state, _, _temp) =
+            casper_storage::global_state::state::lmdb::make_temporary_global_state([]);
+        let dal = DataAccessLayer {
+            state,
+            block_store: LmdbBlockStore::new_temporary(64 * 1024 * 1024).unwrap(),
+            max_query_depth: 5,
+            enable_addressable_entity: false,
+        };
+        let chainspec = Chainspec {
+            evm_config: EvmConfig {
+                enabled: true,
+                chain_id: 7,
+                block_gas_limit: 100_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let header = casper_types::TestBlockBuilder::new()
+            .build_versioned(&mut crate::new_rng())
+            .clone_header();
+        let envelope: TxEnvelope = TxLegacy {
+            chain_id: Some(7),
+            gas_limit: EVM_TRANSACTION_GAS_LIMIT + 1,
+            to: TxKind::Call(Address::from([0x44; 20])),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature())
+        .into();
+        let signed = EvmTransaction::from_signed_rlp(
+            envelope.encoded_2718(),
+            Timestamp::zero(),
+            TimeDiff::from_seconds(60),
+        )
+        .unwrap();
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &chainspec, header.clone(), &signed),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::GasLimitExceedsTransactionGasLimit { .. }
+            ))
+        ));
+        let large_call = EvmTransaction::new_unsigned_call(
+            Timestamp::zero(),
+            TimeDiff::from_seconds(60),
+            7,
+            casper_types::evm::Address::ZERO,
+            Some(casper_types::evm::Address::new([0x44; 20])),
+            casper_types::U256::zero(),
+            vec![],
+            EVM_TRANSACTION_GAS_LIMIT + 1,
+            0,
+        );
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &chainspec, header.clone(), &large_call),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::GasLimitExceedsBlockGasLimit { .. }
+            ))
+        ));
+        let large_block = Chainspec {
+            evm_config: EvmConfig {
+                block_gas_limit: 30_000_000,
+                ..chainspec.evm_config
+            },
+            ..chainspec
+        };
+        // An unsigned call reaches state checkout despite being over the transaction cap.
+        assert!(matches!(
+            speculatively_execute_evm(&dal, &large_block, header, &large_call),
+            SpeculativeExecutionResult::InvalidTransaction(InvalidTransaction::Evm(
+                EvmTransactionError::Decode(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn unsigned_evm_call_uses_selected_block_context() {
+        let chainspec = Chainspec {
+            evm_config: EvmConfig {
+                enabled: true,
+                chain_id: 7,
+                spec: EvmSpec::Osaka,
+                block_gas_limit: 30_000_000,
+                base_fee: 3,
+                wei_per_mote: DEFAULT_WEI_PER_MOTE,
+                max_nonce_gap: 0,
+                transaction_lanes: Vec::new(),
+                preinstalls: Default::default(),
+            },
+            ..Default::default()
+        };
+        let timestamp = Timestamp::from(123_456_789);
+        let proposer = PublicKey::System;
+        let parent_seed = Digest::from_raw([0x44; Digest::LENGTH]);
+        let parent_header = BlockHeader::V2(BlockHeaderV2::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            false,
+            parent_seed,
+            Default::default(),
+            Timestamp::from(123_455_789),
+            Default::default(),
+            41,
+            chainspec.protocol_version(),
+            proposer.clone(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ));
+        let selected_seed = Digest::hash_pair(parent_seed, [1]);
+        let block_header = BlockHeader::V2(BlockHeaderV2::new(
+            parent_header.block_hash(),
+            Default::default(),
+            Default::default(),
+            true,
+            selected_seed,
+            Default::default(),
+            timestamp,
+            Default::default(),
+            42,
+            chainspec.protocol_version(),
+            proposer.clone(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ));
+        let mut block_store =
+            LmdbBlockStore::new_temporary(64 * 1024 * 1024).expect("should create block store");
+        block_store
+            .put_block_header(&parent_header)
+            .expect("should write parent header");
+
+        let prevrandao = speculative_evm_prevrandao(&block_store, &block_header, true)
+            .expect("should resolve parent seed");
+        let context = speculative_evm_block_context(&chainspec, &block_header, true, prevrandao);
+
+        assert_eq!(context.number, 42);
+        assert_eq!(context.timestamp, timestamp.millis() / 1_000);
+        assert_eq!(
+            context.beneficiary,
+            EvmAddress::from_block_proposer_public_key(&proposer)
+        );
+        assert_eq!(context.prevrandao, evm_prevrandao(parent_seed));
+        assert_ne!(context.prevrandao, evm_prevrandao(selected_seed));
+
+        assert_eq!(
+            speculative_evm_prevrandao(&block_store, &block_header, false)
+                .expect("should use selected seed for next-block execution"),
+            evm_prevrandao(selected_seed)
+        );
+    }
 }

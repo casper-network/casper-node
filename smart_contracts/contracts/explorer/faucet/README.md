@@ -35,7 +35,7 @@ If you try to invoke the contract before these variables are set, then you'll ge
 
 | feature                  | cost              |
 | ------------------------ | ----------------- |
-| faucet install           | `112_810_875_308` |
-| faucet set variables     | `79_794_560`      |
-| faucet call by installer | `2_652_959_138`   |
-| faucet call by user      | `2_558_832_991`   |
+| faucet install           | `112_127_245_228` |
+| faucet set variables     | `78_042_580`      |
+| faucet call by installer | `2_840_442_426`   |
+| faucet call by user      | `2_557_178_586`   |

@@ -341,16 +341,12 @@ impl StateReader<Key, StoredValue> for ScratchGlobalStateView {
             prefix,
         );
         for result in keys_iter {
-            match result {
-                Ok(key) => {
-                    // If the key is pruned then we won't return it. If the key is already cached,
-                    // then it would have been picked up by the code above so we don't add it again
-                    // to avoid duplicates.
-                    if !cache.pruned.contains(&key) && !cache.cached_values.contains_key(&key) {
-                        ret.push(key);
-                    }
-                }
-                Err(error) => return Err(error),
+            let key = result?;
+            // If the key is pruned then we won't return it. If the key is already cached,
+            // then it would have been picked up by the code above so we don't add it again
+            // to avoid duplicates.
+            if !cache.pruned.contains(&key) && !cache.cached_values.contains_key(&key) {
+                ret.push(key);
             }
         }
         txn.commit()?;
@@ -477,11 +473,7 @@ impl StateProvider for ScratchGlobalState {
         hash: Digest,
     ) -> Result<Option<TrackingCopy<Self::Reader>>, GlobalStateError> {
         match self.checkout(hash)? {
-            Some(tc) => Ok(Some(TrackingCopy::new(
-                tc,
-                self.max_query_depth,
-                self.enable_addressable_entity,
-            ))),
+            Some(tc) => Ok(Some(TrackingCopy::new(tc, self.max_query_depth))),
             None => Ok(None),
         }
     }

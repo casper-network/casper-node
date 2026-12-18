@@ -1198,7 +1198,7 @@ pub fn sign<T: AsRef<[u8]>>(
             panic!("cannot create signature with system keys",)
         }
         (SecretKey::Ed25519(secret_key), PublicKey::Ed25519(_public_key)) => {
-            let signature = secret_key.sign(message.as_ref());
+            let signature = ed25519_dalek::Signer::sign(secret_key, message.as_ref());
             Signature::Ed25519(signature)
         }
         (SecretKey::Secp256k1(secret_key), PublicKey::Secp256k1(_public_key)) => {

@@ -12,14 +12,16 @@ use std::{
 use datasize::DataSize;
 use hex_fmt::HexFmt;
 use serde::Serialize;
-use smallvec::SmallVec;
 use static_assertions::const_assert;
 
 use casper_binary_port::{
     ConsensusStatus, ConsensusValidatorChanges, LastProgress, NetworkName, RecordId, Uptime,
 };
 use casper_storage::{
-    block_store::types::ApprovalsHashes,
+    block_store::{
+        lmdb::{ExecutionResultWithTransactionHeader, TransactionWithApprovals},
+        types::ApprovalsHashes,
+    },
     data_access_layer::{
         prefixed_values::{PrefixedValuesRequest, PrefixedValuesResult},
         tagged_values::{TaggedValuesRequest, TaggedValuesResult},
@@ -34,7 +36,7 @@ use casper_types::{
     execution::ExecutionResult, Approval, AvailableBlockRange, Block, BlockHash, BlockHeader,
     BlockSignatures, BlockSynchronizerStatus, BlockV2, ChainspecRawBytes, DeployHash, Digest,
     DisplayIter, EntityAddr, EraId, ExecutionInfo, FinalitySignature, FinalitySignatureId,
-    HashAddr, NextUpgrade, ProtocolUpgradeConfig, PublicKey, TimeDiff, Timestamp, Transaction,
+    HashAddr, NextUpgrade, ProtocolVersion, PublicKey, TimeDiff, Timestamp, Transaction,
     TransactionHash, TransactionId, Transfer,
 };
 
@@ -53,12 +55,11 @@ use crate::{
         network::NetworkInsights,
         transaction_acceptor,
     },
-    contract_runtime::ExecutionPreState,
     reactor::main_reactor::ReactorState,
     types::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, InvalidProposalError,
-        LegacyDeploy, MetaBlockState, NodeId, StatusFeed, TransactionHeader,
+        LegacyDeploy, MetaBlockState, NodeId, StatusFeed,
     },
     utils::Source,
 };
@@ -399,8 +400,7 @@ pub(crate) enum StorageRequest {
     /// Retrieve transaction with given hashes.
     GetTransactions {
         transaction_hashes: Vec<TransactionHash>,
-        #[allow(clippy::type_complexity)]
-        responder: Responder<SmallVec<[Option<(Transaction, Option<BTreeSet<Approval>>)>; 1]>>,
+        responder: Responder<Vec<Option<TransactionWithApprovals>>>,
     },
     /// Retrieve legacy deploy with given hash.
     GetLegacyDeploy {
@@ -410,6 +410,11 @@ pub(crate) enum StorageRequest {
     GetTransaction {
         transaction_id: TransactionId,
         responder: Responder<Option<Transaction>>,
+    },
+    /// Retrieve the transactions with the given IDs in a single read, in the order given.
+    GetTransactionsById {
+        transaction_ids: Vec<TransactionId>,
+        responder: Responder<Vec<Option<Transaction>>>,
     },
     IsTransactionStored {
         transaction_id: TransactionId,
@@ -439,7 +444,7 @@ pub(crate) enum StorageRequest {
     },
     GetExecutionResults {
         block_hash: BlockHash,
-        responder: Responder<Option<Vec<(TransactionHash, TransactionHeader, ExecutionResult)>>>,
+        responder: Responder<Option<Vec<ExecutionResultWithTransactionHeader>>>,
     },
     GetBlockExecutionResultsOrChunk {
         /// Request ID.
@@ -594,6 +599,15 @@ impl Display for StorageRequest {
             }
             StorageRequest::GetTransaction { transaction_id, .. } => {
                 write!(formatter, "get transaction {}", transaction_id)
+            }
+            StorageRequest::GetTransactionsById {
+                transaction_ids, ..
+            } => {
+                write!(
+                    formatter,
+                    "get transactions {}",
+                    DisplayIter::new(transaction_ids.iter())
+                )
             }
             StorageRequest::GetTransactionAndExecutionInfo {
                 transaction_hash, ..
@@ -888,15 +902,6 @@ pub(crate) enum ContractRuntimeRequest {
         era_id: EraId,
         responder: Responder<Option<u8>>,
     },
-    DoProtocolUpgrade {
-        protocol_upgrade_config: ProtocolUpgradeConfig,
-        next_block_height: u64,
-        parent_hash: BlockHash,
-        parent_seed: Digest,
-    },
-    UpdatePreState {
-        new_pre_state: ExecutionPreState,
-    },
 }
 
 impl Display for ContractRuntimeRequest {
@@ -989,23 +994,6 @@ impl Display for ContractRuntimeRequest {
                     formatter,
                     "get entry point {}-{} under {}",
                     formatted_contract_hash, entry_point_name, state_root_hash
-                )
-            }
-            ContractRuntimeRequest::DoProtocolUpgrade {
-                protocol_upgrade_config,
-                ..
-            } => {
-                write!(
-                    formatter,
-                    "execute protocol upgrade against config: {:?}",
-                    protocol_upgrade_config
-                )
-            }
-            ContractRuntimeRequest::UpdatePreState { new_pre_state } => {
-                write!(
-                    formatter,
-                    "Updating contract runtimes execution prestate: {:?}",
-                    new_pre_state
                 )
             }
         }
@@ -1122,13 +1110,31 @@ impl Display for ChainspecRawBytesRequest {
     }
 }
 
-/// UpgradeWatcher component request to get the next scheduled upgrade, if any.
+/// Upgrade watcher requests for upgrade selection and complete chainspec source documents.
 #[derive(Debug, Serialize)]
-pub(crate) struct UpgradeWatcherRequest(pub(crate) Responder<Option<NextUpgrade>>);
+pub(crate) enum UpgradeWatcherRequest {
+    NextUpgrade(Responder<Option<NextUpgrade>>),
+    StagedProtocolVersions(Responder<Result<Vec<ProtocolVersion>, String>>),
+    FutureChainspec {
+        protocol_version: ProtocolVersion,
+        responder: Responder<Result<Option<Arc<ChainspecRawBytes>>, String>>,
+    },
+}
 
 impl Display for UpgradeWatcherRequest {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "get next upgrade")
+        match self {
+            Self::NextUpgrade(_) => write!(f, "get next upgrade"),
+            Self::StagedProtocolVersions(_) => write!(f, "get staged protocol versions"),
+            Self::FutureChainspec {
+                protocol_version, ..
+            } => {
+                write!(
+                    f,
+                    "get future chainspec source documents for {protocol_version}"
+                )
+            }
+        }
     }
 }
 
@@ -1229,6 +1235,9 @@ impl Display for SetNodeStopRequest {
 #[derive(DataSize, Debug, Serialize)]
 pub(crate) struct AcceptTransactionRequest {
     pub(crate) transaction: Transaction,
+    /// Where the transaction came from: a client, or a peer which gossiped it as part of a batch.
+    #[data_size(skip)]
+    pub(crate) source: Source,
     pub(crate) responder: Responder<Result<(), transaction_acceptor::Error>>,
 }
 

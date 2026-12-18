@@ -99,6 +99,7 @@ pub(crate) enum NetRequest {
     ApprovalsHashes(Vec<u8>),
     BlockExecutionResults(Vec<u8>),
     ProposedTransaction(Vec<u8>),
+    BatchedTransaction(Vec<u8>),
 }
 
 impl Display for NetRequest {
@@ -117,6 +118,7 @@ impl Display for NetRequest {
                 f.write_str("request for block execution results")
             }
             NetRequest::ProposedTransaction(_) => f.write_str("request for a proposed transaction"),
+            NetRequest::BatchedTransaction(_) => f.write_str("request for batched transaction"),
         }
     }
 }
@@ -133,7 +135,8 @@ impl NetRequest {
             | NetRequest::SyncLeap(ref id)
             | NetRequest::ApprovalsHashes(ref id)
             | NetRequest::BlockExecutionResults(ref id)
-            | NetRequest::ProposedTransaction(ref id) => id,
+            | NetRequest::ProposedTransaction(ref id)
+            | NetRequest::BatchedTransaction(ref id) => id,
         };
         let mut unique_id = Vec::with_capacity(id.len() + 1);
         unique_id.push(self.tag() as u8);
@@ -154,6 +157,7 @@ impl NetRequest {
             NetRequest::ApprovalsHashes(_) => Tag::ApprovalsHashes,
             NetRequest::BlockExecutionResults(_) => Tag::BlockExecutionResults,
             NetRequest::ProposedTransaction(_) => Tag::ProposedTransaction,
+            NetRequest::BatchedTransaction(_) => Tag::BatchedTransaction,
         }
     }
 }
@@ -172,6 +176,7 @@ pub(crate) enum NetResponse {
     ApprovalsHashes(Arc<[u8]>),
     BlockExecutionResults(Arc<[u8]>),
     ProposedTransaction(Arc<[u8]>),
+    BatchedTransaction(Arc<[u8]>),
 }
 
 // `NetResponse` uses `Arcs`, so we count all data as 0.
@@ -201,6 +206,7 @@ impl Display for NetResponse {
             NetResponse::ProposedTransaction(_) => {
                 f.write_str("response for a proposed transaction")
             }
+            NetResponse::BatchedTransaction(_) => f.write_str("response, batched transaction"),
         }
     }
 }

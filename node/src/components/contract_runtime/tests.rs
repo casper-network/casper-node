@@ -8,13 +8,6 @@ use rand::RngCore;
 use serde::Serialize;
 use tempfile::TempDir;
 
-use casper_types::{
-    bytesrepr::Bytes, contracts::ProtocolVersionMajor, runtime_args, BlockHash, Chainspec,
-    ChainspecRawBytes, Deploy, Digest, EntityVersion, EraId, ExecutableDeployItem, PackageHash,
-    PricingMode, PublicKey, RuntimeArgs, SecretKey, TimeDiff, Timestamp, Transaction,
-    TransactionConfig, TransactionRuntimeParams, MINT_LANE_ID, U512,
-};
-
 use super::*;
 use crate::{
     components::{
@@ -34,6 +27,13 @@ use crate::{
     },
     utils::{Loadable, WithDir, RESOURCES_PATH},
     NodeRng,
+};
+use casper_types::{
+    addressable_entity::NamedKeyAddr, bytesrepr::Bytes, contracts::ProtocolVersionMajor, evm,
+    runtime_args, BlockHash, BlockHeader, Chainspec, ChainspecRawBytes, Deploy, Digest,
+    EntityVersion, EraId, EvmConfig, EvmTransaction, ExecutableDeployItem, PackageHash,
+    PricingMode, PublicKey, RuntimeArgs, SecretKey, TestBlockBuilder, TimeDiff, Timestamp,
+    Transaction, TransactionConfig, TransactionRuntimeParams, MINT_LANE_ID, U256, U512,
 };
 
 const FIXTURES_DIRECTORY: &str = "../execution_engine_testing/tests/fixtures";
@@ -61,6 +61,8 @@ enum Event {
     StorageRequest(StorageRequest),
     #[from]
     MetaBlockAnnouncement(MetaBlockAnnouncement),
+    #[from]
+    NonExecutableBlockAnnouncement(NonExecutableBlockAnnouncement),
 }
 
 impl ReactorEvent for Event {
@@ -88,8 +90,6 @@ impl Unhandled for FatalAnnouncement {}
 impl Unhandled for NetworkRequest<Message> {}
 
 impl Unhandled for UnexecutedBlockAnnouncement {}
-
-impl Unhandled for NonExecutableBlockAnnouncement {}
 
 struct TestConfig {
     config: Config,
@@ -124,9 +124,19 @@ impl reactor::Reactor for Reactor {
         }
 
         let storage_withdir = WithDir::new(storage_tempdir.path(), storage_config);
-        let storage = Storage::new(
+        let (storage_root, mut storage_block_store) =
+            storage::open_block_store(&storage_withdir, "test").unwrap();
+        storage_block_store
+            .prune_for_hard_reset(
+                chainspec.hard_reset_to_start_of_era(),
+                chainspec.protocol_version(),
+            )
+            .unwrap();
+        let contract_runtime_block_store = storage_block_store.clone();
+        let mut storage = Storage::new(
             &storage_withdir,
-            None,
+            storage_root,
+            storage_block_store,
             chainspec.protocol_version(),
             EraId::default(),
             "test",
@@ -135,11 +145,19 @@ impl reactor::Reactor for Reactor {
             Some(registry),
             false,
             TransactionConfig::default(),
+            EvmConfig::default(),
         )
         .unwrap();
+        storage.initialize_for_test();
 
-        let contract_runtime =
-            ContractRuntime::new(storage.root_path(), &config.config, chainspec, registry)?;
+        let contract_runtime = ContractRuntime::new(
+            storage.root_path(),
+            &RESOURCES_PATH.join("local"),
+            contract_runtime_block_store,
+            &config.config,
+            chainspec,
+            registry,
+        )?;
 
         let reactor = Reactor {
             storage,
@@ -184,6 +202,10 @@ impl reactor::Reactor for Reactor {
                 info!("{announcement}");
                 Effects::new()
             }
+            Event::NonExecutableBlockAnnouncement(announcement) => {
+                info!("{announcement}");
+                Effects::new()
+            }
         }
     }
 }
@@ -212,6 +234,180 @@ fn execution_started(event: &Event) -> bool {
 /// A function to be used a condition check, indicating that execution has completed.
 fn execution_completed(event: &Event) -> bool {
     matches!(event, Event::MetaBlockAnnouncement(_))
+}
+
+#[tokio::test]
+async fn block_hash_history_guard_only_applies_to_evm_blocks() {
+    testing::init_logging();
+
+    let config = TestConfig {
+        config: Config::default(),
+        fixture_name: None,
+    };
+    let (chainspec, chainspec_raw_bytes) =
+        <(Chainspec, ChainspecRawBytes)>::from_resources("local");
+    let chainspec = Arc::new(chainspec);
+    let chainspec_raw_bytes = Arc::new(chainspec_raw_bytes);
+
+    let mut rng = crate::new_rng();
+    let mut runner: Runner<ConditionCheckReactor<Reactor>> = Runner::new(
+        config,
+        Arc::clone(&chainspec),
+        Arc::clone(&chainspec_raw_bytes),
+        &mut rng,
+    )
+    .await
+    .unwrap();
+
+    let post_commit_genesis_state_hash = runner
+        .reactor()
+        .inner()
+        .contract_runtime
+        .commit_genesis(chainspec.as_ref(), chainspec_raw_bytes.as_ref())
+        .as_legacy()
+        .expect("should commit genesis")
+        .0;
+    // Start at height 1 without storing a block header at height 0.
+    runner
+        .reactor_mut()
+        .inner_mut()
+        .contract_runtime
+        .set_execution_pre_state(ExecutionPreState::new(
+            1,
+            post_commit_genesis_state_hash,
+            BlockHash::default(),
+            Digest::default(),
+        ));
+
+    // A non-EVM block bypasses the history preflight and executes.
+    let non_evm_block = ExecutableBlock::from_finalized_block_and_transactions(
+        FinalizedBlock::new(
+            BlockPayload::default(),
+            None,
+            Timestamp::now(),
+            EraId::new(0),
+            1,
+            PublicKey::System,
+        ),
+        vec![],
+    );
+    runner
+        .process_injected_effects(execute_block(non_evm_block))
+        .await;
+    runner
+        .crank_until(&mut rng, execution_completed, TEST_TIMEOUT)
+        .await;
+
+    let pre_state_after_non_evm_block = runner
+        .reactor()
+        .inner()
+        .contract_runtime
+        .execution_pre_state();
+    assert_eq!(pre_state_after_non_evm_block.next_block_height(), 2);
+
+    // Store every header in the 256-block BLOCKHASH window for height 257 while leaving height 0
+    // absent. This distinguishes the EIP-2935 window from the shorter opcode window.
+    {
+        let mut block_store = runner
+            .reactor()
+            .inner()
+            .contract_runtime
+            .data_access_layer
+            .block_store
+            .clone();
+        let headers: Vec<_> = (2..=256)
+            .map(|height| {
+                let block = TestBlockBuilder::new().height(height).build(&mut rng);
+                BlockHeader::V2(block.header().clone())
+            })
+            .collect();
+        block_store
+            .put_block_headers(&headers)
+            .expect("should store block headers");
+    }
+    runner
+        .reactor_mut()
+        .inner_mut()
+        .contract_runtime
+        .set_execution_pre_state(ExecutionPreState::new(
+            257,
+            pre_state_after_non_evm_block.pre_state_root_hash(),
+            BlockHash::default(),
+            Digest::default(),
+        ));
+    let initial_pre_state = runner
+        .reactor()
+        .inner()
+        .contract_runtime
+        .execution_pre_state();
+
+    // The EVM block at height 257 requires headers in 0..257, so it must be refused even though
+    // the complete 256-block BLOCKHASH window is present.
+    let transaction = Transaction::from_evm(EvmTransaction::new_unsigned_call(
+        Timestamp::now(),
+        TimeDiff::from_seconds(60),
+        1,
+        evm::Address::new([1; 20]),
+        Some(evm::Address::new([2; 20])),
+        U256::zero(),
+        vec![],
+        21_000,
+        1,
+    ));
+    let evm_block = ExecutableBlock::from_finalized_block_and_transactions(
+        FinalizedBlock::new(
+            BlockPayload::default(),
+            None,
+            Timestamp::now(),
+            EraId::new(0),
+            257,
+            PublicKey::System,
+        ),
+        vec![transaction],
+    );
+
+    runner
+        .process_injected_effects(execute_block(evm_block))
+        .await;
+
+    runner
+        .crank_until(
+            &mut rng,
+            |event| {
+                assert!(
+                    !matches!(event, Event::MetaBlockAnnouncement(_)),
+                    "block with missing EVM block hash history should not be executed"
+                );
+                matches!(
+                    event,
+                    Event::NonExecutableBlockAnnouncement(NonExecutableBlockAnnouncement(257))
+                )
+            },
+            TEST_TIMEOUT,
+        )
+        .await;
+
+    let actual_pre_state = runner
+        .reactor()
+        .inner()
+        .contract_runtime
+        .execution_pre_state();
+    assert_eq!(
+        actual_pre_state.next_block_height(),
+        initial_pre_state.next_block_height()
+    );
+    assert_eq!(
+        actual_pre_state.pre_state_root_hash(),
+        initial_pre_state.pre_state_root_hash()
+    );
+    assert_eq!(
+        actual_pre_state.parent_hash(),
+        initial_pre_state.parent_hash()
+    );
+    assert_eq!(
+        actual_pre_state.parent_seed(),
+        initial_pre_state.parent_seed()
+    );
 }
 
 #[tokio::test]
@@ -437,7 +633,7 @@ fn valid_wasm_txn(
     let contract_file = RESOURCES_PATH
         .join("..")
         .join("target")
-        .join("wasm32-unknown-unknown")
+        .join("wasm32v1-none")
         .join("release")
         .join(format!("{name}.wasm"));
     let module_bytes = Bytes::from(std::fs::read(contract_file).expect("cannot read module bytes"));
@@ -657,7 +853,14 @@ async fn should_correctly_manage_entity_version_calls() {
         prestate.pre_state_root_hash()
     };
 
-    let key = Key::Account(node_1_public_key.to_account_hash());
+    let named_key_addr = NamedKeyAddr::new_from_string(
+        EntityAddr::Account(node_1_public_key.to_account_hash().value()),
+        "purse_holder".to_string(),
+    )
+    .expect("must get named_key addr");
+
+    let key = Key::NamedKey(named_key_addr);
+
     let query_request = QueryRequest::new(pre_state_hash, key, vec![]);
 
     let package_key = if let QueryResult::Success { value, .. } = runner
@@ -667,16 +870,14 @@ async fn should_correctly_manage_entity_version_calls() {
         .data_access_layer
         .query(query_request)
     {
-        *value
-            .as_account()
-            .expect("must get account")
-            .named_keys()
-            .get("purse_holder")
+        value
+            .as_named_key_value()
+            .expect("must get named key")
+            .get_key()
             .expect("must get package key")
     } else {
         panic!("query failed");
     };
-
     let package_hash = package_key
         .into_hash_addr()
         .map(PackageHash::new)
@@ -737,18 +938,19 @@ async fn should_correctly_manage_entity_version_calls() {
         prestate.pre_state_root_hash()
     };
 
-    let query_request = QueryRequest::new(pre_state_hash, package_key, vec![]);
-    if let QueryResult::Success { value, .. } = runner
+    let query_request = QueryRequest::new(
+        pre_state_hash,
+        Key::SmartContract(package_hash.value()),
+        vec![],
+    );
+    let query_result = runner
         .reactor()
         .inner()
         .contract_runtime
         .data_access_layer
-        .query(query_request)
-    {
-        let versions = value
-            .as_contract_package()
-            .expect("must get account")
-            .versions();
+        .query(query_request);
+    if let QueryResult::Success { value, .. } = query_result {
+        let versions = value.as_package().expect("must get account").versions();
 
         assert_eq!(2, versions.len())
     } else {
@@ -865,11 +1067,9 @@ async fn should_correctly_manage_entity_version_calls() {
 mod test_mod {
     use std::sync::Arc;
 
-    use prometheus::Registry;
-    use rand::Rng;
-    use tempfile::tempdir;
-
+    use casper_execution_engine::engine_state::engine_config::DEFAULT_ENABLE_ENTITY;
     use casper_storage::{
+        block_store::lmdb::LmdbBlockStore,
         data_access_layer::{EntryPointExistsRequest, EntryPointExistsResult},
         global_state::{
             state::{CommitProvider, StateProvider},
@@ -883,12 +1083,15 @@ mod test_mod {
         execution::{TransformKindV2, TransformV2},
         global_state::Pointer,
         testing::TestRng,
-        ActivationPoint, CLType, CLValue, Chainspec, ChunkWithProof, Contract, ContractWasmHash,
-        CoreConfig, Digest, EntityAddr, EntryPointAccess, EntryPointAddr, EntryPointPayment,
-        EntryPointType, EntryPointValue, EraId, HashAddr, Key, NamedKeys, ProtocolConfig,
-        ProtocolVersion, StoredValue, TimeDiff, DEFAULT_FEE_HANDLING, DEFAULT_GAS_HOLD_INTERVAL,
-        DEFAULT_REFUND_HANDLING,
+        ActivationPoint, AddressableEntity, CLType, CLValue, Chainspec, ChunkWithProof, Contract,
+        ContractWasmHash, CoreConfig, Digest, EntityAddr, EntryPointAccess, EntryPointAddr,
+        EntryPointPayment, EntryPointType, EntryPointValue, EraId, HashAddr, Key, NamedKeys,
+        ProtocolConfig, ProtocolVersion, StoredValue, SystemHashRegistry, TimeDiff,
+        DEFAULT_FEE_HANDLING, DEFAULT_GAS_HOLD_INTERVAL, DEFAULT_REFUND_HANDLING,
     };
+    use prometheus::Registry;
+    use rand::Rng;
+    use tempfile::tempdir;
 
     use super::{Config as ContractRuntimeConfig, ContractRuntime};
     use crate::{
@@ -950,8 +1153,24 @@ mod test_mod {
             EntryPointType::Caller,
             EntryPointPayment::Caller,
         );
+
+        let hash_addr = entity_addr.into_smart_contract().unwrap();
+        let entity_key = Key::AddressableEntity(entity_addr);
+        let indirection_value = CLValue::from_t(entity_key).expect("must get key");
+        let indirection_pair = TestPair(
+            Key::Hash(hash_addr),
+            StoredValue::CLValue(indirection_value),
+        );
+
+        let entity = AddressableEntity::default();
+        let entity_pair = TestPair(entity_key, StoredValue::AddressableEntity(entity));
+
         let entry_point_value = EntryPointValue::V1CasperVm(entry_point);
-        vec![TestPair(key, StoredValue::EntryPoint(entry_point_value))]
+        vec![
+            indirection_pair,
+            entity_pair,
+            TestPair(key, StoredValue::EntryPoint(entry_point_value)),
+        ]
     }
 
     // Creates the test pairs that contain data of size
@@ -998,7 +1217,11 @@ mod test_mod {
 
     // Creates a test ContractRuntime and feeds the underlying GlobalState with `test_pair`.
     // Returns [`ContractRuntime`] instance and the new Merkle root after applying the `test_pair`.
-    fn create_test_state(rng: &mut TestRng, test_pair: Vec<TestPair>) -> (ContractRuntime, Digest) {
+    fn create_test_state(
+        rng: &mut TestRng,
+        enable_addressable_entity: Option<bool>,
+        test_pair: Vec<TestPair>,
+    ) -> (ContractRuntime, Digest) {
         let temp_dir = tempdir().unwrap();
         let chainspec = Chainspec {
             protocol_config: ProtocolConfig {
@@ -1018,14 +1241,19 @@ mod test_mod {
                 fee_handling: DEFAULT_FEE_HANDLING,
                 refund_handling: DEFAULT_REFUND_HANDLING,
                 gas_hold_interval: DEFAULT_GAS_HOLD_INTERVAL,
+                enable_addressable_entity: enable_addressable_entity
+                    .unwrap_or(DEFAULT_ENABLE_ENTITY),
                 ..CoreConfig::random(rng)
             },
             wasm_config: Default::default(),
             system_costs_config: Default::default(),
             ..Chainspec::random(rng)
         };
+        let block_store = LmdbBlockStore::new(temp_dir.path(), 64 * 1024 * 1024).unwrap();
         let contract_runtime = ContractRuntime::new(
             temp_dir.path(),
+            temp_dir.path(),
+            block_store,
             &ContractRuntimeConfig::default(),
             Arc::new(chainspec),
             &Registry::default(),
@@ -1036,6 +1264,10 @@ mod test_mod {
         for TestPair(key, value) in test_pair {
             effects.push(TransformV2::new(key, TransformKindV2::Write(value)));
         }
+        let key = Key::SystemEntityRegistry;
+        let value =
+            StoredValue::CLValue(CLValue::from_t(SystemHashRegistry::new()).expect("must convert"));
+        effects.push(TransformV2::new(key, TransformKindV2::Write(value)));
         let post_state_hash = &contract_runtime
             .data_access_layer()
             .as_ref()
@@ -1069,7 +1301,7 @@ mod test_mod {
             entry_point_name,
             ProtocolVersion::V2_0_0,
         );
-        let (contract_runtime, state_hash) = create_test_state(rng, initial_state);
+        let (contract_runtime, state_hash) = create_test_state(rng, Some(true), initial_state);
         let request =
             EntryPointExistsRequest::new(state_hash, entry_point_name.to_string(), hash_addr);
         let res = contract_runtime
@@ -1085,7 +1317,7 @@ mod test_mod {
         let entity_addr = EntityAddr::new_smart_contract(hash_addr);
         let entry_point_name = "ep1";
         let initial_state = create_entry_point(entity_addr, entry_point_name);
-        let (contract_runtime, state_hash) = create_test_state(rng, initial_state);
+        let (contract_runtime, state_hash) = create_test_state(rng, None, initial_state);
         let request =
             EntryPointExistsRequest::new(state_hash, entry_point_name.to_string(), hash_addr);
         let res = contract_runtime
@@ -1100,7 +1332,7 @@ mod test_mod {
         let hash_addr: HashAddr = rng.gen();
         let entity_addr = EntityAddr::new_smart_contract(hash_addr);
         let initial_state = create_entry_point(entity_addr, "ep1");
-        let (contract_runtime, state_hash) = create_test_state(rng, initial_state);
+        let (contract_runtime, state_hash) = create_test_state(rng, None, initial_state);
         let request = EntryPointExistsRequest::new(state_hash, "ep2".to_string(), hash_addr);
         let res = contract_runtime
             .data_access_layer()
@@ -1112,7 +1344,7 @@ mod test_mod {
     fn returns_trie_or_chunk() {
         let rng = &mut TestRng::new();
         let (contract_runtime, root_hash) =
-            create_test_state(rng, create_test_pairs_with_large_data());
+            create_test_state(rng, None, create_test_pairs_with_large_data());
 
         // Expect `Trie` with NodePointer when asking with a root hash.
         let trie = read_trie(&contract_runtime, TrieOrChunkId(0, root_hash));

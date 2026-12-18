@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 use casper_types::{
-    testing::TestRng, BlockV2, Chainspec, ChainspecRawBytes, FinalitySignatureV2, Transaction,
-    TransactionConfig, TransactionHash, TransactionId,
+    testing::TestRng, BlockV2, Chainspec, ChainspecRawBytes, EvmConfig, FinalitySignatureV2,
+    Transaction, TransactionConfig, TransactionHash, TransactionId,
 };
 
 use super::*;
@@ -43,7 +43,7 @@ use crate::{
         network::{NetworkedReactor, TestingNetwork},
         ConditionCheckReactor, FakeTransactionAcceptor,
     },
-    types::{GossipedTransaction, NodeId, TransactionProvenance},
+    types::{EvmTransactionBatchId, GossipedTransaction, NodeId, TransactionProvenance},
     utils::WithDir,
 };
 
@@ -132,6 +132,8 @@ enum Event {
     GossiperIncomingFinalitySignature(GossiperIncoming<FinalitySignatureV2>),
     #[from]
     GossiperIncomingGossipedAddress(GossiperIncoming<GossipedAddress>),
+    #[from]
+    GossiperIncomingEvmTransactionBatch(GossiperIncoming<EvmTransactionBatchId>),
     #[from]
     TrieRequestIncoming(TrieRequestIncoming),
     #[from]
@@ -225,11 +227,12 @@ impl ReactorTrait for Reactor {
             }
             Event::AcceptTransactionRequest(AcceptTransactionRequest {
                 transaction,
+                source,
                 responder,
             }) => {
                 let event = transaction_acceptor::Event::Accept {
                     transaction,
-                    source: Source::Client,
+                    source,
                     maybe_responder: Some(responder),
                     provenance: TransactionProvenance::Client,
                     maybe_block_hash: None,
@@ -265,6 +268,7 @@ impl ReactorTrait for Reactor {
             | Event::GossiperIncomingBlock(_)
             | Event::GossiperIncomingFinalitySignature(_)
             | Event::GossiperIncomingGossipedAddress(_)
+            | Event::GossiperIncomingEvmTransactionBatch(_)
             | Event::TrieRequestIncoming(_)
             | Event::TrieResponseIncoming(_)
             | Event::ConsensusMessageIncoming(_)
@@ -288,9 +292,19 @@ impl ReactorTrait for Reactor {
     ) -> Result<(Self, Effects<Self::Event>), Self::Error> {
         let network = InMemoryNetwork::<Message>::new(event_queue, rng);
 
-        let storage = Storage::new(
-            &WithDir::new(cfg.temp_dir.path(), cfg.storage_config),
-            chainspec.hard_reset_to_start_of_era(),
+        let storage_with_dir = WithDir::new(cfg.temp_dir.path(), cfg.storage_config);
+        let (storage_root, mut storage_block_store) =
+            storage::open_block_store(&storage_with_dir, &chainspec.network_config.name).unwrap();
+        storage_block_store
+            .prune_for_hard_reset(
+                chainspec.hard_reset_to_start_of_era(),
+                chainspec.protocol_config.version,
+            )
+            .unwrap();
+        let mut storage = Storage::new(
+            &storage_with_dir,
+            storage_root,
+            storage_block_store,
             chainspec.protocol_config.version,
             chainspec.protocol_config.activation_point.era_id(),
             &chainspec.network_config.name,
@@ -299,8 +313,10 @@ impl ReactorTrait for Reactor {
             Some(registry),
             false,
             TransactionConfig::default(),
+            EvmConfig::default(),
         )
         .unwrap();
+        storage.initialize_for_test();
 
         let fake_transaction_acceptor = FakeTransactionAcceptor::new();
         let transaction_fetcher =

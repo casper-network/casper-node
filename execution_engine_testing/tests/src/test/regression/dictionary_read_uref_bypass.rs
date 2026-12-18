@@ -4,7 +4,9 @@ use casper_engine_test_support::{
     ExecuteRequestBuilder, LmdbWasmTestBuilder, DEFAULT_ACCOUNT_ADDR, LOCAL_GENESIS_REQUEST,
 };
 use casper_types::{
-    bytesrepr::ToBytes, AccessRights, CLValue, Key, RuntimeArgs, StoredValue, URef,
+    addressable_entity::{NamedKeyAddr, NamedKeyValue},
+    bytesrepr::ToBytes,
+    AccessRights, CLValue, EntityAddr, Key, RuntimeArgs, StoredValue, URef,
 };
 
 const SECRET_UREF_NAME: &str = "no_rights_secret";
@@ -58,19 +60,39 @@ fn should_reject_raw_dictionary_read_with_non_dictionary_uref_key() {
     let mut builder = LmdbWasmTestBuilder::default();
     builder.run_genesis(LOCAL_GENESIS_REQUEST.clone());
 
-    let mut account = builder
-        .get_account(*DEFAULT_ACCOUNT_ADDR)
-        .expect("default account must exist");
-    account
-        .named_keys_mut()
-        .insert(SECRET_UREF_NAME.to_string(), secret_key);
-
-    builder.write_data_and_commit(
-        vec![
+    // Give the default account a named key to the secret, in whichever form the account is
+    // stored: a legacy `Account` record, or an addressable entity with `Key::NamedKey` entries.
+    let named_key_write = match builder.get_account(*DEFAULT_ACCOUNT_ADDR) {
+        Some(mut account) => {
+            account
+                .named_keys_mut()
+                .insert(SECRET_UREF_NAME.to_string(), secret_key);
             (
                 Key::Account(*DEFAULT_ACCOUNT_ADDR),
                 StoredValue::Account(account),
-            ),
+            )
+        }
+        None => {
+            builder
+                .get_entity_by_account_hash(*DEFAULT_ACCOUNT_ADDR)
+                .expect("default account must exist");
+            let entity_addr = EntityAddr::Account(DEFAULT_ACCOUNT_ADDR.value());
+            let named_key_addr =
+                NamedKeyAddr::new_from_string(entity_addr, SECRET_UREF_NAME.to_string())
+                    .expect("must create named key addr");
+            let named_key_value =
+                NamedKeyValue::from_concrete_values(secret_key, SECRET_UREF_NAME.to_string())
+                    .expect("must create named key value");
+            (
+                Key::NamedKey(named_key_addr),
+                StoredValue::NamedKey(named_key_value),
+            )
+        }
+    };
+
+    builder.write_data_and_commit(
+        vec![
+            named_key_write,
             (
                 secret_key,
                 StoredValue::CLValue(CLValue::from_t(SECRET_VALUE).expect("must encode secret")),

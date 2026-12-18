@@ -10,9 +10,8 @@ casper-engine-test-support = { path = "../test_support" }
 casper-execution-engine = { path = "../../execution_engine", features = ["test-support"] }
 casper-storage = { path = "../../storage" }
 casper-types = { path = "../../types", default-features = false, features = ["datasize", "json-schema"] }
-ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "zeroize"] }
 casper-wasm = "1.0.0"
-clap = "2"
 fs_extra = "1.2.0"
 log = "0.4.8"
 rand = "0.8.3"

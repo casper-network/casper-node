@@ -243,6 +243,14 @@ impl EntityVersions {
     pub fn iter_entries(&self) -> impl Iterator<Item = (&EntityVersionKey, &EntityAddr)> {
         self.0.iter()
     }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0usize
+    }
 }
 
 impl ToBytes for EntityVersions {
@@ -562,10 +570,9 @@ impl From<&PublicKey> for PackageHash {
 }
 
 /// A enum to determine the lock status of the package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "datasize", derive(DataSize))]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
-#[derive(Default)]
 pub enum PackageStatus {
     /// The package is locked and cannot be versioned.
     Locked,

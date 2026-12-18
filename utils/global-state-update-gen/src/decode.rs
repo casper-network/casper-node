@@ -31,8 +31,11 @@ impl fmt::Debug for Entries {
     }
 }
 
-pub(crate) fn decode_file(matches: &ArgMatches<'_>) {
-    let file_name = matches.value_of("file").unwrap();
+pub(crate) fn decode_file(matches: &ArgMatches) {
+    let file_name = matches
+        .get_one::<String>("file")
+        .map(String::as_str)
+        .unwrap();
     let mut file = File::open(file_name).unwrap();
 
     let mut contents = String::new();
@@ -41,7 +44,7 @@ pub(crate) fn decode_file(matches: &ArgMatches<'_>) {
     let config: GlobalStateUpdateConfig = toml::from_str(&contents).unwrap();
     let update_data: GlobalStateUpdate = config.try_into().unwrap();
 
-    println!("validators = {:#?}", &update_data.validators);
+    println!("validators = {:#?}", update_data.validators);
     let entries: BTreeMap<_, _> = update_data
         .entries
         .iter()

@@ -16,7 +16,8 @@ use serde::Serialize;
 
 use casper_types::{
     execution::Effects, Block, BlockHash, EraId, FinalitySignature, FinalitySignatureV2,
-    NextUpgrade, PublicKey, Timestamp, Transaction, TransactionHash, U512,
+    NextUpgrade, ProtocolVersion, PublicKey, Timestamp, Transaction, TransactionHash,
+    TransactionId, U512,
 };
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
     },
     effect::Responder,
     failpoints::FailpointActivation,
-    types::{FinalizedBlock, MetaBlock, NodeId, TransactionProvenance},
+    types::{EvmTransactionBatchId, FinalizedBlock, MetaBlock, NodeId, TransactionProvenance},
     utils::Source,
 };
 
@@ -251,6 +252,39 @@ impl Display for TransactionAcceptorAnnouncement {
     }
 }
 
+/// An announcement by the EVM transaction batcher that something is ready to be gossiped.
+#[derive(Debug, Serialize)]
+pub(crate) enum EvmTransactionBatcherAnnouncement {
+    /// A transaction to gossip on its own.
+    GossipTransaction {
+        transaction_id: TransactionId,
+        /// The block the transaction was accepted against, if known. Without it the transaction
+        /// cannot be gossiped and is only handed to this node's transaction buffer.
+        block_hash: Option<BlockHash>,
+        source: Source,
+    },
+    /// A batch of a sender's EVM transactions, in nonce order, to gossip together.
+    GossipBatch {
+        batch_id: EvmTransactionBatchId,
+        source: Source,
+    },
+}
+
+impl Display for EvmTransactionBatcherAnnouncement {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            EvmTransactionBatcherAnnouncement::GossipTransaction {
+                transaction_id,
+                source,
+                ..
+            } => write!(f, "gossip {} from {}", transaction_id, source),
+            EvmTransactionBatcherAnnouncement::GossipBatch { batch_id, source } => {
+                write!(f, "gossip {} from {}", batch_id, source)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) enum TransactionBufferAnnouncement {
     /// Hashes of the transactions that expired.
@@ -366,13 +400,19 @@ impl<T: GossipItem> Display for GossiperAnnouncement<T> {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct UpgradeWatcherAnnouncement(pub(crate) Option<NextUpgrade>);
+pub(crate) enum UpgradeWatcherAnnouncement {
+    /// The next scheduled upgrade, if any.
+    NextUpgrade(Option<NextUpgrade>),
+    /// A newly detected staged protocol version.
+    StagedProtocol(ProtocolVersion),
+}
 
 impl Display for UpgradeWatcherAnnouncement {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Some(next_upgrade) => write!(f, "read {}", next_upgrade),
-            None => write!(f, "no upgrade staged"),
+        match self {
+            Self::NextUpgrade(Some(next_upgrade)) => write!(f, "read {}", next_upgrade),
+            Self::NextUpgrade(None) => write!(f, "no upgrade staged"),
+            Self::StagedProtocol(version) => write!(f, "protocol {version} staged"),
         }
     }
 }

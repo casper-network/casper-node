@@ -2,9 +2,9 @@
 
 use std::{env, fmt, io, string::ToString};
 
-use ansi_term::{Color, Style};
 use anyhow::anyhow;
 use datasize::DataSize;
+use nu_ansi_term::{Color, Style};
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;

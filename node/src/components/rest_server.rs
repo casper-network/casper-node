@@ -12,11 +12,13 @@
 //! reactor, and an external facing http server that exposes various uri routes and converts
 //! HTTP requests into the appropriate component events.
 //!
-//! Currently this component supports two endpoints, each of which takes no arguments:
+//! This component supports the following endpoints, each of which takes no arguments:
 //! /status : a human readable JSON equivalent of the info-get-status rpc method.
 //!     example: curl -X GET 'http://IP:8888/status'
 //! /metrics : time series data collected from the internals of the node being queried.
 //!     example: curl -X GET 'http://IP:8888/metrics'
+//! /validator-changes : changes to validators' status by public key.
+//! /chainspec : source documents loaded by the running node.
 
 mod config;
 mod event;
@@ -290,12 +292,12 @@ where
         let cfg = &self.config;
         let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
 
-        let builder = utils::start_listening(&cfg.address)?;
+        let listener = utils::start_listening(&cfg.address)?;
         let local_addr: Arc<OnceCell<SocketAddr>> = Default::default();
 
         let server_join_handle = if cfg.cors_origin.is_empty() {
             Some(tokio::spawn(http_server::run(
-                builder,
+                listener,
                 effect_builder,
                 self.api_version,
                 shutdown_receiver,
@@ -304,7 +306,7 @@ where
             )))
         } else {
             Some(tokio::spawn(http_server::run_with_cors(
-                builder,
+                listener,
                 effect_builder,
                 self.api_version,
                 shutdown_receiver,

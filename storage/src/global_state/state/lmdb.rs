@@ -212,10 +212,8 @@ impl StateReader<Key, StoredValue> for LmdbGlobalStateView {
         );
         let mut ret = Vec::new();
         for result in keys_iter {
-            match result {
-                Ok(key) => ret.push(key),
-                Err(error) => return Err(error),
-            }
+            let key = result?;
+            ret.push(key)
         }
         txn.commit()?;
         Ok(ret)
@@ -322,11 +320,7 @@ impl StateProvider for LmdbGlobalState {
         hash: Digest,
     ) -> Result<Option<TrackingCopy<Self::Reader>>, GlobalStateError> {
         match self.checkout(hash)? {
-            Some(reader) => Ok(Some(TrackingCopy::new(
-                reader,
-                self.max_query_depth,
-                self.enable_entity,
-            ))),
+            Some(reader) => Ok(Some(TrackingCopy::new(reader, self.max_query_depth))),
             None => Ok(None),
         }
     }

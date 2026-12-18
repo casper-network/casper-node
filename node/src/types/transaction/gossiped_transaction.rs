@@ -11,7 +11,14 @@ pub(crate) struct GossipedTransactionId {
     block_hash: BlockHash,
 }
 
-impl GossipedTransactionId {}
+impl GossipedTransactionId {
+    pub(crate) fn new(transaction_id: TransactionId, block_hash: BlockHash) -> Self {
+        GossipedTransactionId {
+            transaction_id,
+            block_hash,
+        }
+    }
+}
 
 impl Display for GossipedTransactionId {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {

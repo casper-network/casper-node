@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     global_state::state::StateProvider,
+    system::evm::{should_upsert_system_predeploys, upsert_preinstalls, upsert_system_predeploys},
     tracking_copy::{AddResult, TrackingCopy, TrackingCopyEntityExt, TrackingCopyExt},
     AddressGenerator,
 };
@@ -41,12 +42,12 @@ use casper_types::{
         },
         SystemEntityType, AUCTION, HANDLE_PAYMENT, MINT,
     },
-    AccessRights, Account, AddressableEntity, AddressableEntityHash, ByteCode, ByteCodeAddr,
-    ByteCodeHash, ByteCodeKind, CLValue, CLValueError, Contract, Digest, EntityAddr,
-    EntityVersionKey, EntityVersions, EntryPointAddr, EntryPointValue, EntryPoints, EraId,
-    FeeHandling, Groups, HashAddr, Key, KeyTag, Motes, Package, PackageHash, PackageStatus, Phase,
-    ProtocolUpgradeConfig, ProtocolVersion, PublicKey, RewardsHandling, StoredValue,
-    SystemHashRegistry, URef, URefAddr, REWARDS_HANDLING_RATIO_TAG, U512,
+    AccessRights, Account, AddressableEntity, AddressableEntityHash, BlockGlobalAddr, ByteCode,
+    ByteCodeAddr, ByteCodeHash, ByteCodeKind, CLValue, CLValueError, Contract, Digest, EntityAddr,
+    EntityMigrationMode, EntityVersionKey, EntityVersions, EntryPointAddr, EntryPointValue,
+    EntryPoints, EraId, FeeHandling, Groups, HashAddr, Key, KeyTag, Motes, Package, PackageHash,
+    PackageStatus, Phase, ProtocolUpgradeConfig, ProtocolVersion, PublicKey, RewardsHandling,
+    StoredValue, SystemHashRegistry, URef, URefAddr, REWARDS_HANDLING_RATIO_TAG, U512,
 };
 
 const NO_CARRY_FORWARD: bool = false;
@@ -94,6 +95,12 @@ pub enum ProtocolUpgradeError {
     /// Missing stored value expected to be in global state.
     #[error("Missing expected stored value: {0}")]
     MissingStoredValue(String),
+    /// Failed to install an EVM predeploy.
+    #[error("EVM predeploy error: {0}")]
+    EvmPredeploy(String),
+    /// Failed to install an EVM preinstall.
+    #[error("EVM preinstall error: {0}")]
+    EvmPreinstall(String),
 }
 
 impl From<CLValueError> for ProtocolUpgradeError {
@@ -187,17 +194,24 @@ where
     ) -> Result<TrackingCopy<<S as StateProvider>::Reader>, ProtocolUpgradeError> {
         self.check_next_protocol_version_validity()?;
         self.handle_global_state_updates();
+        self.handle_evm_predeploys()?;
+        self.handle_evm_preinstalls()?;
+        self.handle_block_global_addressable_entity(self.config.enable_addressable_entity())?;
         let system_entity_addresses = self.handle_system_hashes()?;
 
         self.read_only_system_purse(system_entity_addresses.mint)?;
 
         if self.config.enable_addressable_entity() {
-            self.migrate_system_account(system_entity_addresses.mint())?;
             self.create_accumulation_purse_if_required(
                 &system_entity_addresses.handle_payment(),
                 self.config.fee_handling(),
             )?;
+            self.migrate_system_account(system_entity_addresses.mint())?;
             self.migrate_or_refresh_system_entities(&system_entity_addresses)?;
+            if let EntityMigrationMode::AtProtocolUpgrade = self.config.entity_migration_mode() {
+                self.handle_accounts_migration()?;
+                self.handle_contracts_migration()?;
+            }
         } else {
             self.create_accumulation_purse_if_required_by_contract(
                 &system_entity_addresses.handle_payment(),
@@ -566,6 +580,18 @@ where
         system_contract_type: SystemEntityType,
     ) -> Result<(AddressableEntity, Option<NamedKeys>, bool), ProtocolUpgradeError> {
         debug!(%system_contract_type, "retrieve system entity");
+        if let Some(StoredValue::AddressableEntity(system_entity)) = self
+            .tracking_copy
+            .read(&Key::AddressableEntity(EntityAddr::new_system(hash_addr)))
+            .map_err(|_| {
+                ProtocolUpgradeError::UnableToRetrieveSystemContract(
+                    system_contract_type.to_string(),
+                )
+            })?
+        {
+            return Ok((system_entity, None, NO_CARRY_FORWARD));
+        }
+
         if let Some(StoredValue::Contract(system_contract)) = self
             .tracking_copy
             .read(&Key::Hash(hash_addr))
@@ -577,18 +603,6 @@ where
         {
             let named_keys = system_contract.named_keys().clone();
             return Ok((system_contract.into(), Some(named_keys), CARRY_FORWARD));
-        }
-
-        if let Some(StoredValue::AddressableEntity(system_entity)) = self
-            .tracking_copy
-            .read(&Key::AddressableEntity(EntityAddr::new_system(hash_addr)))
-            .map_err(|_| {
-                ProtocolUpgradeError::UnableToRetrieveSystemContract(
-                    system_contract_type.to_string(),
-                )
-            })?
-        {
-            return Ok((system_entity, None, NO_CARRY_FORWARD));
         }
 
         Err(ProtocolUpgradeError::UnableToRetrieveSystemContract(
@@ -872,6 +886,10 @@ where
         handle_payment_hash: &HashAddr,
         fee_handling: FeeHandling,
     ) -> Result<(), ProtocolUpgradeError> {
+        if self.config.enable_addressable_entity() {
+            return Err(ProtocolUpgradeError::InvalidUpgradeConfig);
+        }
+
         match fee_handling {
             FeeHandling::PayToProposer | FeeHandling::Burn => return Ok(()),
             FeeHandling::Accumulate | FeeHandling::NoFee => {}
@@ -1663,20 +1681,39 @@ where
                         })?,
                 );
 
-                let mint_key = if self.config.enable_addressable_entity() {
-                    Key::AddressableEntity(EntityAddr::System(mint))
+                if self.config.enable_addressable_entity() {
+                    let named_key_addr = NamedKeyAddr::new_from_string(
+                        EntityAddr::System(mint),
+                        MINT_SUSTAIN_PURSE_KEY.to_string(),
+                    )
+                    .map_err(|_| {
+                        ProtocolUpgradeError::CLValue(
+                            "unable to add sustain purse as named key addr".to_string(),
+                        )
+                    })?;
+
+                    let named_key_value = NamedKeyValue::from_concrete_values(
+                        Key::URef(sustain_purse),
+                        MINT_SUSTAIN_PURSE_KEY.to_string(),
+                    )
+                    .map_err(|cl_err| ProtocolUpgradeError::CLValue(cl_err.to_string()))?;
+
+                    self.tracking_copy.write(
+                        Key::NamedKey(named_key_addr),
+                        StoredValue::NamedKey(named_key_value),
+                    );
                 } else {
-                    Key::Hash(mint)
-                };
-                match self.tracking_copy.add(mint_key, value) {
-                    Ok(AddResult::Success) => {
-                        info!("Successfully added sustain purse to mint named keys")
-                    }
-                    Ok(_) | Err(_) => {
-                        return Err(ProtocolUpgradeError::CLValue(
-                            "Unable to add sustain purse".to_string(),
-                        ))
-                    }
+                    let result = self.tracking_copy.add(Key::Hash(mint), value);
+                    match result {
+                        Ok(AddResult::Success) => {
+                            info!("Successfully added sustain purse to mint named keys")
+                        }
+                        Ok(_) | Err(_) => {
+                            return Err(ProtocolUpgradeError::CLValue(
+                                "Unable to add sustain purse".to_string(),
+                            ))
+                        }
+                    };
                 };
 
                 let rewards_ratio: Bytes = ratio
@@ -1705,6 +1742,72 @@ where
         for (key, value) in self.config.global_state_update() {
             self.tracking_copy.write(*key, value.clone());
         }
+    }
+
+    /// Handle EVM predeploy setup.
+    pub fn handle_evm_predeploys(&mut self) -> Result<(), ProtocolUpgradeError> {
+        if should_upsert_system_predeploys(self.config.evm_config()) {
+            upsert_system_predeploys(&mut self.tracking_copy)
+                .map_err(|error| ProtocolUpgradeError::EvmPredeploy(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Upsert EVM utility contract preinstalls after predeploy setup.
+    pub fn handle_evm_preinstalls(&mut self) -> Result<(), ProtocolUpgradeError> {
+        if self.config.evm_config().enabled {
+            upsert_preinstalls(
+                &mut self.tracking_copy,
+                &self.config.evm_config().preinstalls,
+                self.config.evm_preinstall_bytecodes(),
+            )
+            .map_err(|error| ProtocolUpgradeError::EvmPreinstall(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Handle the enable addressable entity flag setting value and write it to GS.
+    pub fn handle_block_global_addressable_entity(
+        &mut self,
+        new_addressable_entity: bool,
+    ) -> Result<(), ProtocolUpgradeError> {
+        let key = Key::BlockGlobal(BlockGlobalAddr::AddressableEntity);
+        match self
+            .tracking_copy
+            .read(&key)
+            .map_err(ProtocolUpgradeError::TrackingCopy)?
+        {
+            Some(StoredValue::CLValue(cl_value)) => {
+                let previous_flag: bool = cl_value
+                    .to_t()
+                    .map_err(|cl| ProtocolUpgradeError::CLValue(cl.to_string()))?;
+                // AE cannot be enabled then disabled
+                if previous_flag && !new_addressable_entity {
+                    return Err(ProtocolUpgradeError::InvalidUpgradeConfig);
+                }
+
+                if previous_flag == new_addressable_entity {
+                    return Ok(());
+                }
+
+                let new_ae_flag = CLValue::from_t(new_addressable_entity)
+                    .map_err(|cl| ProtocolUpgradeError::CLValue(cl.to_string()))?;
+                self.tracking_copy.write(
+                    Key::BlockGlobal(BlockGlobalAddr::AddressableEntity),
+                    StoredValue::CLValue(new_ae_flag),
+                );
+            }
+            Some(_) | None => {
+                let new_ae_flag = CLValue::from_t(new_addressable_entity)
+                    .map_err(|cl| ProtocolUpgradeError::CLValue(cl.to_string()))?;
+                self.tracking_copy.write(
+                    Key::BlockGlobal(BlockGlobalAddr::AddressableEntity),
+                    StoredValue::CLValue(new_ae_flag),
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Handle setting up minimum_delegation_rate
@@ -1881,6 +1984,54 @@ where
                 "failure to retrieve total supply".to_string(),
             ))
         }
+    }
+
+    fn handle_accounts_migration(&mut self) -> Result<(), ProtocolUpgradeError> {
+        let account_keys = self.tracking_copy.get_keys(&KeyTag::Account)?;
+
+        let protocol_version = self.config.new_protocol_version();
+        for account_key in account_keys.iter() {
+            if let Key::Account(account_hash) = account_key {
+                match self
+                    .tracking_copy
+                    .migrate_account(*account_hash, protocol_version)
+                {
+                    Ok(()) => {
+                        debug!("successfully migrated account {}", account_hash)
+                    }
+                    Err(tc_error) => {
+                        error!("failed to migrate userland account {}", tc_error);
+                        return Err(ProtocolUpgradeError::TrackingCopy(tc_error));
+                    }
+                };
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_contracts_migration(&mut self) -> Result<(), ProtocolUpgradeError> {
+        let hash_keys = self.tracking_copy.get_keys(&KeyTag::Hash)?;
+
+        let protocol_version = self.config.new_protocol_version();
+        for account_key in hash_keys.iter() {
+            if let Ok(Some(StoredValue::ContractPackage(_))) = self.tracking_copy.read(account_key)
+            {
+                match self
+                    .tracking_copy
+                    .migrate_package(*account_key, protocol_version)
+                {
+                    Ok(()) => {
+                        debug!("successfully migrated package")
+                    }
+                    Err(tc_error) => {
+                        error!("unable to migrate package {}", tc_error)
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 

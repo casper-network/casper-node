@@ -118,7 +118,10 @@ use casper_binary_port::{
     ConsensusStatus, ConsensusValidatorChanges, LastProgress, NetworkName, RecordId, Uptime,
 };
 use casper_storage::{
-    block_store::types::ApprovalsHashes,
+    block_store::{
+        lmdb::{ExecutionResultWithTransactionHeader, TransactionWithApprovals},
+        types::ApprovalsHashes,
+    },
     data_access_layer::{
         prefixed_values::{PrefixedValuesRequest, PrefixedValuesResult},
         tagged_values::{TaggedValuesRequest, TaggedValuesResult},
@@ -134,7 +137,7 @@ use casper_types::{
     Approval, AvailableBlockRange, Block, BlockHash, BlockHeader, BlockSignatures,
     BlockSynchronizerStatus, BlockV2, ChainspecRawBytes, DeployHash, Digest, EntityAddr, EraId,
     ExecutionInfo, FinalitySignature, FinalitySignatureId, FinalitySignatureV2, HashAddr, Key,
-    NextUpgrade, Package, PackageAddr, ProtocolUpgradeConfig, PublicKey, TimeDiff, Timestamp,
+    NextUpgrade, Package, PackageAddr, ProtocolVersion, PublicKey, TimeDiff, Timestamp,
     Transaction, TransactionHash, TransactionId, Transfer, U512,
 };
 
@@ -152,24 +155,24 @@ use crate::{
         network::{blocklist::BlocklistJustification, FromIncoming, NetworkInsights},
         transaction_acceptor,
     },
-    contract_runtime::ExecutionPreState,
     effect::announcements::NonExecutableBlockAnnouncement,
     failpoints::FailpointActivation,
     reactor::{main_reactor::ReactorState, EventQueueHandle, QueueKind},
     types::{
         appendable_block::AppendableBlock, BlockExecutionResultsOrChunk,
         BlockExecutionResultsOrChunkId, BlockWithMetadata, ExecutableBlock, FinalizedBlock,
-        InvalidProposalError, LegacyDeploy, MetaBlock, MetaBlockState, NodeId, TransactionHeader,
+        InvalidProposalError, LegacyDeploy, MetaBlock, MetaBlockState, NodeId,
         TransactionProvenance,
     },
     utils::{fmt_limit::FmtLimit, SharedFlag, Source},
 };
 use announcements::{
     BlockAccumulatorAnnouncement, ConsensusAnnouncement, ContractRuntimeAnnouncement,
-    ControlAnnouncement, FatalAnnouncement, FetchedNewBlockAnnouncement,
-    FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement, MetaBlockAnnouncement,
-    PeerBehaviorAnnouncement, QueueDumpFormat, TransactionAcceptorAnnouncement,
-    TransactionBufferAnnouncement, UnexecutedBlockAnnouncement, UpgradeWatcherAnnouncement,
+    ControlAnnouncement, EvmTransactionBatcherAnnouncement, FatalAnnouncement,
+    FetchedNewBlockAnnouncement, FetchedNewFinalitySignatureAnnouncement, GossiperAnnouncement,
+    MetaBlockAnnouncement, PeerBehaviorAnnouncement, QueueDumpFormat,
+    TransactionAcceptorAnnouncement, TransactionBufferAnnouncement, UnexecutedBlockAnnouncement,
+    UpgradeWatcherAnnouncement,
 };
 use casper_storage::data_access_layer::EntryPointExistsResult;
 use diagnostics_port::DumpConsensusStateRequest;
@@ -738,6 +741,16 @@ impl<REv> EffectBuilder<REv> {
         .await
     }
 
+    /// Announces a transaction or EVM transaction batch which is ready to be gossiped.
+    pub(crate) async fn announce_evm_gossip(self, announcement: EvmTransactionBatcherAnnouncement)
+    where
+        REv: From<EvmTransactionBatcherAnnouncement>,
+    {
+        self.event_queue
+            .schedule(announcement, QueueKind::Gossip)
+            .await;
+    }
+
     /// Announces which transactions have expired.
     pub(crate) async fn announce_expired_transactions(self, hashes: Vec<TransactionHash>)
     where
@@ -858,18 +871,44 @@ impl<REv> EffectBuilder<REv> {
     pub(crate) async fn try_accept_transaction(
         self,
         transaction: Transaction,
-    ) -> Result<(), transaction_acceptor::Error>
+    ) -> Result<(), Box<transaction_acceptor::Error>>
     where
         REv: From<AcceptTransactionRequest>,
     {
         self.make_request(
             |responder| AcceptTransactionRequest {
                 transaction,
+                source: Source::Client,
                 responder,
             },
             QueueKind::Api,
         )
         .await
+        .map_err(Box::new)
+    }
+
+    /// Tries to accept a transaction which `sender` gossiped as part of an EVM transaction batch.
+    ///
+    /// Unlike the gossiper's own hand-off, this reports the outcome, including for a transaction
+    /// which was already stored.
+    pub(crate) async fn try_accept_batched_transaction(
+        self,
+        transaction: Transaction,
+        sender: NodeId,
+    ) -> Result<(), Box<transaction_acceptor::Error>>
+    where
+        REv: From<AcceptTransactionRequest>,
+    {
+        self.make_request(
+            |responder| AcceptTransactionRequest {
+                transaction,
+                source: Source::PeerBatched(sender),
+                responder,
+            },
+            QueueKind::Gossip,
+        )
+        .await
+        .map_err(Box::new)
     }
 
     /// Announces that a transaction not previously stored has now been accepted and stored.
@@ -947,7 +986,20 @@ impl<REv> EffectBuilder<REv> {
     {
         self.event_queue
             .schedule(
-                UpgradeWatcherAnnouncement(maybe_next_upgrade),
+                UpgradeWatcherAnnouncement::NextUpgrade(maybe_next_upgrade),
+                QueueKind::Control,
+            )
+            .await;
+    }
+
+    /// Announces a newly detected staged protocol version.
+    pub(crate) async fn announce_staged_protocol(self, protocol_version: ProtocolVersion)
+    where
+        REv: From<UpgradeWatcherAnnouncement>,
+    {
+        self.event_queue
+            .schedule(
+                UpgradeWatcherAnnouncement::StagedProtocol(protocol_version),
                 QueueKind::Control,
             )
             .await;
@@ -961,18 +1013,6 @@ impl<REv> EffectBuilder<REv> {
         self.event_queue
             .schedule(
                 ContractRuntimeAnnouncement::CommitStepSuccess { era_id, effects },
-                QueueKind::ContractRuntime,
-            )
-            .await;
-    }
-
-    pub(crate) async fn update_contract_runtime_state(self, new_pre_state: ExecutionPreState)
-    where
-        REv: From<ContractRuntimeRequest>,
-    {
-        self.event_queue
-            .schedule(
-                ContractRuntimeRequest::UpdatePreState { new_pre_state },
                 QueueKind::ContractRuntime,
             )
             .await;
@@ -1256,7 +1296,7 @@ impl<REv> EffectBuilder<REv> {
     pub(crate) async fn get_execution_results_from_storage(
         self,
         block_hash: BlockHash,
-    ) -> Option<Vec<(TransactionHash, TransactionHeader, ExecutionResult)>>
+    ) -> Option<Vec<ExecutionResultWithTransactionHeader>>
     where
         REv: From<StorageRequest>,
     {
@@ -1544,7 +1584,7 @@ impl<REv> EffectBuilder<REv> {
     pub(crate) async fn get_transactions_from_storage(
         self,
         transaction_hashes: Vec<TransactionHash>,
-    ) -> SmallVec<[Option<(Transaction, Option<BTreeSet<Approval>>)>; 1]>
+    ) -> Vec<Option<TransactionWithApprovals>>
     where
         REv: From<StorageRequest>,
     {
@@ -1613,6 +1653,26 @@ impl<REv> EffectBuilder<REv> {
         self.make_request(
             |responder| StorageRequest::GetTransaction {
                 transaction_id,
+                responder,
+            },
+            QueueKind::FromStorage,
+        )
+        .await
+    }
+
+    /// Gets the requested transactions from storage by TransactionId in a single read.
+    ///
+    /// The result is in the same order as `transaction_ids`; see `get_stored_transaction`.
+    pub(crate) async fn get_stored_transactions(
+        self,
+        transaction_ids: Vec<TransactionId>,
+    ) -> Vec<Option<Transaction>>
+    where
+        REv: From<StorageRequest>,
+    {
+        self.make_request(
+            |responder| StorageRequest::GetTransactionsById {
+                transaction_ids,
                 responder,
             },
             QueueKind::FromStorage,
@@ -1820,28 +1880,6 @@ impl<REv> EffectBuilder<REv> {
             .await;
     }
 
-    pub(crate) async fn enqueue_protocol_upgrade(
-        self,
-        upgrade_config: ProtocolUpgradeConfig,
-        next_block_height: u64,
-        parent_hash: BlockHash,
-        parent_seed: Digest,
-    ) where
-        REv: From<ContractRuntimeRequest>,
-    {
-        self.event_queue
-            .schedule(
-                ContractRuntimeRequest::DoProtocolUpgrade {
-                    protocol_upgrade_config: upgrade_config,
-                    next_block_height,
-                    parent_hash,
-                    parent_seed,
-                },
-                QueueKind::Control,
-            )
-            .await;
-    }
-
     /// Checks whether the transactions included in the block exist on the network and that
     /// the block is valid.
     pub(crate) async fn validate_block(
@@ -1977,8 +2015,38 @@ impl<REv> EffectBuilder<REv> {
     where
         REv: From<UpgradeWatcherRequest> + Send,
     {
-        self.make_request(UpgradeWatcherRequest, QueueKind::Control)
+        self.make_request(UpgradeWatcherRequest::NextUpgrade, QueueKind::Control)
             .await
+    }
+
+    /// Gets all currently staged protocol versions, in ascending order.
+    pub(crate) async fn get_staged_protocol_versions(self) -> Result<Vec<ProtocolVersion>, String>
+    where
+        REv: From<UpgradeWatcherRequest> + Send,
+    {
+        self.make_request(
+            UpgradeWatcherRequest::StagedProtocolVersions,
+            QueueKind::Control,
+        )
+        .await
+    }
+
+    /// Gets source documents for one installed future protocol version.
+    pub(crate) async fn get_future_chainspec(
+        self,
+        protocol_version: ProtocolVersion,
+    ) -> Result<Option<Arc<ChainspecRawBytes>>, String>
+    where
+        REv: From<UpgradeWatcherRequest> + Send,
+    {
+        self.make_request(
+            |responder| UpgradeWatcherRequest::FutureChainspec {
+                protocol_version,
+                responder,
+            },
+            QueueKind::Control,
+        )
+        .await
     }
 
     /// Requests a query be executed on the Contract Runtime component.

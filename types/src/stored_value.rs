@@ -292,10 +292,26 @@ impl StoredValue {
         }
     }
 
+    /// Returns EVM bytecode if this is an EVM bytecode value.
+    pub fn as_evm_byte_code(&self) -> Option<&ByteCode> {
+        match self {
+            StoredValue::ByteCode(byte_code) => Some(byte_code),
+            _ => None,
+        }
+    }
+
     /// Returns a reference to the wrapped `EntryPointValue` if this is a `EntryPointValue` variant.
     pub fn as_entry_point_value(&self) -> Option<&EntryPointValue> {
         match self {
             StoredValue::EntryPoint(entry_point) => Some(entry_point),
+            _ => None,
+        }
+    }
+
+    /// Returns a reference to the wrapped `NamedKeyValue` if this is a `NamedKeyValue` variant.
+    pub fn as_named_key_value(&self) -> Option<&NamedKeyValue> {
+        match self {
+            StoredValue::NamedKey(named_key_value) => Some(named_key_value),
             _ => None,
         }
     }
@@ -1154,7 +1170,7 @@ mod tests {
                     "access": "Public",
                     "entry_point_type": "Factory"
                 }
-                
+
             ],
             "protocol_version": "2.0.0"
         }

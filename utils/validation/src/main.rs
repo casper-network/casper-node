@@ -3,18 +3,18 @@ mod generators;
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use casper_validation::{Fixture, ABI_TEST_FIXTURES};
 
 #[derive(Parser)]
-#[clap(version = "1.0")]
+#[command(version = "1.0")]
 struct Opts {
-    #[clap(subcommand)]
+    #[command(subcommand)]
     subcmd: SubCommand,
 }
 
-#[derive(Parser)]
+#[derive(Subcommand)]
 enum SubCommand {
     Generate(Generate),
 }
@@ -26,7 +26,7 @@ enum SubCommand {
 #[derive(Parser)]
 struct Generate {
     /// Path to fixtures directory.
-    #[clap(short, long, parse(from_os_str))]
+    #[arg(short, long)]
     output: PathBuf,
 }
 
