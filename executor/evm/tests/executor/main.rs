@@ -1661,6 +1661,53 @@ fn eip1559_access_list_warms_counter_storage_slots() {
 }
 
 #[test]
+fn clearing_a_storage_slot_reports_the_refund_apart_from_gas_used() {
+    let executor = executor(EvmSpec::Osaka);
+    let caller = evm::Address::new([1; 20]);
+    let (mut tracking_copy, data_access_layer, _tempdir) = tracking_copy();
+    // Stores the first calldata word in slot 0; empty calldata stores zero.
+    let store_word = deploy_code(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        caller,
+        init_code_returning(vec![
+            opcode::PUSH1,
+            0,
+            opcode::CALLDATALOAD,
+            opcode::PUSH1,
+            0,
+            opcode::SSTORE,
+            opcode::STOP,
+        ]),
+    );
+
+    let set = execute_call(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        caller,
+        Some(store_word),
+        word(1).to_vec(),
+    );
+    let clear = execute_call(
+        &executor,
+        &data_access_layer,
+        &mut tracking_copy,
+        caller,
+        Some(store_word),
+        Vec::new(),
+    );
+
+    assert_eq!(set.gas_refunded, 0);
+    // Clearing a slot that was nonzero when the transaction started refunds 4,800 gas
+    // (EIP-3529), credited after execution. Before that, the transaction spent the intrinsic
+    // 21,000, three 3-gas instructions and a cold SSTORE (2,100 + 2,900).
+    assert_eq!(clear.gas_refunded, 4_800);
+    assert_eq!(clear.gas_used + clear.gas_refunded, 21_000 + 3 * 3 + 5_000);
+}
+
+#[test]
 fn eip7702_access_list_prepays_intrinsic_gas() {
     let executor = executor(EvmSpec::Osaka);
     let authority = authorization_authority();

@@ -12,8 +12,13 @@ use crate::{state::BalanceLosses, tx, Error, Result};
 pub struct ExecutionOutcome {
     /// High-level EVM execution status.
     pub status: ExecutionStatus,
-    /// Gas consumed by execution.
+    /// Gas consumed by execution, net of the gas refund.
     pub gas_used: u64,
+    /// Gas refunded at the end of execution (EIP-3529), already subtracted from `gas_used`.
+    ///
+    /// The refund is credited only after execution finishes, so the transaction needed
+    /// `gas_used + gas_refunded` gas available while it ran.
+    pub gas_refunded: u64,
     /// Return or revert bytes.
     pub output: Vec<u8>,
     /// Logs emitted by successful execution.
@@ -47,6 +52,7 @@ impl ExecutionOutcome {
                 Self {
                     status: ExecutionStatus::Success,
                     gas_used: gas.tx_gas_used(),
+                    gas_refunded: gas.final_refunded(),
                     output: output_bytes,
                     logs: logs.iter().map(from_revm_log).collect(),
                     created_contract_address,
@@ -58,6 +64,7 @@ impl ExecutionOutcome {
             ExecutionResult::Revert { gas, output, .. } => Self {
                 status: ExecutionStatus::Revert,
                 gas_used: gas.tx_gas_used(),
+                gas_refunded: gas.final_refunded(),
                 output: output.to_vec(),
                 logs: Vec::new(),
                 created_contract_address: None,
@@ -68,6 +75,7 @@ impl ExecutionOutcome {
             ExecutionResult::Halt { gas, reason, .. } => Self {
                 status: ExecutionStatus::Halt(from_revm_halt_reason(reason)),
                 gas_used: gas.tx_gas_used(),
+                gas_refunded: gas.final_refunded(),
                 output: Vec::new(),
                 logs: Vec::new(),
                 created_contract_address: None,
@@ -201,6 +209,7 @@ mod tests {
         ExecutionOutcome {
             status: ExecutionStatus::Success,
             gas_used: 0,
+            gas_refunded: 0,
             output: Vec::new(),
             logs: Vec::new(),
             created_contract_address: None,
