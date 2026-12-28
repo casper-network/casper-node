@@ -114,6 +114,7 @@ compute_rewards = true
 # This causes excess payment amounts to be sent to either a
 # pre-defined purse, or back to the sender.  The refunded amount is calculated as the given ratio of the payment amount
 # minus the execution costs.
+# If execution of a native (non-EVM) transaction fails, the full payment limit is charged and nothing is refunded.
 refund_handling = { type = 'refund', refund_ratio = [75, 100] }
 # Defines how fees are handled.
 #
