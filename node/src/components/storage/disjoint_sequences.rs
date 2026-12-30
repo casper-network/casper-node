@@ -221,6 +221,13 @@ impl DisjointSequences {
     pub(super) fn clear(&mut self) {
         self.sequences.clear();
     }
+
+    /// Returns `true` if `value` exists in the disjoint sequences.
+    pub(super) fn contains(&self, value: u64) -> bool {
+        self.sequences
+            .iter()
+            .any(|sequence| value >= sequence.low && value <= sequence.high)
+    }
 }
 #[cfg(test)]
 impl DisjointSequences {
@@ -229,13 +236,6 @@ impl DisjointSequences {
         iter.into_iter().for_each(|height| {
             self.insert(height);
         })
-    }
-
-    /// Returns `true` if `value` exists in the disjoint sequences.
-    fn contains(&self, value: u64) -> bool {
-        self.sequences
-            .iter()
-            .any(|sequence| value >= sequence.low && value <= sequence.high)
     }
 }
 

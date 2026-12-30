@@ -544,11 +544,20 @@ impl reactor::Reactor for MainReactor {
                 self.block_accumulator
                     .handle_event(effect_builder, rng, request.into()),
             ),
-            MainEvent::BlockSynchronizer(event) => reactor::wrap_effects(
-                MainEvent::BlockSynchronizer,
-                self.block_synchronizer
-                    .handle_event(effect_builder, rng, event),
-            ),
+            MainEvent::BlockSynchronizer(event) => {
+                let is_header_fetched =
+                    matches!(event, block_synchronizer::Event::BlockHeaderFetched(Ok(_)));
+                let mut effects = reactor::wrap_effects(
+                    MainEvent::BlockSynchronizer,
+                    self.block_synchronizer
+                        .handle_event(effect_builder, rng, event),
+                );
+                if is_header_fetched {
+                    // Now that we know its parent, we may be able to sync that one in parallel.
+                    effects.extend(self.continue_sync_back(effect_builder, rng));
+                }
+                effects
+            }
             MainEvent::BlockSynchronizerRequest(req) => reactor::wrap_effects(
                 MainEvent::BlockSynchronizer,
                 self.block_synchronizer

@@ -1373,6 +1373,12 @@ impl Storage {
         }
     }
 
+    /// Returns whether everything belonging to the block at the given height is stored, even if it is
+    /// not part of the available block range yet.
+    pub(crate) fn is_block_complete(&self, block_height: u64) -> bool {
+        self.completed_blocks.contains(block_height)
+    }
+
     pub(crate) fn get_highest_orphaned_block_header(&self) -> HighestOrphanedBlockResult {
         match self.completed_blocks.highest_sequence() {
             None => HighestOrphanedBlockResult::MissingHighestSequence,

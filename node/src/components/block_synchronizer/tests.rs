@@ -353,7 +353,7 @@ fn synchronizer_needing_global_state(rng: &mut TestRng, test_env: &TestEnv) -> B
         BlockSynchronizer::new_initialized(rng, validator_matrix, Config::default());
     block_synchronizer.register_block_by_hash(*block.hash(), true);
     block_synchronizer.register_peers(*block.hash(), test_env.peers().clone());
-    let builder = block_synchronizer.historical.as_mut().unwrap();
+    let builder = block_synchronizer.historical.first_mut().unwrap();
     builder
         .register_block_header(block.clone_header(), None)
         .unwrap();
@@ -374,6 +374,58 @@ fn synchronizer_needing_global_state(rng: &mut TestRng, test_env: &TestEnv) -> B
         chain_name_hash,
     );
     block_synchronizer
+}
+
+#[tokio::test]
+async fn should_sync_several_historical_blocks_in_parallel() {
+    let mut rng = TestRng::new();
+    let mock_reactor = MockReactor::new();
+    let test_env = TestEnv::random(&mut rng);
+    let config = Config {
+        max_parallel_historical_blocks: 2,
+        ..Default::default()
+    };
+    let mut block_synchronizer =
+        BlockSynchronizer::new_initialized(&mut rng, test_env.gen_validator_matrix(), config);
+    let first: Block = test_env.block().clone();
+    let second: Block = TestBlockBuilder::new().build(&mut rng).into();
+    let third_hash = BlockHash::random(&mut rng);
+
+    assert!(block_synchronizer.register_additional_historical_block(*first.hash()));
+    assert!(!block_synchronizer.register_additional_historical_block(*first.hash()));
+    assert!(block_synchronizer.has_capacity_for_historical_block());
+    assert!(block_synchronizer.register_additional_historical_block(*second.hash()));
+    assert!(!block_synchronizer.has_capacity_for_historical_block());
+    assert!(!block_synchronizer.register_additional_historical_block(third_hash));
+
+    // Work is done on both of them at the same time.
+    let peer = test_env.peers()[0];
+    for block in [&first, &second] {
+        block_synchronizer.register_peers(*block.hash(), vec![peer]);
+    }
+    let requested: Vec<_> = need_next(&mut rng, &mock_reactor, &mut block_synchronizer, 2)
+        .await
+        .into_iter()
+        .map(|event| match event {
+            MockReactorEvent::BlockHeaderFetcherRequest(FetcherRequest { id, .. }) => id,
+            other => panic!("unexpected event: {:?}", other),
+        })
+        .collect();
+    assert_eq!(requested, vec![*first.hash(), *second.hash()]);
+
+    // The answers can arrive in any order, and only affect the block they belong to.
+    block_synchronizer
+        .block_header_fetched(Ok(FetchedData::from_peer(second.clone_header(), peer)));
+    assert_eq!(block_synchronizer.historical[0].block_height(), None);
+    assert_eq!(
+        block_synchronizer.historical[1].block_height(),
+        Some(second.height())
+    );
+
+    // A new target found while catching up replaces all of them.
+    assert!(block_synchronizer.register_block_by_hash(third_hash, true));
+    assert_eq!(block_synchronizer.historical.len(), 1);
+    assert!(block_synchronizer.is_syncing_historical_block(&third_hash));
 }
 
 #[tokio::test]
@@ -455,11 +507,11 @@ async fn global_state_sync_wont_stall_with_bad_peers() {
     // Set up the synchronizer for the test block such that the next step is getting global state
     block_synchronizer.register_block_by_hash(*block.hash(), true);
     assert!(
-        block_synchronizer.historical.is_some(),
+        !block_synchronizer.historical.is_empty(),
         "we only get global state on historical sync"
     );
     block_synchronizer.register_peers(*block.hash(), peers.clone());
-    let historical_builder = block_synchronizer.historical.as_mut().unwrap();
+    let historical_builder = block_synchronizer.historical.first_mut().unwrap();
     assert!(
         historical_builder
             .register_block_header(block.clone_header(), None)
@@ -570,7 +622,7 @@ async fn global_state_sync_wont_stall_with_bad_peers() {
         assert!(
             block_synchronizer
                 .historical
-                .as_ref()
+                .first()
                 .unwrap()
                 .peer_list()
                 .is_peer_unreliable(peer),
@@ -622,7 +674,7 @@ async fn synchronizer_doesnt_busy_loop_without_peers() {
     block_synchronizer.register_block_by_hash(block_hash, true);
 
     latch_inner_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         false,
         "initial set up, should not be latched",
     );
@@ -630,7 +682,7 @@ async fn synchronizer_doesnt_busy_loop_without_peers() {
     {
         // We registered no peers, so we need peers
         need_next_inner_check(
-            block_synchronizer.historical.as_mut(),
+            block_synchronizer.historical.first_mut(),
             &mut rng,
             NeedNext::Peers(block_hash),
             "should need peers",
@@ -645,7 +697,7 @@ async fn synchronizer_doesnt_busy_loop_without_peers() {
         assert_eq!(effects.len(), 2, "we should ask for peers from both networking and accumulator, thus two effects are expected");
 
         latch_inner_check(
-            block_synchronizer.historical.as_ref(),
+            block_synchronizer.historical.first(),
             true,
             "should be latched waiting for peers",
         );
@@ -662,7 +714,7 @@ async fn synchronizer_doesnt_busy_loop_without_peers() {
         );
 
         latch_inner_check(
-            block_synchronizer.historical.as_ref(),
+            block_synchronizer.historical.first(),
             true,
             "should still be latched because only one response was received and it \
              did not have what we needed.",
@@ -683,14 +735,14 @@ async fn synchronizer_doesnt_busy_loop_without_peers() {
         assert!(!effects.is_empty(), "we should still need peers...");
 
         latch_inner_check(
-            block_synchronizer.historical.as_ref(),
+            block_synchronizer.historical.first(),
             true,
             "we need peers, ask again",
         );
 
         // We registered no peers, so we still need peers
         need_next_inner_check(
-            block_synchronizer.historical.as_mut(),
+            block_synchronizer.historical.first_mut(),
             &mut rng,
             NeedNext::Peers(block_hash),
             "should need peers",
@@ -720,18 +772,18 @@ async fn should_not_stall_after_registering_new_era_validator_weights() {
     block_synchronizer.register_peers(block_hash, peers.clone());
     block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("should have historical builder")
         .register_block_header(block.clone_header(), None)
         .expect("should register block header");
 
     latch_inner_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         false,
         "initial set up, should not be latched",
     );
     need_next_inner_check(
-        block_synchronizer.historical.as_mut(),
+        block_synchronizer.historical.first_mut(),
         &mut rng,
         NeedNext::EraValidators(era_id),
         "should need era validators for era block is in",
@@ -744,7 +796,7 @@ async fn should_not_stall_after_registering_new_era_validator_weights() {
         "need next should have an effect per peer when needing sync leap"
     );
     latch_inner_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         true,
         "after determination that we need validators, should be latched",
     );
@@ -776,18 +828,18 @@ async fn should_not_stall_after_registering_new_era_validator_weights() {
     // register validator_matrix
     block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("should have historical builder")
         .register_era_validator_weights(&validator_matrix);
 
     latch_inner_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         false,
         "after registering validators, should not be latched",
     );
 
     need_next_inner_check(
-        block_synchronizer.historical.as_mut(),
+        block_synchronizer.historical.first_mut(),
         &mut rng,
         NeedNext::FinalitySignatures(block_hash, era_id, validator_matrix.public_keys(&era_id)),
         "should need finality sigs",
@@ -853,7 +905,7 @@ async fn historical_sync_gets_peers_form_both_connected_peers_and_accumulator() 
 
     // Register block for historical sync
     assert!(block_synchronizer.register_block_by_hash(*block.hash(), SHOULD_FETCH_EXECUTION_STATE));
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
 
     let effects = block_synchronizer.handle_event(
         mock_reactor.effect_builder(),
@@ -2218,12 +2270,12 @@ async fn historical_sync_announces_meta_block() {
 
     // Register block for historical sync
     assert!(block_synchronizer.register_block_by_hash(*block.hash(), SHOULD_FETCH_EXECUTION_STATE));
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
     block_synchronizer.register_peers(*block.hash(), peers.clone());
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     assert!(historical_builder
         .register_block_header(block.clone_header(), None)
@@ -2327,28 +2379,28 @@ fn builders_are_purged_when_requested() {
         .register_block_by_hash(*TestBlockBuilder::new().build(&mut rng).hash(), true));
 
     assert!(block_synchronizer.forward.is_some());
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
 
     block_synchronizer.purge_historical();
     assert!(block_synchronizer.forward.is_some());
-    assert!(block_synchronizer.historical.is_none());
+    assert!(block_synchronizer.historical.is_empty());
 
     assert!(block_synchronizer
         .register_block_by_hash(*TestBlockBuilder::new().build(&mut rng).hash(), true));
     assert!(block_synchronizer.forward.is_some());
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
 
     block_synchronizer.purge_forward();
     assert!(block_synchronizer.forward.is_none());
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
 
     assert!(block_synchronizer.register_block_by_hash(*block.hash(), false));
     assert!(block_synchronizer.forward.is_some());
-    assert!(block_synchronizer.historical.is_some());
+    assert!(!block_synchronizer.historical.is_empty());
 
     block_synchronizer.purge();
     assert!(block_synchronizer.forward.is_none());
-    assert!(block_synchronizer.historical.is_none());
+    assert!(block_synchronizer.historical.is_empty());
 }
 
 #[tokio::test]
@@ -2444,7 +2496,7 @@ async fn synchronizer_halts_if_block_cannot_be_made_executable() {
 fn historical_state(block_synchronizer: &BlockSynchronizer) -> &BlockAcquisitionState {
     block_synchronizer
         .historical
-        .as_ref()
+        .first()
         .unwrap()
         .block_acquisition_state()
 }
@@ -2474,7 +2526,7 @@ async fn historical_sync_does_not_skip_exec_results_if_block_empty() {
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -2685,7 +2737,7 @@ async fn historical_sync_no_legacy_block() {
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -2913,7 +2965,7 @@ async fn historical_sync_legacy_block_strict_finality() {
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -3115,7 +3167,7 @@ async fn historical_sync_legacy_block_weak_finality() {
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -3333,7 +3385,7 @@ async fn historical_sync_legacy_block_any_finality() {
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -4041,7 +4093,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -4144,7 +4196,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
     }
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since no deploys were received.",
@@ -4172,7 +4224,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
         );
     }
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since the node should ask for the second deploy.",
@@ -4200,7 +4252,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
         );
     }
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since the node should ask for the third deploy.",
@@ -4236,7 +4288,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
         assert_eq!(effects.len(), 0);
 
         latch_count_check(
-            block_synchronizer.historical.as_ref(),
+            block_synchronizer.historical.first(),
             MAX_SIMULTANEOUS_PEERS,
             "Shouldn't decrement the latch since this was a late response",
         );
@@ -4256,7 +4308,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_deploy_fetch_respons
         assert_eq!(effects.len(), 0);
 
         latch_count_check(
-            block_synchronizer.historical.as_ref(),
+            block_synchronizer.historical.first(),
             MAX_SIMULTANEOUS_PEERS,
             "Shouldn't decrement the latch since this was a late response",
         );
@@ -4312,7 +4364,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
 
     let historical_builder = block_synchronizer
         .historical
-        .as_mut()
+        .first_mut()
         .expect("Historical builder should have been initialized");
     historical_builder
         .register_block_header(block.clone_header(), None)
@@ -4348,7 +4400,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
     );
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         1,
         "Latch count should be 1 since we're waiting for execution results checksum.",
     );
@@ -4382,7 +4434,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
     }
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since no chunks of execution results were received.",
@@ -4412,7 +4464,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
     }
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since no responses with chunks != 0 were received.",
@@ -4432,7 +4484,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
     );
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS,
         format!(
             "Latch count should be {} since we already had the first chunk and no responses with chunks != 0 were received.",
@@ -4455,7 +4507,7 @@ async fn historical_sync_latch_should_not_decrement_for_old_execution_results() 
     );
 
     latch_count_check(
-        block_synchronizer.historical.as_ref(),
+        block_synchronizer.historical.first(),
         MAX_SIMULTANEOUS_PEERS - 1,
         format!(
             "Latch count should be {} since we received an `Absent` response.",

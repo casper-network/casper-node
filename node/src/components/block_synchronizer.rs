@@ -17,12 +17,14 @@ mod trie_accumulator;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use datasize::DataSize;
 use either::Either;
 use futures::FutureExt;
+use itertools::Itertools;
 use prometheus::Registry;
+use rand::seq::SliceRandom;
 use tracing::{debug, error, info, trace, warn};
 
 use casper_storage::{
@@ -141,10 +143,13 @@ pub(crate) struct BlockSynchronizer {
 
     // execute forward block (do not get global state or execution effects)
     forward: Option<BlockBuilder>,
-    // either sync-to-genesis or sync-leaped block (get global state and execution effects)
-    historical: Option<BlockBuilder>,
+    // either sync-to-genesis or sync-leaped blocks (get global state and execution effects); while
+    // catching up there is only one, which is replaced whenever there is a better target
+    historical: Vec<BlockBuilder>,
     // deals with global state acquisition for historical blocks
     global_sync: GlobalStateSynchronizer,
+    // blocks whose global state was refused because `global_sync` was too busy
+    waiting_for_global_sync: Vec<BlockHash>,
     #[data_size(skip)]
     metrics: Metrics,
 }
@@ -164,18 +169,57 @@ impl BlockSynchronizer {
             max_simultaneous_peers,
             validator_matrix,
             forward: None,
-            historical: None,
-            global_sync: GlobalStateSynchronizer::new(config.max_parallel_trie_fetches as usize),
+            historical: Vec::new(),
+            global_sync: GlobalStateSynchronizer::new(
+                config.max_parallel_trie_fetches as usize,
+                max_parallel_historical_blocks(&config),
+            ),
+            waiting_for_global_sync: Vec::new(),
             metrics: Metrics::new(registry)?,
         })
     }
 
     /// Returns the progress being made on the historical syncing.
+    ///
+    /// If several blocks are being synced, this is about the one which was registered first, except
+    /// that progress on any of them counts as progress.
     pub(crate) fn historical_progress(&mut self) -> BlockSynchronizerProgress {
-        match &self.historical {
-            None => BlockSynchronizerProgress::Idle,
-            Some(builder) => self.progress(builder),
+        let Some(builder) = self.first_historical() else {
+            return BlockSynchronizerProgress::Idle;
+        };
+        match self.progress(builder) {
+            BlockSynchronizerProgress::Syncing(block_hash, block_height, last_progress) => {
+                let last_progress = self
+                    .historical
+                    .iter()
+                    .map(BlockBuilder::last_progress_time)
+                    .fold(last_progress, Timestamp::max);
+                BlockSynchronizerProgress::Syncing(block_hash, block_height, last_progress)
+            }
+            progress => progress,
         }
+    }
+
+    /// Returns the unfinished historical block which was registered first, or a finished one if
+    /// there is no other.
+    fn first_historical(&self) -> Option<&BlockBuilder> {
+        self.historical
+            .iter()
+            .find(|builder| !builder.is_finished())
+            .or(self.historical.last())
+    }
+
+    /// Returns whether the given block is one of the historical blocks being synced.
+    pub(crate) fn is_syncing_historical_block(&self, block_hash: &BlockHash) -> bool {
+        self.historical
+            .iter()
+            .any(|builder| builder.block_hash() == *block_hash)
+    }
+
+    /// Returns whether another historical block can be synced along with the current ones.
+    pub(crate) fn has_capacity_for_historical_block(&self) -> bool {
+        let unfinished = self.historical.iter().filter(|b| !b.is_finished()).count();
+        unfinished < max_parallel_historical_blocks(&self.config)
     }
 
     /// Returns the progress being made on the forward syncing.
@@ -192,10 +236,9 @@ impl BlockSynchronizer {
     }
 
     pub(crate) fn purge_historical(&mut self) {
-        if let Some(builder) = &self.historical {
+        for builder in self.historical.drain(..) {
             debug!(%builder, "BlockSynchronizer: purging block builder");
         }
-        self.historical = None;
     }
 
     pub(crate) fn purge_forward(&mut self) {
@@ -211,21 +254,53 @@ impl BlockSynchronizer {
     /// Will return `false` if there was an attempt to register the same block hash
     /// again while the synchronizer was working on the same block. The synchronizer
     /// will continue work on the block in that case.
+    ///
+    /// This replaces whatever was being synchronized before.
     pub(crate) fn register_block_by_hash(
         &mut self,
         block_hash: BlockHash,
         should_fetch_execution_state: bool,
     ) -> bool {
-        if let (true, Some(builder), _) | (false, _, Some(builder)) = (
-            should_fetch_execution_state,
-            &self.historical,
-            &self.forward,
-        ) {
-            if builder.block_hash() == block_hash && !builder.is_failed() {
-                return false;
-            }
+        let is_same_block =
+            |builder: &BlockBuilder| builder.block_hash() == block_hash && !builder.is_failed();
+        let is_registered = if should_fetch_execution_state {
+            self.historical.iter().any(is_same_block)
+        } else {
+            self.forward.as_ref().is_some_and(is_same_block)
+        };
+        if is_registered {
+            return false;
         }
-        let builder = BlockBuilder::new(
+        let builder = self.new_builder(block_hash, should_fetch_execution_state);
+        if should_fetch_execution_state {
+            self.historical = vec![builder];
+        } else {
+            self.forward.replace(builder);
+        }
+        true
+    }
+
+    /// Registers a historical block to be synchronized along with the current ones.
+    ///
+    /// Returns `false` if it is already being synchronized, or if there are too many of them.
+    pub(crate) fn register_additional_historical_block(&mut self, block_hash: BlockHash) -> bool {
+        if self.is_syncing_historical_block(&block_hash)
+            || !self.has_capacity_for_historical_block()
+        {
+            return false;
+        }
+        self.historical.retain(|builder| !builder.is_finished());
+        let builder = self.new_builder(block_hash, true);
+        self.historical.push(builder);
+        true
+    }
+
+    fn new_builder(
+        &self,
+        block_hash: BlockHash,
+        should_fetch_execution_state: bool,
+    ) -> BlockBuilder {
+        BlockBuilder::new(
             block_hash,
             should_fetch_execution_state,
             self.max_simultaneous_peers,
@@ -234,13 +309,7 @@ impl BlockSynchronizer {
             self.chainspec
                 .core_config
                 .start_protocol_version_with_strict_finality_signatures_required,
-        );
-        if should_fetch_execution_state {
-            self.historical.replace(builder);
-        } else {
-            self.forward.replace(builder);
-        }
-        true
+        )
     }
 
     /// Registers a sync leap result, if able.
@@ -285,7 +354,7 @@ impl BlockSynchronizer {
                 );
                 apply_sigs(&mut builder, maybe_sigs);
                 if should_fetch_execution_state {
-                    self.historical = Some(builder);
+                    self.historical = vec![builder];
                 } else {
                     self.forward = Some(builder);
                 }
@@ -312,10 +381,8 @@ impl BlockSynchronizer {
         block_hash: &BlockHash,
         result: Option<ExecutableBlock>,
     ) {
-        if let Some(builder) = &self.historical {
-            if builder.block_hash() == *block_hash {
-                error!(%block_hash, "historical block should not have been converted for execution");
-            }
+        if self.is_syncing_historical_block(block_hash) {
+            error!(%block_hash, "historical block should not have been converted for execution");
         }
 
         match &mut self.forward {
@@ -334,10 +401,8 @@ impl BlockSynchronizer {
     }
 
     fn register_block_execution_enqueued(&mut self, block_hash: &BlockHash) {
-        if let Some(builder) = &self.historical {
-            if builder.block_hash() == *block_hash {
-                error!(%block_hash, "historical block should not be enqueued for execution");
-            }
+        if self.is_syncing_historical_block(block_hash) {
+            error!(%block_hash, "historical block should not be enqueued for execution");
         }
 
         match &mut self.forward {
@@ -354,10 +419,8 @@ impl BlockSynchronizer {
     }
 
     fn register_block_executed(&mut self, block_hash: &BlockHash) {
-        if let Some(builder) = &self.historical {
-            if builder.block_hash() == *block_hash {
-                error!(%block_hash, "historical block should not be executed");
-            }
+        if self.is_syncing_historical_block(block_hash) {
+            error!(%block_hash, "historical block should not be executed");
         }
 
         match &mut self.forward {
@@ -395,8 +458,8 @@ impl BlockSynchronizer {
         }
 
         let mut effects = Effects::new();
-        match &mut self.historical {
-            Some(builder) if builder.block_hash() == *block_hash => {
+        match find_builder(&mut self.historical, block_hash) {
+            Some(builder) => {
                 builder.register_marked_complete();
                 if !is_new {
                     warn!(%block_hash, "marked complete an already-complete block");
@@ -433,7 +496,7 @@ impl BlockSynchronizer {
                     .historical_block_sync_duration
                     .observe(builder.sync_start_time().elapsed().as_secs_f64());
             }
-            _ => {
+            None => {
                 trace!(%block_hash, "BlockSynchronizer: not currently synchronizing historical block");
             }
         }
@@ -445,7 +508,7 @@ impl BlockSynchronizer {
         if let Some(builder) = &self.forward {
             ret.extend(builder.dishonest_peers());
         }
-        if let Some(builder) = &self.historical {
+        for builder in &self.historical {
             ret.extend(builder.dishonest_peers());
         }
         ret
@@ -455,7 +518,7 @@ impl BlockSynchronizer {
         if let Some(builder) = &mut self.forward {
             builder.flush_dishonest_peers();
         }
-        if let Some(builder) = &mut self.historical {
+        for builder in &mut self.historical {
             builder.flush_dishonest_peers();
         }
     }
@@ -471,6 +534,7 @@ impl BlockSynchronizer {
         let latch_reset_interval = self.config.latch_reset_interval;
         let need_next_interval = self.config.need_next_interval.into();
         let mut results = Effects::new();
+        let mut should_check_later = false;
         let max_simultaneous_peers = self.max_simultaneous_peers;
         let mut builder_needs_next = |builder: &mut BlockBuilder, chainspec: Arc<Chainspec>| {
             if builder.check_latch(latch_reset_interval)
@@ -490,11 +554,7 @@ impl BlockSynchronizer {
             match need_next {
                 NeedNext::Nothing(_) => {
                     // currently idle or waiting, check back later
-                    results.extend(
-                        effect_builder
-                            .set_timeout(need_next_interval)
-                            .event(|_| Event::Request(BlockSynchronizerRequest::NeedNext)),
-                    );
+                    should_check_later = true;
                 }
                 NeedNext::BlockHeader(block_hash) => {
                     builder.latch_by(peers.len());
@@ -707,8 +767,16 @@ impl BlockSynchronizer {
         if let Some(builder) = &mut self.forward {
             builder_needs_next(builder, Arc::clone(&self.chainspec));
         }
-        if let Some(builder) = &mut self.historical {
+        for builder in &mut self.historical {
             builder_needs_next(builder, Arc::clone(&self.chainspec));
+        }
+        if should_check_later {
+            // once for all of the builders, as this will check all of them, too
+            results.extend(
+                effect_builder
+                    .set_timeout(need_next_interval)
+                    .event(|_| Event::Request(BlockSynchronizerRequest::NeedNext)),
+            );
         }
         results
     }
@@ -995,14 +1063,18 @@ impl BlockSynchronizer {
             }
         };
 
-        if let Some(builder) = &mut self.historical {
-            if builder.block_hash() != block_hash {
+        // Something was finished, so the ones which had to wait may try again.
+        for block_hash in mem::take(&mut self.waiting_for_global_sync) {
+            if let Some(builder) = find_builder(&mut self.historical, &block_hash) {
+                builder.latch_decrement();
+            }
+        }
+
+        match find_builder(&mut self.historical, &block_hash) {
+            None => {
                 debug!(%block_hash, "BlockSynchronizer: not currently synchronizing block");
-                // The current block may have been waiting for the global state synchronizer.
-                if builder.waiting_for_global_state() {
-                    builder.latch_decrement();
-                }
-            } else {
+            }
+            Some(builder) => {
                 builder.latch_decrement();
                 if let Some(root_hash) = maybe_root_hash {
                     if let Err(error) = builder.register_global_state(root_hash.into_inner()) {
@@ -1022,20 +1094,10 @@ impl BlockSynchronizer {
         block_hash: BlockHash,
         result: ExecutionResultsChecksumResult,
     ) {
-        let builder = match &mut self.historical {
-            None => {
-                // execution results checksums are only relevant to historical blocks
-                debug!(%block_hash, "BlockSynchronizer: not currently synchronising block");
-                return;
-            }
-            Some(builder) => {
-                let current_block_hash = builder.block_hash();
-                if current_block_hash != block_hash {
-                    debug!(%block_hash, %current_block_hash, "BlockSynchronizer: currently synchronising different block");
-                    return;
-                }
-                builder
-            }
+        // execution results checksums are only relevant to historical blocks
+        let Some(builder) = find_builder(&mut self.historical, &block_hash) else {
+            debug!(%block_hash, "BlockSynchronizer: not currently synchronising block");
+            return;
         };
 
         let execution_results_checksum = match result {
@@ -1107,11 +1169,7 @@ impl BlockSynchronizer {
             "execution_results_fetched"
         );
 
-        if let Some(builder) = &mut self.historical {
-            if builder.block_hash() != block_hash {
-                debug!(%block_hash, "BlockSynchronizer: not currently synchronizing block");
-                return Effects::new();
-            }
+        if let Some(builder) = find_builder(&mut self.historical, &block_hash) {
             match maybe_value_or_chunk {
                 None => {
                     debug!(%block_hash, "execution_results_fetched: No maybe_value_or_chunk");
@@ -1169,10 +1227,11 @@ impl BlockSynchronizer {
     }
 
     fn execution_results_stored(&mut self, block_hash: BlockHash) {
-        if let Some(builder) = &mut self.historical {
-            if builder.block_hash() != block_hash {
+        match find_builder(&mut self.historical, &block_hash) {
+            None => {
                 debug!(%block_hash, "BlockSynchronizer: register_execution_results_stored: not currently synchronizing block");
-            } else {
+            }
+            Some(builder) => {
                 builder.latch_decrement();
                 if let Err(error) = builder.register_execution_results_stored_notification() {
                     error!(%block_hash, %error, "BlockSynchronizer: register_execution_results_stored: failed to apply stored execution results");
@@ -1202,7 +1261,7 @@ impl BlockSynchronizer {
         if let Some(builder) = &mut self.forward {
             builder.disqualify_peer(node_id);
         }
-        if let Some(builder) = &mut self.historical {
+        for builder in &mut self.historical {
             builder.disqualify_peer(node_id);
         }
     }
@@ -1258,7 +1317,7 @@ impl BlockSynchronizer {
 
     fn status(&self) -> BlockSynchronizerStatus {
         BlockSynchronizerStatus::new(
-            self.historical.as_ref().map(|builder| {
+            self.first_historical().map(|builder| {
                 BlockSyncStatus::new(
                     builder.block_hash(),
                     builder.block_height(),
@@ -1280,19 +1339,33 @@ impl BlockSynchronizer {
         block_hash: BlockHash,
         decrement_latch: bool,
     ) -> Option<&mut BlockBuilder> {
-        match (&mut self.forward, &mut self.historical) {
-            (Some(builder), _) | (_, Some(builder)) if builder.block_hash() == block_hash => {
+        let builders = self.forward.iter_mut().chain(&mut self.historical);
+        match find_builder(builders, &block_hash) {
+            Some(builder) => {
                 if decrement_latch {
                     builder.latch_decrement();
                 }
                 Some(builder)
             }
-            _ => {
+            None => {
                 trace!(%block_hash, "BlockSynchronizer: not currently synchronizing block");
                 None
             }
         }
     }
+}
+
+fn max_parallel_historical_blocks(config: &Config) -> usize {
+    config.max_parallel_historical_blocks.max(1) as usize
+}
+
+fn find_builder<'a>(
+    builders: impl IntoIterator<Item = &'a mut BlockBuilder>,
+    block_hash: &BlockHash,
+) -> Option<&'a mut BlockBuilder> {
+    builders
+        .into_iter()
+        .find(|builder| builder.block_hash() == *block_hash)
 }
 
 impl<REv> InitializedComponent<REv> for BlockSynchronizer
@@ -1460,12 +1533,20 @@ impl<REv: ReactorEvent> Component<REv> for BlockSynchronizer {
                 Event::GlobalStateSynchronizer(event) => {
                     let processed_event = match event {
                         GlobalStateSynchronizerEvent::GetPeers(_) => {
-                            let peers = self.historical.as_ref().map_or_else(Vec::new, |builder| {
-                                builder.peer_list().qualified_peers_up_to(
-                                    rng,
-                                    self.config.max_parallel_trie_fetches as usize,
-                                )
-                            });
+                            let max_peers = self.config.max_parallel_trie_fetches as usize;
+                            let mut peers: Vec<_> = self
+                                .historical
+                                .iter()
+                                .flat_map(|builder| {
+                                    builder.peer_list().qualified_peers_up_to(rng, max_peers)
+                                })
+                                .unique()
+                                .collect();
+                            if self.historical.len() > 1 {
+                                // Don't always ask the peers of the same block first.
+                                peers.shuffle(rng);
+                            }
+                            peers.truncate(max_peers);
                             GlobalStateSynchronizerEvent::GetPeers(peers)
                         }
                         event => event,
@@ -1549,6 +1630,7 @@ impl<REv: ReactorEvent> Component<REv> for BlockSynchronizer {
                         %block_hash, %hash_being_synced, %hash_requested,
                         "BlockSynchronizer: global state sync is processing another request"
                     );
+                    self.waiting_for_global_sync.push(block_hash);
                     effect_builder
                         .set_timeout(self.config.latch_reset_interval.into())
                         .event(|_| Event::Request(BlockSynchronizerRequest::NeedNext))
@@ -1654,7 +1736,7 @@ impl<REv: ReactorEvent> ValidatorBoundComponent<REv> for BlockSynchronizer {
         if let Some(block_builder) = &mut self.forward {
             block_builder.register_era_validator_weights(&self.validator_matrix);
         }
-        if let Some(block_builder) = &mut self.historical {
+        for block_builder in &mut self.historical {
             block_builder.register_era_validator_weights(&self.validator_matrix);
         }
         self.need_next(effect_builder, rng)

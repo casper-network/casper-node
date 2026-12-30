@@ -600,6 +600,9 @@ purge_interval = '1 minute'
 # Maximum number of fetch-trie tasks to run in parallel during block synchronization.
 max_parallel_trie_fetches = 5000
 
+# Maximum number of historical blocks to sync in parallel.  Only matters if `sync_handling` is 'genesis' or 'ttl'.
+max_parallel_historical_blocks = 10
+
 # Time interval for the node to ask for refreshed peers.
 peer_refresh_interval = '90 seconds'
 

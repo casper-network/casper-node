@@ -123,7 +123,6 @@ pub(crate) enum Event {
 
 #[derive(Debug, DataSize)]
 struct RequestState {
-    root_hash: RootHash,
     block_hashes: HashSet<BlockHash>,
     responders: Vec<Responder<Result<Response, Error>>>,
     unreliable_peers: HashSet<NodeId>,
@@ -134,7 +133,6 @@ impl RequestState {
         let mut block_hashes = HashSet::new();
         block_hashes.insert(request.block_hash);
         Self {
-            root_hash: RootHash(request.state_root_hash),
             block_hashes,
             responders: vec![request.responder],
             unreliable_peers: HashSet::new(),
@@ -224,8 +222,11 @@ impl FetchQueue {
 #[derive(Debug, DataSize)]
 pub(super) struct GlobalStateSynchronizer {
     max_parallel_trie_fetches: usize,
+    max_parallel_requests: usize,
     trie_accumulator: TrieAccumulator,
-    request_state: Option<RequestState>,
+    /// The global states being synced. They share all of the fields below, so that a trie which is
+    /// part of several of them is fetched and stored only once.
+    request_states: BTreeMap<RootHash, RequestState>,
     tries_awaiting_children: BTreeMap<TrieHash, TrieAwaitingChildren>,
     /// For every missing child, the tries in `tries_awaiting_children` that are waiting for it.
     parents_by_missing_child: HashMap<TrieHash, BTreeSet<TrieHash>>,
@@ -235,11 +236,12 @@ pub(super) struct GlobalStateSynchronizer {
 }
 
 impl GlobalStateSynchronizer {
-    pub(super) fn new(max_parallel_trie_fetches: usize) -> Self {
+    pub(super) fn new(max_parallel_trie_fetches: usize, max_parallel_requests: usize) -> Self {
         Self {
             max_parallel_trie_fetches,
+            max_parallel_requests,
             trie_accumulator: TrieAccumulator::new(),
-            request_state: None,
+            request_states: Default::default(),
             tries_awaiting_children: Default::default(),
             parents_by_missing_child: Default::default(),
             fetch_queue: Default::default(),
@@ -266,28 +268,30 @@ impl GlobalStateSynchronizer {
     {
         let state_root_hash = request.state_root_hash;
 
-        let mut effects = match &mut self.request_state {
-            None => {
-                self.request_state = Some(RequestState::new(request));
+        let mut effects =
+            if let Some(state) = self.request_states.get_mut(&RootHash(state_root_hash)) {
+                state.add_request(request);
                 self.touch();
-                self.enqueue_trie_for_fetching(effect_builder, TrieHash(state_root_hash))
-            }
-            Some(state) => {
-                if state.root_hash.0 != state_root_hash {
-                    return request
-                        .responder
-                        .respond(Err(Error::ProcessingAnotherRequest {
-                            hash_being_synced: state.root_hash.0,
-                            hash_requested: state_root_hash,
-                        }))
-                        .ignore();
-                } else {
-                    state.add_request(request);
-                    self.touch();
-                }
                 Effects::new()
-            }
-        };
+            } else {
+                match self.request_states.keys().next() {
+                    Some(root_hash) if self.request_states.len() >= self.max_parallel_requests => {
+                        return request
+                            .responder
+                            .respond(Err(Error::ProcessingAnotherRequest {
+                                hash_being_synced: root_hash.0,
+                                hash_requested: state_root_hash,
+                            }))
+                            .ignore();
+                    }
+                    _ => {
+                        self.request_states
+                            .insert(RootHash(state_root_hash), RequestState::new(request));
+                        self.touch();
+                        self.enqueue_trie_for_fetching(effect_builder, TrieHash(state_root_hash))
+                    }
+                }
+            };
 
         debug!(
             %state_root_hash,
@@ -317,7 +321,7 @@ impl GlobalStateSynchronizer {
     {
         let mut effects = Effects::new();
 
-        if self.request_state.is_none() {
+        if self.request_states.is_empty() {
             debug!("called parallel_fetch while not processing any requests");
             return effects;
         }
@@ -341,8 +345,9 @@ impl GlobalStateSynchronizer {
 
         if peers.is_empty() {
             // if we have no peers, fail - trie accumulator would return an error, anyway
-            debug!("no peers available, cancelling request");
-            return self.cancel_request(Error::NoPeersAvailable);
+            debug!("no peers available, cancelling all requests");
+            let root_hashes = self.request_states.keys().copied().collect();
+            return self.cancel_requests(root_hashes, |_| Error::NoPeersAvailable);
         }
 
         for trie_hash in to_fetch {
@@ -377,17 +382,13 @@ impl GlobalStateSynchronizer {
             %trie_hash,
             in_flight_length = self.in_flight.len(),
             fetch_queue_length = self.fetch_queue.queue.len(),
-            processing_request = self.request_state.is_some(),
+            requests = self.request_states.len(),
             "handle_fetched_trie"
         );
 
         let trie_raw = match trie_accumulator_result {
             Ok(response) => {
-                if let Some(request_state) = &mut self.request_state {
-                    request_state
-                        .unreliable_peers
-                        .extend(response.unreliable_peers());
-                }
+                self.register_unreliable_peers(trie_hash, response.unreliable_peers());
                 response.trie()
             }
             Err(error) => {
@@ -401,21 +402,19 @@ impl GlobalStateSynchronizer {
                         vec![]
                     }
                 };
-                let unreliable_peers = self.request_state.as_mut().map_or_else(Vec::new, |state| {
-                    state.unreliable_peers.extend(new_unreliable_peers);
-                    state.unreliable_peers.iter().copied().collect()
-                });
-                debug!(%trie_hash, "unreliable peers for requesting trie, cancelling request");
+                debug!(%trie_hash, "unreliable peers for requesting trie, cancelling dependent requests");
                 let mut effects = if in_flight_was_present {
-                    self.cancel_request(Error::TrieAccumulator(unreliable_peers))
+                    self.register_unreliable_peers(trie_hash, &new_unreliable_peers);
+                    let root_hashes = self.dependent_requests(trie_hash);
+                    self.cancel_requests(root_hashes, Error::TrieAccumulator)
                 } else {
                     Effects::new()
                 };
 
                 // continue fetching other requests if any
-                // request_state might be `None` if we are processing fetch responses that were in
-                // flight when we cancelled a request
-                if self.request_state.is_some() {
+                // there might be none if we are processing fetch responses that were in flight when we
+                // cancelled a request
+                if !self.request_states.is_empty() {
                     effects.extend(self.parallel_fetch(effect_builder));
                 }
                 return effects;
@@ -433,36 +432,53 @@ impl GlobalStateSynchronizer {
             })
     }
 
-    pub(super) fn cancel_request(&mut self, error: Error) -> Effects<Event> {
-        match self.request_state.take() {
-            Some(request_state) => {
-                debug!(root_hash=%request_state.root_hash, "cancelling request");
-                self.fetch_queue.handle_request_cancelled();
-                self.in_flight = HashSet::new();
-                request_state.respond(Err(error))
+    /// Returns the root hashes of all the requests which can't be finished without the given trie.
+    fn dependent_requests(&self, trie_hash: TrieHash) -> Vec<RootHash> {
+        let mut visited = HashSet::from([trie_hash]);
+        let mut to_visit = vec![trie_hash];
+        while let Some(trie_hash) = to_visit.pop() {
+            if let Some(parents) = self.parents_by_missing_child.get(&trie_hash) {
+                to_visit.extend(parents.iter().filter(|parent| visited.insert(**parent)));
             }
-            None => {
-                debug!("not cancelling request - none being processed");
-                Effects::new()
+        }
+        self.request_states
+            .keys()
+            .filter(|root_hash| visited.contains(&TrieHash(root_hash.0)))
+            .copied()
+            .collect()
+    }
+
+    fn register_unreliable_peers(&mut self, trie_hash: TrieHash, unreliable_peers: &[NodeId]) {
+        if unreliable_peers.is_empty() {
+            return;
+        }
+        for root_hash in self.dependent_requests(trie_hash) {
+            if let Some(request_state) = self.request_states.get_mut(&root_hash) {
+                request_state.unreliable_peers.extend(unreliable_peers);
             }
         }
     }
 
-    fn finish_request(&mut self) -> Effects<Event> {
-        match self.request_state.take() {
-            Some(request_state) => {
-                let root_hash = request_state.root_hash;
-                debug!(%root_hash, "finishing request");
+    /// Cancels the given requests. `error` is called with the unreliable peers of each of them.
+    fn cancel_requests(
+        &mut self,
+        root_hashes: Vec<RootHash>,
+        error: impl Fn(Vec<NodeId>) -> Error,
+    ) -> Effects<Event> {
+        let mut effects = Effects::new();
+        for root_hash in root_hashes {
+            if let Some(request_state) = self.request_states.remove(&root_hash) {
+                debug!(%root_hash, "cancelling request");
                 let unreliable_peers = request_state.unreliable_peers.iter().copied().collect();
-                request_state.respond(Ok(Response::new(root_hash, unreliable_peers)))
-            }
-            None => {
-                // We only call this function after checking that we are processing a request - if
-                // the request is None, this is a bug
-                error!("not finishing request - none being processed");
-                Effects::new()
+                effects.extend(request_state.respond(Err(error(unreliable_peers))));
             }
         }
+        // As long as there are other requests, they may need what is queued or in flight.
+        if self.request_states.is_empty() {
+            self.fetch_queue.handle_request_cancelled();
+            self.in_flight = HashSet::new();
+        }
+        effects
     }
 
     fn handle_put_trie_result<REv>(
@@ -500,16 +516,16 @@ impl GlobalStateSynchronizer {
             )),
             PutTrieResult::Failure(gse) => {
                 warn!(%requested_hash, %gse, "couldn't put trie into global state");
-                if let Some(request_state) = &mut self.request_state {
-                    let unreliable_peers = request_state.unreliable_peers.iter().copied().collect();
-                    effects.extend(self.cancel_request(Error::PutTrie(gse, unreliable_peers)));
-                }
+                let root_hashes = self.dependent_requests(TrieHash(requested_hash));
+                effects.extend(self.cancel_requests(root_hashes, |unreliable_peers| {
+                    Error::PutTrie(gse.clone(), unreliable_peers)
+                }));
             }
         }
 
-        // request_state can be none if we're processing a result of a fetch that was in flight
-        // when a request got cancelled
-        if self.request_state.is_some() {
+        // there can be none if we're processing a result of a fetch that was in flight when a
+        // request got cancelled
+        if !self.request_states.is_empty() {
             effects.extend(self.parallel_fetch(effect_builder));
         }
 
@@ -563,10 +579,11 @@ impl GlobalStateSynchronizer {
 
         // If there is a request state associated with the trie we just wrote, it means that it was
         // a root trie and we can report fetching to be finished.
-        if let Some(request_state) = &mut self.request_state {
-            if TrieHash(request_state.root_hash.0) == written_trie {
-                effects.extend(self.finish_request());
-            }
+        let root_hash = RootHash(written_trie.0);
+        if let Some(request_state) = self.request_states.remove(&root_hash) {
+            debug!(%root_hash, "finishing request");
+            let unreliable_peers = request_state.unreliable_peers.iter().copied().collect();
+            effects.extend(request_state.respond(Ok(Response::new(root_hash, unreliable_peers))));
         }
 
         effects
@@ -609,7 +626,7 @@ impl GlobalStateSynchronizer {
     where
         REv: From<TrieAccumulatorRequest> + From<ContractRuntimeRequest> + Send,
     {
-        if self.request_state.is_none() {
+        if self.request_states.is_empty() {
             // this can be valid if we're processing a fetch result that was in flight while we
             // were cancelling a request - but we don't want to continue queueing further tries for
             // fetching
