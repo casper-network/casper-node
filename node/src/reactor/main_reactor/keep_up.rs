@@ -20,7 +20,8 @@ use crate::{
     effect::{
         requests::BlockSynchronizerRequest, EffectBuilder, EffectExt, EffectResultExt, Effects,
     },
-    reactor::main_reactor::{MainEvent, MainReactor},
+    fatal,
+    reactor::main_reactor::{MainEvent, MainReactor, ReactorState},
     types::{GlobalStatesMetadata, MaxTtl, SyncLeap, SyncLeapIdentifier},
     NodeRng,
 };
@@ -295,6 +296,26 @@ impl MainReactor {
                 // to do anything for the next one yet.
                 None
             }
+        }
+    }
+
+    /// Starts syncing the next historical block as soon as the previous one is complete, rather than
+    /// waiting for the next crank to notice.
+    ///
+    /// This must not schedule another crank: every crank schedules its own successor.
+    pub(super) fn continue_sync_back(
+        &mut self,
+        effect_builder: EffectBuilder<MainEvent>,
+        rng: &mut NodeRng,
+    ) -> Effects<MainEvent> {
+        if self.state != ReactorState::KeepUp || self.should_shutdown_for_upgrade() {
+            return Effects::new();
+        }
+        match self.sync_back_keep_up_instruction(effect_builder, rng) {
+            Some(KeepUpInstruction::Do(_, effects)) => effects,
+            Some(KeepUpInstruction::Fatal(msg)) => fatal!(effect_builder, "{}", msg).ignore(),
+            // Anything else is up to the next crank.
+            _ => Effects::new(),
         }
     }
 

@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.  The format
 - Store global state tries received during sync in batches, sharing one transaction and one disk flush.
 - Don't rewrite block headers and finality signatures which are already stored; a node catching up receives them repeatedly.
 - Stop the block synchronizer from continuously repeating global state requests while another one is being processed.
+- Finish and start syncing historical blocks as soon as possible, instead of waiting for `need_next_interval` and `control_logic_default_delay` for every block.
 
 ## 2.2.4
 

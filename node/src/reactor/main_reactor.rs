@@ -2019,6 +2019,10 @@ impl MainReactor {
             ),
         ));
 
+        if matches!(meta_block, MetaBlock::Historical(_)) {
+            effects.extend(self.continue_sync_back(effect_builder, rng));
+        }
+
         effects
     }
 
