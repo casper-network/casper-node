@@ -761,6 +761,11 @@ impl BlockBuilder {
         Ok(())
     }
 
+    pub(super) fn waiting_for_global_state(&self) -> bool {
+        self.should_fetch_execution_state
+            && matches!(self.acquisition_state, BlockAcquisitionState::HaveBlock(..))
+    }
+
     pub(super) fn waiting_for_transactions(&self) -> bool {
         match &self.acquisition_state {
             BlockAcquisitionState::HaveApprovalsHashes(_, _, transactions) => {
