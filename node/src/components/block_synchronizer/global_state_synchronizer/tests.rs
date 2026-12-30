@@ -712,3 +712,48 @@ async fn stored_trie_finalizes_request() {
     let result = receiver.await.unwrap();
     assert!(result.is_ok());
 }
+#[tokio::test]
+async fn written_child_releases_only_tries_with_no_other_missing_children() {
+    let mut rng = TestRng::new();
+    let reactor = MockReactor::new();
+    let mut global_state_synchronizer = GlobalStateSynchronizer::new(10);
+    let (request, _) = random_sync_global_state_request(
+        &mut rng,
+        Responder::without_shutdown(oneshot::channel().0),
+    );
+    let _ = global_state_synchronizer.handle_request(request, reactor.effect_builder());
+
+    let shared_child = Digest::hash([1]);
+    let other_child = Digest::hash([2]);
+    let ready_after_first = random_test_trie(&mut rng);
+    let ready_after_second = random_test_trie(&mut rng);
+    for (parent, missing) in [
+        (&ready_after_first, vec![shared_child]),
+        (&ready_after_second, vec![shared_child, other_child]),
+    ] {
+        let _ = global_state_synchronizer.handle_trie_missing_children(
+            reactor.effect_builder(),
+            parent.hash().into(),
+            parent.clone(),
+            missing.into_iter().map(TrieHash).collect(),
+        );
+    }
+
+    for (child, expected) in [
+        (shared_child, &ready_after_first),
+        (other_child, &ready_after_second),
+    ] {
+        let mut effects = global_state_synchronizer
+            .handle_trie_written(reactor.effect_builder(), TrieHash(child));
+        assert_eq!(effects.len(), 1);
+        tokio::spawn(effects.remove(0));
+        reactor.expect_put_trie_request(expected).await;
+        assert!(!global_state_synchronizer
+            .tries_awaiting_children
+            .contains_key(&expected.hash().into()));
+    }
+    assert!(global_state_synchronizer.tries_awaiting_children.is_empty());
+    assert!(global_state_synchronizer
+        .parents_by_missing_child
+        .is_empty());
+}

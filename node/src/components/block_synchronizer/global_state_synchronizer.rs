@@ -2,8 +2,8 @@
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashSet},
-    fmt, mem,
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
 };
 
 use datasize::DataSize;
@@ -227,6 +227,8 @@ pub(super) struct GlobalStateSynchronizer {
     trie_accumulator: TrieAccumulator,
     request_state: Option<RequestState>,
     tries_awaiting_children: BTreeMap<TrieHash, TrieAwaitingChildren>,
+    /// For every missing child, the tries in `tries_awaiting_children` that are waiting for it.
+    parents_by_missing_child: HashMap<TrieHash, BTreeSet<TrieHash>>,
     fetch_queue: FetchQueue,
     in_flight: HashSet<TrieHash>,
     last_progress: Option<Timestamp>,
@@ -239,6 +241,7 @@ impl GlobalStateSynchronizer {
             trie_accumulator: TrieAccumulator::new(),
             request_state: None,
             tries_awaiting_children: Default::default(),
+            parents_by_missing_child: Default::default(),
             fetch_queue: Default::default(),
             in_flight: Default::default(),
             last_progress: None,
@@ -523,24 +526,29 @@ impl GlobalStateSynchronizer {
     {
         self.touch();
 
-        // Remove the written trie from dependencies of the tries that are waiting.
-        for trie_awaiting in self.tries_awaiting_children.values_mut() {
-            trie_awaiting.trie_written(written_trie);
+        // Remove the written trie from dependencies of the tries that are waiting for it, and
+        // collect those that are not waiting for anything else.
+        let mut ready_tries = Vec::new();
+        for parent in self
+            .parents_by_missing_child
+            .remove(&written_trie)
+            .unwrap_or_default()
+        {
+            if let Entry::Occupied(mut entry) = self.tries_awaiting_children.entry(parent) {
+                entry.get_mut().trie_written(written_trie);
+                if entry.get().ready_to_be_written() {
+                    ready_tries.push(entry.remove());
+                }
+            }
         }
-
-        let (ready_tries, still_incomplete): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            mem::take(&mut self.tries_awaiting_children)
-                .into_iter()
-                .partition(|(_, trie_awaiting)| trie_awaiting.ready_to_be_written());
         debug!(
             ready_tries = ready_tries.len(),
-            still_incomplete = still_incomplete.len(),
+            still_incomplete = self.tries_awaiting_children.len(),
             "handle_trie_written"
         );
-        self.tries_awaiting_children = still_incomplete;
 
         let mut effects: Effects<Event> = ready_tries
-            .into_values()
+            .into_iter()
             .flat_map(|trie_awaiting| {
                 let trie_raw = trie_awaiting.into_trie_raw();
                 let request = PutTrieRequest::new(trie_raw.clone());
@@ -614,6 +622,12 @@ impl GlobalStateSynchronizer {
             .iter()
             .flat_map(|child| self.enqueue_trie_for_fetching(effect_builder, *child))
             .collect();
+        for child in &missing_children {
+            self.parents_by_missing_child
+                .entry(*child)
+                .or_default()
+                .insert(trie_hash);
+        }
         self.tries_awaiting_children.insert(
             trie_hash,
             TrieAwaitingChildren::new(trie_raw, missing_children),
