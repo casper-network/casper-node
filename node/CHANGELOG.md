@@ -11,12 +11,18 @@ All notable changes to this project will be documented in this file.  The format
 
 ## Unreleased
 
+### Added
+
+- Add `max_parallel_historical_blocks` to the `[block_synchronizer]` config section, the number of historical blocks to sync in parallel. It is optional and defaults to 10.
+
 ### Changed
 
 - Store global state tries received during sync in batches, sharing one transaction and one disk flush.
 - Don't rewrite block headers and finality signatures which are already stored; a node catching up receives them repeatedly.
 - Stop the block synchronizer from continuously repeating global state requests while another one is being processed.
 - Finish and start syncing historical blocks as soon as possible, instead of waiting for `need_next_interval` and `control_logic_default_delay` for every block.
+- Sync several historical blocks and their global states in parallel.
+- Store single finality signatures in batches and without blocking the reactor.
 
 ## 2.2.4
 
