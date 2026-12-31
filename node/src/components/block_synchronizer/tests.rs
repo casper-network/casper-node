@@ -10,6 +10,7 @@ use std::{
 
 use assert_matches::assert_matches;
 use derive_more::From;
+use futures::FutureExt;
 use num_rational::Ratio;
 use rand::{seq::IteratorRandom, Rng};
 
@@ -1783,7 +1784,10 @@ async fn fwd_have_block_body_without_deploys_and_strict_finality_transitions_sta
     );
 
     // Expect a single NeedNext event
-    let events = effects.remove(0).await;
+    let events = effects
+        .remove(0)
+        .now_or_never()
+        .expect("should proceed without waiting for a timer");
     assert_eq!(events.len(), 1);
     assert_matches!(
         events[0],
@@ -3192,7 +3196,10 @@ async fn historical_sync_legacy_block_weak_finality() {
         BlockAcquisitionState::HaveStrictFinalitySignatures(_, _)
     );
 
-    let events = effects.one().await;
+    let events = effects
+        .one()
+        .now_or_never()
+        .expect("should proceed without waiting for a timer");
 
     let event = match events.try_one() {
         Some(event @ Event::Request(BlockSynchronizerRequest::NeedNext)) => event,
@@ -3405,7 +3412,10 @@ async fn historical_sync_legacy_block_any_finality() {
         BlockAcquisitionState::HaveStrictFinalitySignatures(_, _)
     );
 
-    let events = effects.one().await;
+    let events = effects
+        .one()
+        .now_or_never()
+        .expect("should proceed without waiting for a timer");
 
     let event = match events.try_one() {
         Some(event @ Event::Request(BlockSynchronizerRequest::NeedNext)) => event,

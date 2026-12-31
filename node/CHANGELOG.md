@@ -9,6 +9,12 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## Unreleased
+
+### Changed
+
+- Finish and start syncing historical blocks as soon as possible, instead of waiting for `need_next_interval` and `control_logic_default_delay` for every block.
+
 ## 2.2.4
 
 ### Added

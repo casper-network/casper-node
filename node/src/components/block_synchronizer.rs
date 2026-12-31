@@ -693,9 +693,10 @@ impl BlockSynchronizer {
                     } else if let Err(error) = builder.switch_to_have_strict_finality(block_hash) {
                         error!(%error, "BlockSynchronizer: failed to advance acquisition state");
                     } else {
+                        // Nothing to wait for: the block can be finished right away.
                         results.extend(
                             effect_builder
-                                .set_timeout(need_next_interval)
+                                .immediately()
                                 .event(|_| Event::Request(BlockSynchronizerRequest::NeedNext)),
                         );
                     }
