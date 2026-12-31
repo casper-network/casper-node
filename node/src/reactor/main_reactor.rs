@@ -639,7 +639,9 @@ impl reactor::Reactor for MainReactor {
                 // The block accumulator shouldn't concern itself with historical blocks that are
                 // being fetched. If the block is not convertible to the current version it means
                 // that it is surely a historical block.
-                if let Ok(block) = (*block).clone().try_into() {
+                if self.is_only_relevant_for_sync_back(block.height()) {
+                    Effects::new()
+                } else if let Ok(block) = (*block).clone().try_into() {
                     reactor::wrap_effects(
                         MainEvent::BlockAccumulator,
                         self.block_accumulator.handle_event(
@@ -742,6 +744,9 @@ impl reactor::Reactor for MainReactor {
                 // If the signature is not convertible to the current version it means
                 // that it is historical.
                 if let FinalitySignature::V2(sig) = *finality_signature {
+                    if self.is_only_relevant_for_sync_back(sig.block_height()) {
+                        return Effects::new();
+                    }
                     reactor::wrap_effects(
                         MainEvent::BlockAccumulator,
                         self.block_accumulator.handle_event(
@@ -1590,6 +1595,16 @@ impl reactor::Reactor for MainReactor {
 }
 
 impl MainReactor {
+    /// Returns whether data fetched for a block at the given height is only of interest to the
+    /// syncing of historical blocks.
+    ///
+    /// The block accumulator must not be told about these. It only accepts a few unknown blocks per
+    /// peer within some time, so it would end up rejecting the new blocks it is looking for.
+    fn is_only_relevant_for_sync_back(&self, block_height: u64) -> bool {
+        self.state == ReactorState::KeepUp
+            && block_height < self.storage.get_available_block_range().high()
+    }
+
     fn update_validator_weights(
         &mut self,
         effect_builder: EffectBuilder<MainEvent>,
