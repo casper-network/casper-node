@@ -203,6 +203,8 @@ pub(crate) struct MainReactor {
     last_progress: Timestamp,
     attempts: usize,
     idle_tolerance: TimeDiff,
+    /// The next height expected by consensus, and since when the contract runtime is ahead of it.
+    consensus_behind_since: Option<(u64, Timestamp)>,
     control_logic_default_delay: TimeDiff,
     shutdown_for_upgrade_timeout: TimeDiff,
     switched_to_shutdown_for_upgrade: Timestamp,
@@ -1541,6 +1543,7 @@ impl reactor::Reactor for MainReactor {
             last_progress: Timestamp::now(),
             max_attempts: config.node.max_attempts,
             idle_tolerance: config.node.idle_tolerance,
+            consensus_behind_since: None,
             control_logic_default_delay: config.node.control_logic_default_delay,
             trusted_hash,
             validator_matrix,
