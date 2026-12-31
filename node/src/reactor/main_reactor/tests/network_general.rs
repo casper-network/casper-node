@@ -123,6 +123,58 @@ async fn historical_sync_with_era_height_1() {
 }
 
 #[tokio::test]
+async fn historical_sync_does_not_wait_for_timers_between_blocks() {
+    let initial_stakes = InitialStakes::Random { count: 5 };
+    let spec_override = ConfigsOverride {
+        minimum_block_time: "4seconds".parse().unwrap(),
+        minimum_era_height: 10,
+        ..Default::default()
+    };
+    let mut fixture = TestFixture::new(initial_stakes, Some(spec_override)).await;
+    fixture
+        .run_until_consensus_in_era(ERA_ONE, ONE_MIN * 2)
+        .await;
+    let first_in_era = fixture.switch_block(ERA_ZERO).height() + 1;
+    fixture
+        .run_until_block_height(first_in_era + 6, ONE_MIN)
+        .await;
+
+    let secret_key = SecretKey::random(&mut fixture.rng);
+    let trusted_hash = *fixture.highest_complete_block().hash();
+    let (mut config, storage_dir) = fixture.create_node_config(
+        &secret_key,
+        Some(trusted_hash),
+        1,
+        NodeConfigOverride::default(),
+    );
+    config.node.sync_handling = SyncHandling::Genesis;
+    let joiner_id = fixture
+        .add_node(Arc::new(secret_key), config, storage_dir)
+        .await;
+
+    fixture
+        .run_until(
+            move |nodes: &Nodes| nodes[&joiner_id].main_reactor().state == ReactorState::KeepUp,
+            ONE_MIN,
+        )
+        .await;
+    // From now on, the joiner's control logic is as good as asleep.
+    let runner = fixture.network.nodes_mut().get_mut(&joiner_id).unwrap();
+    let reactor = runner.reactor_mut().inner_mut().inner_mut();
+    reactor.control_logic_default_delay = TimeDiff::from_seconds(3600);
+    let lowest = reactor.storage.get_available_block_range().low();
+    assert!(lowest > first_in_era + 3, "the joiner is already done");
+
+    // All blocks in this era can be synced without another sync leap.
+    fixture
+        .run_until(
+            node_has_lowest_available_block_at_or_below_height(first_in_era, joiner_id),
+            ONE_MIN,
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn should_not_historical_sync_no_sync_node() {
     let initial_stakes = InitialStakes::Random { count: 5 };
     let spec_override = ConfigsOverride {

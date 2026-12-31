@@ -18,6 +18,7 @@ pub(crate) mod specimen;
 pub(crate) mod stacked_serde;
 pub(crate) mod umask;
 pub mod work_queue;
+pub(crate) mod write_queue;
 
 use std::{
     fmt::{self, Debug, Display, Formatter},

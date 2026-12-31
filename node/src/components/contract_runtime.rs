@@ -33,7 +33,8 @@ use casper_storage::{
     data_access_layer::{
         AddressableEntityRequest, AddressableEntityResult, DataAccessLayer,
         EntryPointExistsRequest, ExecutionResultsChecksumRequest, FlushRequest, FlushResult,
-        GenesisRequest, GenesisResult, ProtocolUpgradeRequest, ProtocolUpgradeResult, TrieRequest,
+        GenesisRequest, GenesisResult, ProtocolUpgradeRequest, ProtocolUpgradeResult,
+        PutTrieRequest, PutTrieResult, TrieRequest,
     },
     global_state::{
         state::{lmdb::LmdbGlobalState, CommitProvider, StateProvider},
@@ -58,12 +59,12 @@ use crate::{
         },
         incoming::{TrieDemand, TrieRequest as TrieRequestMessage, TrieRequestIncoming},
         requests::{ContractRuntimeRequest, NetworkRequest, StorageRequest},
-        EffectBuilder, EffectExt, Effects,
+        EffectBuilder, EffectExt, Effects, Responder,
     },
     fatal,
     protocol::Message,
     types::{TrieOrChunk, TrieOrChunkId},
-    utils::stacked_serde::deserialize_bincode_with_stack,
+    utils::{stacked_serde::deserialize_bincode_with_stack, write_queue::WriteQueue},
     NodeRng,
 };
 pub(crate) use config::Config;
@@ -86,6 +87,13 @@ const COMPONENT_NAME: &str = "contract_runtime";
 pub(crate) const APPROVALS_CHECKSUM_NAME: &str = "approvals_checksum";
 pub(crate) const EXECUTION_RESULTS_CHECKSUM_NAME: &str = "execution_results_checksum";
 
+/// A trie waiting to be stored.
+struct PendingTrie {
+    request: PutTrieRequest,
+    responder: Responder<PutTrieResult>,
+    received: Instant,
+}
+
 /// The contract runtime components.
 #[derive(DataSize)]
 pub(crate) struct ContractRuntime {
@@ -102,6 +110,8 @@ pub(crate) struct ContractRuntime {
     chainspec: Arc<Chainspec>,
     #[data_size(skip)]
     data_access_layer: Arc<DataAccessLayer<LmdbGlobalState>>,
+    #[data_size(skip)]
+    trie_writes: Arc<WriteQueue<PendingTrie>>,
     current_gas_price: EraPrice,
     /// Selected protocol package directory, separate from the global-state database.
     protocol_dir: PathBuf,
@@ -196,6 +206,7 @@ impl ContractRuntime {
             exec_queue: Default::default(),
             chainspec,
             data_access_layer,
+            trie_writes: Default::default(),
             current_gas_price,
         })
     }
@@ -593,19 +604,50 @@ impl ContractRuntime {
                 responder,
             } => {
                 trace!(?put_trie_request, "put trie request");
+                if !self.trie_writes.enqueue(PendingTrie {
+                    request: put_trie_request,
+                    responder,
+                    received: Instant::now(),
+                }) {
+                    // The active writer will pick it up.
+                    return Effects::new();
+                }
                 let metrics = Arc::clone(&self.metrics);
                 let data_access_layer = Arc::clone(&self.data_access_layer);
+                let trie_writes = Arc::clone(&self.trie_writes);
                 async move {
-                    let start = Instant::now();
-                    let result = data_access_layer.put_trie(put_trie_request);
-                    let flush_req = FlushRequest::new();
-                    // PERF: consider flushing periodically.
-                    if let FlushResult::Failure(gse) = data_access_layer.flush(flush_req) {
-                        fatal!(effect_builder, "error flushing data environment {:?}", gse).await;
+                    while let Some(batch) = trie_writes.next_batch() {
+                        let mut requests = Vec::with_capacity(batch.len());
+                        let mut waiting = Vec::with_capacity(batch.len());
+                        for pending in batch {
+                            requests.push(pending.request);
+                            waiting.push((pending.responder, pending.received));
+                        }
+                        let data_access_layer = Arc::clone(&data_access_layer);
+                        let write = move || {
+                            let results = data_access_layer.state().put_tries(requests);
+                            let flush_result = data_access_layer.flush(FlushRequest::new());
+                            (results, flush_result)
+                        };
+                        let (results, flush_result) = match tokio::task::spawn_blocking(write).await
+                        {
+                            Ok(output) => output,
+                            Err(error) => {
+                                fatal!(effect_builder, "failed to store tries: {}", error).await;
+                                return;
+                            }
+                        };
+                        if let FlushResult::Failure(gse) = flush_result {
+                            fatal!(effect_builder, "error flushing data environment {:?}", gse)
+                                .await;
+                        }
+                        // Only report tries as stored once they are safely on disk.
+                        for (result, (responder, received)) in results.into_iter().zip(waiting) {
+                            metrics.put_trie.observe(received.elapsed().as_secs_f64());
+                            trace!(?result, "put trie response");
+                            responder.respond(result).await;
+                        }
                     }
-                    metrics.put_trie.observe(start.elapsed().as_secs_f64());
-                    trace!(?result, "put trie response");
-                    responder.respond(result).await
                 }
                 .ignore()
             }

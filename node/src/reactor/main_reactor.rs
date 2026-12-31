@@ -203,6 +203,8 @@ pub(crate) struct MainReactor {
     last_progress: Timestamp,
     attempts: usize,
     idle_tolerance: TimeDiff,
+    /// The next height expected by consensus, and since when the contract runtime is ahead of it.
+    consensus_behind_since: Option<(u64, Timestamp)>,
     control_logic_default_delay: TimeDiff,
     shutdown_for_upgrade_timeout: TimeDiff,
     switched_to_shutdown_for_upgrade: Timestamp,
@@ -544,11 +546,20 @@ impl reactor::Reactor for MainReactor {
                 self.block_accumulator
                     .handle_event(effect_builder, rng, request.into()),
             ),
-            MainEvent::BlockSynchronizer(event) => reactor::wrap_effects(
-                MainEvent::BlockSynchronizer,
-                self.block_synchronizer
-                    .handle_event(effect_builder, rng, event),
-            ),
+            MainEvent::BlockSynchronizer(event) => {
+                let is_header_fetched =
+                    matches!(event, block_synchronizer::Event::BlockHeaderFetched(Ok(_)));
+                let mut effects = reactor::wrap_effects(
+                    MainEvent::BlockSynchronizer,
+                    self.block_synchronizer
+                        .handle_event(effect_builder, rng, event),
+                );
+                if is_header_fetched {
+                    // Now that we know its parent, we may be able to sync that one in parallel.
+                    effects.extend(self.continue_sync_back(effect_builder, rng));
+                }
+                effects
+            }
             MainEvent::BlockSynchronizerRequest(req) => reactor::wrap_effects(
                 MainEvent::BlockSynchronizer,
                 self.block_synchronizer
@@ -639,7 +650,9 @@ impl reactor::Reactor for MainReactor {
                 // The block accumulator shouldn't concern itself with historical blocks that are
                 // being fetched. If the block is not convertible to the current version it means
                 // that it is surely a historical block.
-                if let Ok(block) = (*block).clone().try_into() {
+                if self.is_only_relevant_for_sync_back(block.height()) {
+                    Effects::new()
+                } else if let Ok(block) = (*block).clone().try_into() {
                     reactor::wrap_effects(
                         MainEvent::BlockAccumulator,
                         self.block_accumulator.handle_event(
@@ -742,6 +755,9 @@ impl reactor::Reactor for MainReactor {
                 // If the signature is not convertible to the current version it means
                 // that it is historical.
                 if let FinalitySignature::V2(sig) = *finality_signature {
+                    if self.is_only_relevant_for_sync_back(sig.block_height()) {
+                        return Effects::new();
+                    }
                     reactor::wrap_effects(
                         MainEvent::BlockAccumulator,
                         self.block_accumulator.handle_event(
@@ -1536,6 +1552,7 @@ impl reactor::Reactor for MainReactor {
             last_progress: Timestamp::now(),
             max_attempts: config.node.max_attempts,
             idle_tolerance: config.node.idle_tolerance,
+            consensus_behind_since: None,
             control_logic_default_delay: config.node.control_logic_default_delay,
             trusted_hash,
             validator_matrix,
@@ -1590,6 +1607,16 @@ impl reactor::Reactor for MainReactor {
 }
 
 impl MainReactor {
+    /// Returns whether data fetched for a block at the given height is only of interest to the
+    /// syncing of historical blocks.
+    ///
+    /// The block accumulator must not be told about these. It only accepts a few unknown blocks per
+    /// peer within some time, so it would end up rejecting the new blocks it is looking for.
+    fn is_only_relevant_for_sync_back(&self, block_height: u64) -> bool {
+        self.state == ReactorState::KeepUp
+            && block_height < self.storage.get_available_block_range().high()
+    }
+
     fn update_validator_weights(
         &mut self,
         effect_builder: EffectBuilder<MainEvent>,
@@ -2018,6 +2045,10 @@ impl MainReactor {
                 )),
             ),
         ));
+
+        if matches!(meta_block, MetaBlock::Historical(_)) {
+            effects.extend(self.continue_sync_back(effect_builder, rng));
+        }
 
         effects
     }

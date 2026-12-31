@@ -82,7 +82,7 @@ use crate::{
         announcements::FatalAnnouncement,
         incoming::{NetRequest, NetRequestIncoming},
         requests::{MarkBlockCompletedRequest, NetworkRequest, StorageRequest},
-        EffectBuilder, EffectExt, Effects,
+        EffectBuilder, EffectExt, Effects, Responder,
     },
     fatal,
     protocol::Message,
@@ -91,7 +91,10 @@ use crate::{
         BlockWithMetadata, ExecutableBlock, LegacyDeploy, MaxTtl, NodeId, NodeRng, SyncLeap,
         SyncLeapIdentifier, VariantMismatch,
     },
-    utils::{display_error, stacked_serde::deserialize_bincode_with_stack, WithDir},
+    utils::{
+        display_error, stacked_serde::deserialize_bincode_with_stack, write_queue::WriteQueue,
+        WithDir,
+    },
 };
 
 use crate::types::transaction::ProposedTransaction;
@@ -125,6 +128,9 @@ pub struct Storage {
     root: PathBuf,
     /// Block store.
     block_store: LmdbBlockStore,
+    /// Finality signatures waiting to be stored.
+    #[data_size(skip)]
+    signature_writes: Arc<WriteQueue<(Box<FinalitySignature>, Responder<bool>)>>,
     /// Runs of completed blocks known in storage.
     completed_blocks: DisjointSequences,
     /// The activation point era of the current protocol version.
@@ -235,7 +241,7 @@ where
                         info!("Storage: skipping initialization, already initialized");
                         Ok(Effects::new())
                     }
-                    Event::StorageRequest(req) => self.handle_storage_request(*req),
+                    Event::StorageRequest(req) => self.handle_storage_request(effect_builder, *req),
                     Event::NetRequestIncoming(ref incoming) => {
                         match self.handle_net_request_incoming::<REv>(effect_builder, incoming) {
                             Ok(effects) => Ok(effects),
@@ -358,6 +364,7 @@ impl Storage {
         Ok(Self {
             root,
             block_store,
+            signature_writes: Default::default(),
             completed_blocks: Default::default(),
             activation_era,
             key_block_height_for_activation_point: None,
@@ -697,13 +704,20 @@ impl Storage {
     }
 
     /// Handles a storage request.
-    fn handle_storage_request(
+    fn handle_storage_request<REv>(
         &mut self,
+        effect_builder: EffectBuilder<REv>,
         req: StorageRequest,
-    ) -> Result<Effects<Event>, FatalStorageError> {
+    ) -> Result<Effects<Event>, FatalStorageError>
+    where
+        REv: From<FatalAnnouncement> + Send,
+    {
         // Note: Database IO is handled in a blocking fashion on purpose throughout this function.
         // The rationale is that long IO operations are very rare and cache misses frequent, so on
         // average the actual execution time will be very low.
+        //
+        // The exception are single finality signatures: there is one per validator and block, and
+        // waiting for the disk after each of them takes a considerable part of the reactor's time.
         Ok(match req {
             StorageRequest::PutBlock { block, responder } => {
                 self.block_store.put_block(&block)?;
@@ -917,9 +931,39 @@ impl Storage {
             StorageRequest::PutFinalitySignature {
                 signature,
                 responder,
-            } => responder
-                .respond(self.block_store.put_finality_signature(&signature)?)
-                .ignore(),
+            } => {
+                if !self.signature_writes.enqueue((signature, responder)) {
+                    // The active writer will pick it up.
+                    return Ok(Effects::new());
+                }
+                let signature_writes = Arc::clone(&self.signature_writes);
+                let block_store = self.block_store.clone();
+                async move {
+                    while let Some(batch) = signature_writes.next_batch() {
+                        let (signatures, responders): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+                        let mut block_store = block_store.clone();
+                        let write = move || {
+                            block_store.put_finality_signatures(signatures.iter().map(Box::as_ref))
+                        };
+                        let results = match tokio::task::spawn_blocking(write).await {
+                            Ok(Ok(results)) => results,
+                            Ok(Err(error)) => {
+                                fatal!(effect_builder, "storage error: {}", error).await;
+                                return;
+                            }
+                            Err(error) => {
+                                fatal!(effect_builder, "failed to store signatures: {}", error)
+                                    .await;
+                                return;
+                            }
+                        };
+                        for (result, responder) in results.into_iter().zip(responders) {
+                            responder.respond(result).await;
+                        }
+                    }
+                }
+                .ignore()
+            }
             StorageRequest::GetBlockSignature {
                 block_hash,
                 public_key,
@@ -1371,6 +1415,12 @@ impl Storage {
             Some(&seq) => seq.into(),
             None => AvailableBlockRange::RANGE_0_0,
         }
+    }
+
+    /// Returns whether everything belonging to the block at the given height is stored, even if it is
+    /// not part of the available block range yet.
+    pub(crate) fn is_block_complete(&self, block_height: u64) -> bool {
+        self.completed_blocks.contains(block_height)
     }
 
     pub(crate) fn get_highest_orphaned_block_header(&self) -> HighestOrphanedBlockResult {

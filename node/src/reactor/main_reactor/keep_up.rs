@@ -20,10 +20,14 @@ use crate::{
     effect::{
         requests::BlockSynchronizerRequest, EffectBuilder, EffectExt, EffectResultExt, Effects,
     },
-    reactor::main_reactor::{MainEvent, MainReactor},
+    fatal,
+    reactor::main_reactor::{MainEvent, MainReactor, ReactorState},
     types::{GlobalStatesMetadata, MaxTtl, SyncLeap, SyncLeapIdentifier},
     NodeRng,
 };
+
+/// How far beyond the highest orphaned block to look for historical blocks to be synced in parallel.
+const MAX_SYNC_BACK_LOOKAHEAD: usize = 100;
 
 pub(super) enum KeepUpInstruction {
     Validate(Effects<MainEvent>),
@@ -298,6 +302,26 @@ impl MainReactor {
         }
     }
 
+    /// Starts syncing the next historical block (if any) as soon as that is possible, rather than
+    /// waiting for the next crank to notice.
+    ///
+    /// This must not schedule another crank: every crank schedules its own successor.
+    pub(super) fn continue_sync_back(
+        &mut self,
+        effect_builder: EffectBuilder<MainEvent>,
+        rng: &mut NodeRng,
+    ) -> Effects<MainEvent> {
+        if self.state != ReactorState::KeepUp || self.should_shutdown_for_upgrade() {
+            return Effects::new();
+        }
+        match self.sync_back_keep_up_instruction(effect_builder, rng) {
+            Some(KeepUpInstruction::Do(_, effects)) => effects,
+            Some(KeepUpInstruction::Fatal(msg)) => fatal!(effect_builder, "{}", msg).ignore(),
+            // Anything else is up to the next crank.
+            _ => Effects::new(),
+        }
+    }
+
     fn sync_back_keep_up_instruction(
         &mut self,
         effect_builder: EffectBuilder<MainEvent>,
@@ -556,7 +580,7 @@ impl MainReactor {
     ) -> KeepUpInstruction {
         if self
             .block_synchronizer
-            .register_block_by_hash(parent_hash, true)
+            .register_additional_historical_block(parent_hash)
         {
             // sync the parent_hash block; we get a random sampling of peers to ask.
             // it is possible that we may get a random sampling that do not have the data
@@ -593,8 +617,10 @@ impl MainReactor {
     ) -> Result<Option<SyncBackInstruction>, String> {
         match block_synchronizer_progress {
             BlockSynchronizerProgress::Syncing(_, _, _) => {
-                debug!("KeepUp: still syncing historical block");
-                return Ok(Some(SyncBackInstruction::Syncing));
+                if !self.block_synchronizer.has_capacity_for_historical_block() {
+                    debug!("KeepUp: still syncing historical blocks");
+                    return Ok(Some(SyncBackInstruction::Syncing));
+                }
             }
             BlockSynchronizerProgress::Executing(block_hash, height, _) => {
                 warn!(
@@ -617,7 +643,10 @@ impl MainReactor {
                     return Ok(Some(synched));
                 }
                 let (sync_hash, sync_era) =
-                    self.sync_hash_and_era(&highest_orphaned_block_header)?;
+                    match self.next_sync_back_target(&highest_orphaned_block_header)? {
+                        Some(target) => target,
+                        None => return Ok(Some(SyncBackInstruction::Syncing)),
+                    };
                 debug!(?sync_era, %sync_hash, "KeepUp: historical sync target era and block hash");
 
                 self.validator_matrix
@@ -635,6 +664,61 @@ impl MainReactor {
                 Err("KeepUp: storage is missing historical highest block sequence".to_string())
             }
         }
+    }
+
+    /// Returns the highest historical block which is needed, but not being synced yet.
+    ///
+    /// Returns `None` if there is nothing to do until (some of) the current ones are complete.
+    fn next_sync_back_target(
+        &self,
+        highest_orphaned_block_header: &BlockHeader,
+    ) -> Result<Option<(BlockHash, EraId)>, String> {
+        let (mut block_hash, era_id) = self.sync_hash_and_era(highest_orphaned_block_header)?;
+        if !self
+            .block_synchronizer
+            .is_syncing_historical_block(&block_hash)
+        {
+            return Ok(Some((block_hash, era_id)));
+        }
+
+        // Look further back, as far as we know the headers.  A sync leap provides those of a whole
+        // era.  The distance is limited, so that we don't get too far ahead of a block which can't
+        // be synced; if there is no progress on any of them, this will be detected as a stall.
+        for _ in 0..MAX_SYNC_BACK_LOOKAHEAD {
+            // A header which has just been fetched may not be in storage yet.
+            let maybe_header = match self
+                .storage
+                .read_block_header_by_hash(&block_hash)
+                .map_err(|err| err.to_string())?
+            {
+                Some(block_header) => Some(block_header),
+                None => self.block_synchronizer.historical_block_header(&block_hash),
+            };
+            let Some(block_header) = maybe_header else {
+                return Ok(None);
+            };
+            if self.synched(&block_header)?.is_some() {
+                return Ok(None);
+            }
+            let era_id = block_header.era_id();
+            if era_id.is_genesis() && !self.validator_matrix.has_era(&era_id) {
+                // This needs special treatment, see `sync_hash_and_era`.
+                return Ok(None);
+            }
+            let (parent_hash, parent_era_id) = self.sync_hash_and_era(&block_header)?;
+            let is_parent_complete = self
+                .storage
+                .is_block_complete(block_header.height().saturating_sub(1));
+            if !is_parent_complete
+                && !self
+                    .block_synchronizer
+                    .is_syncing_historical_block(&parent_hash)
+            {
+                return Ok(Some((parent_hash, parent_era_id)));
+            }
+            block_hash = parent_hash;
+        }
+        Ok(None)
     }
 
     fn synched(

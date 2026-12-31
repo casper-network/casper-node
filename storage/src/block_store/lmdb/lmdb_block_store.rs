@@ -225,6 +225,12 @@ impl LmdbBlockStore {
     /// Stores a header and publishes its hash to the recent history cache.
     pub fn put_block_header(&mut self, header: &BlockHeader) -> Result<BlockHash, BlockStoreError> {
         let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
+        // A node which is catching up receives the same headers over and over again. Every commit
+        // waits for the disk, so don't write what is already stored.
+        let hash = header.block_hash();
+        if self.block_header_exists(&txn, &hash)? {
+            return Ok(hash);
+        }
         let hash = self.write_block_header(&mut txn, header)?;
         self.commit_with_recent_hashes(txn, [(header.height(), hash)])?;
         Ok(hash)
@@ -689,9 +695,14 @@ impl LmdbBlockStore {
         let signatures = match self.get_block_signatures(&txn, signatures.block_hash())? {
             None => signatures,
             Some(mut stored) => {
+                let stored_count = stored.len();
                 if let Err(error) = stored.merge(signatures) {
                     error!(%error, "failed to put block signatures");
                     return Ok(false);
+                }
+                if stored.len() == stored_count {
+                    // All of them are already stored.
+                    return Ok(true);
                 }
                 stored
             }
@@ -706,34 +717,61 @@ impl LmdbBlockStore {
         &mut self,
         signature: &FinalitySignature,
     ) -> Result<bool, BlockStoreError> {
+        let results = self.put_finality_signatures([signature])?;
+        Ok(results == [true])
+    }
+
+    /// Stores finality signatures in one transaction.
+    ///
+    /// The results are in the order of `signatures`; each is false if the version of the signature
+    /// conflicts with the record.
+    pub fn put_finality_signatures<'a>(
+        &mut self,
+        signatures: impl IntoIterator<Item = &'a FinalitySignature>,
+    ) -> Result<Vec<bool>, BlockStoreError> {
         let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
-        let mut signatures = match self.get_block_signatures(&txn, signature.block_hash())? {
-            Some(signatures) => signatures,
-            None => match signature {
-                FinalitySignature::V1(signature) => {
-                    BlockSignaturesV1::new(*signature.block_hash(), signature.era_id()).into()
+        let mut results = vec![];
+        // The records of all the blocks involved, and whether they have changed.
+        let mut records: BTreeMap<BlockHash, (BlockSignatures, bool)> = BTreeMap::new();
+        for signature in signatures {
+            let (record, is_changed) = match records.entry(*signature.block_hash()) {
+                btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                btree_map::Entry::Vacant(entry) => {
+                    let stored = self.get_block_signatures(&txn, signature.block_hash())?;
+                    entry.insert((stored.unwrap_or_else(|| no_signatures(signature)), false))
                 }
-                FinalitySignature::V2(signature) => BlockSignaturesV2::new(
-                    *signature.block_hash(),
-                    signature.block_height(),
-                    signature.era_id(),
-                    signature.chain_name_hash(),
-                )
-                .into(),
-            },
-        };
-        match (&mut signatures, signature) {
-            (BlockSignatures::V1(signatures), FinalitySignature::V1(signature)) => {
-                signatures.insert_signature(signature.public_key().clone(), *signature.signature());
+            };
+            if record.finality_signature(signature.public_key()).as_ref() == Some(signature) {
+                // It is already stored.
+                results.push(true);
+                continue;
             }
-            (BlockSignatures::V2(signatures), FinalitySignature::V2(signature)) => {
-                signatures.insert_signature(signature.public_key().clone(), *signature.signature());
+            match (record, signature) {
+                (BlockSignatures::V1(record), FinalitySignature::V1(signature)) => {
+                    record.insert_signature(signature.public_key().clone(), *signature.signature());
+                }
+                (BlockSignatures::V2(record), FinalitySignature::V2(signature)) => {
+                    record.insert_signature(signature.public_key().clone(), *signature.signature());
+                }
+                _ => {
+                    results.push(false);
+                    continue;
+                }
             }
-            _ => return Ok(false),
+            *is_changed = true;
+            results.push(true);
         }
-        self.write_finality_signatures(&mut txn, &signatures)?;
-        txn.commit().map_err(commit_error)?;
-        Ok(true)
+        let mut changed = records
+            .into_values()
+            .filter_map(|(record, is_changed)| is_changed.then_some(record))
+            .peekable();
+        if changed.peek().is_some() {
+            for record in changed {
+                self.write_finality_signatures(&mut txn, &record)?;
+            }
+            txn.commit().map_err(commit_error)?;
+        }
+        Ok(results)
     }
 
     /// Deletes the signature records for the supplied blocks in one transaction.
@@ -2092,12 +2130,29 @@ fn apply_finalized_approvals((transaction, approvals): TransactionWithApprovals)
     }
 }
 
+/// Returns an empty record for the block signed by the given signature.
+fn no_signatures(signature: &FinalitySignature) -> BlockSignatures {
+    match signature {
+        FinalitySignature::V1(signature) => {
+            BlockSignaturesV1::new(*signature.block_hash(), signature.era_id()).into()
+        }
+        FinalitySignature::V2(signature) => BlockSignaturesV2::new(
+            *signature.block_hash(),
+            signature.block_height(),
+            signature.era_id(),
+            signature.chain_name_hash(),
+        )
+        .into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use casper_types::{
-        global_state::TrieMerkleProof, testing::TestRng, BlockHeaderV2, CLValue, EraEndV2, Key,
-        ProtocolVersion, PublicKey, SecretKey, StoredValue, TestBlockBuilder, Timestamp,
+        global_state::TrieMerkleProof, testing::TestRng, BlockHeaderV2, CLValue, ChainNameDigest,
+        EraEndV2, FinalitySignatureV1, FinalitySignatureV2, Key, ProtocolVersion, PublicKey,
+        SecretKey, StoredValue, TestBlockBuilder, Timestamp,
     };
     use once_cell::sync::OnceCell;
     use rand::Rng;
@@ -2130,6 +2185,44 @@ mod tests {
             None,
             OnceCell::new(),
         ))
+    }
+
+    #[test]
+    fn put_finality_signatures_stores_a_batch_in_one_transaction() {
+        let mut store = LmdbBlockStore::new_temporary(64 * 1024 * 1024).unwrap();
+        let mut rng = TestRng::new();
+        let hashes = [BlockHash::random(&mut rng), BlockHash::random(&mut rng)];
+        let chain_name_hash = ChainNameDigest::from_chain_name("test");
+        let keys = [SecretKey::random(&mut rng), SecretKey::random(&mut rng)];
+        let v2 = |hash, key| -> FinalitySignature {
+            FinalitySignatureV2::create(hash, 7, EraId::new(1), chain_name_hash, key).into()
+        };
+        let first = v2(hashes[0], &keys[0]);
+        store.put_finality_signature(&first).unwrap();
+
+        let conflicting: FinalitySignature =
+            FinalitySignatureV1::create(hashes[0], EraId::new(1), &keys[1]).into();
+        let batch = [
+            first.clone(),
+            v2(hashes[1], &keys[0]),
+            conflicting,
+            v2(hashes[0], &keys[1]),
+            v2(hashes[1], &keys[1]),
+        ];
+        let last_transaction = |store: &LmdbBlockStore| store.env.info().unwrap().last_txnid();
+        let before = last_transaction(&store);
+        let results = store.put_finality_signatures(&batch).unwrap();
+        assert_eq!(results, vec![true, true, false, true, true]);
+        assert_eq!(last_transaction(&store), before + 1);
+        for hash in hashes {
+            let txn = store.env.begin_ro_txn().unwrap();
+            let stored = store.get_block_signatures(&txn, &hash).unwrap().unwrap();
+            assert_eq!(stored.len(), 2);
+        }
+
+        // Nothing is written if nothing is new.
+        store.put_finality_signatures(&batch).unwrap();
+        assert_eq!(last_transaction(&store), before + 1);
     }
 
     #[test]

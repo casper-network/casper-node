@@ -3423,3 +3423,81 @@ fn make_executable_block_applies_finalized_approvals() {
          not stall by returning None"
     );
 }
+
+#[test]
+fn should_not_write_headers_and_signatures_which_are_already_stored() {
+    fn last_write(harness: &ComponentHarness<UnitTestEvent>) -> usize {
+        lmdb::Environment::new()
+            .set_flags(lmdb::EnvironmentFlags::NO_SUB_DIR)
+            .set_max_dbs(64)
+            .open(&harness.tmp.path().join("storage/test/storage.lmdb"))
+            .unwrap()
+            .info()
+            .unwrap()
+            .last_txnid()
+    }
+
+    fn put_all(
+        harness: &mut ComponentHarness<UnitTestEvent>,
+        storage: &mut Storage,
+        header: &BlockHeader,
+        signatures: &BlockSignatures,
+    ) {
+        let block_header = Box::new(header.clone());
+        let was_stored = harness.send_request(storage, move |responder| {
+            StorageRequest::PutBlockHeader {
+                block_header,
+                responder,
+            }
+            .into()
+        });
+        assert!(was_stored);
+        assert!(put_block_signatures(harness, storage, signatures.clone()));
+        for signature in signatures.finality_signatures() {
+            assert!(put_finality_signature(
+                harness,
+                storage,
+                Box::new(signature)
+            ));
+        }
+    }
+
+    let mut harness = ComponentHarness::default();
+    let block = TestBlockBuilder::new().build(&mut harness.rng);
+    let header = Block::from(block.clone()).clone_header();
+    let signatures = |rng: &mut TestRng| {
+        random_signatures(
+            rng,
+            *block.hash(),
+            block.height(),
+            block.era_id(),
+            ChainNameDigest::from_chain_name("test"),
+        )
+    };
+    let first = signatures(&mut harness.rng);
+
+    let mut storage = storage_fixture(&harness);
+    put_all(&mut harness, &mut storage, &header, &first);
+    drop(storage);
+    let after_first = last_write(&harness);
+
+    // Opening the storage may write, so measure that separately.
+    drop(storage_fixture(&harness));
+    let writes_to_open = last_write(&harness) - after_first;
+
+    let mut storage = storage_fixture(&harness);
+    put_all(&mut harness, &mut storage, &header, &first);
+    drop(storage);
+    assert_eq!(last_write(&harness), after_first + 2 * writes_to_open);
+
+    // New signatures must still be added to the known ones.
+    let mut second = signatures(&mut harness.rng);
+    let mut storage = storage_fixture(&harness);
+    put_all(&mut harness, &mut storage, &header, &second);
+    second.merge(first).unwrap();
+    assert_signatures(
+        &storage,
+        *block.hash(),
+        second.finality_signatures().collect(),
+    );
+}
