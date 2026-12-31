@@ -685,36 +685,38 @@ impl MainReactor {
         // era.  The distance is limited, so that we don't get too far ahead of a block which can't
         // be synced; if there is no progress on any of them, this will be detected as a stall.
         for _ in 0..MAX_SYNC_BACK_LOOKAHEAD {
-            let Some(block_header) = self
+            // A header which has just been fetched may not be in storage yet.
+            let maybe_header = match self
                 .storage
                 .read_block_header_by_hash(&block_hash)
                 .map_err(|err| err.to_string())?
-            else {
+            {
+                Some(block_header) => Some(block_header),
+                None => self.block_synchronizer.historical_block_header(&block_hash),
+            };
+            let Some(block_header) = maybe_header else {
                 return Ok(None);
             };
             if self.synched(&block_header)?.is_some() {
                 return Ok(None);
             }
-            block_hash = *block_header.parent_hash();
-            let Some(parent_header) = self
-                .storage
-                .read_block_header_by_hash(&block_hash)
-                .map_err(|err| err.to_string())?
-            else {
-                return Ok(None);
-            };
-            let era_id = parent_header.era_id();
+            let era_id = block_header.era_id();
             if era_id.is_genesis() && !self.validator_matrix.has_era(&era_id) {
                 // This needs special treatment, see `sync_hash_and_era`.
                 return Ok(None);
             }
-            if !self
-                .block_synchronizer
-                .is_syncing_historical_block(&block_hash)
-                && !self.storage.is_block_complete(parent_header.height())
+            let (parent_hash, parent_era_id) = self.sync_hash_and_era(&block_header)?;
+            let is_parent_complete = self
+                .storage
+                .is_block_complete(block_header.height().saturating_sub(1));
+            if !is_parent_complete
+                && !self
+                    .block_synchronizer
+                    .is_syncing_historical_block(&parent_hash)
             {
-                return Ok(Some((block_hash, era_id)));
+                return Ok(Some((parent_hash, parent_era_id)));
             }
+            block_hash = parent_hash;
         }
         Ok(None)
     }

@@ -216,6 +216,14 @@ impl BlockSynchronizer {
             .any(|builder| builder.block_hash() == *block_hash)
     }
 
+    /// Returns the header of one of the historical blocks being synced, if it is already known.
+    pub(crate) fn historical_block_header(&self, block_hash: &BlockHash) -> Option<BlockHeader> {
+        self.historical
+            .iter()
+            .find(|builder| builder.block_hash() == *block_hash)
+            .and_then(BlockBuilder::maybe_block_header)
+    }
+
     /// Returns whether another historical block can be synced along with the current ones.
     pub(crate) fn has_capacity_for_historical_block(&self) -> bool {
         let unfinished = self.historical.iter().filter(|b| !b.is_finished()).count();

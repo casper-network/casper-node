@@ -203,6 +203,16 @@ impl BlockBuilder {
         self.acquisition_state.maybe_block()
     }
 
+    pub(super) fn maybe_block_header(&self) -> Option<BlockHeader> {
+        match &self.acquisition_state {
+            BlockAcquisitionState::HaveBlockHeader(header, _)
+            | BlockAcquisitionState::HaveWeakFinalitySignatures(header, _) => {
+                Some(header.as_ref().clone())
+            }
+            _ => self.maybe_block().map(|block| block.clone_header()),
+        }
+    }
+
     pub(super) fn block_height(&self) -> Option<u64> {
         self.acquisition_state.block_height()
     }
