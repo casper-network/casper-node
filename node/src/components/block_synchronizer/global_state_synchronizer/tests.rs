@@ -833,3 +833,69 @@ async fn failed_trie_cancels_only_requests_depending_on_it() {
     assert!(good_receiver.await.unwrap().is_ok());
     assert!(global_state_synchronizer.request_states.is_empty());
 }
+
+/// Regression test for https://github.com/casper-network/casper-node/issues/3659, where a request
+/// got stuck if a part of its tries had been fetched for an earlier request which was cancelled.
+#[tokio::test]
+async fn cancelled_request_can_be_resumed_while_another_one_is_active() {
+    let mut rng = TestRng::new();
+    let reactor = MockReactor::new();
+    let mut global_state_synchronizer = GlobalStateSynchronizer::new(10, 2);
+    let root = random_test_trie(&mut rng);
+    let other_root = random_test_trie(&mut rng);
+    let missing_trie = TrieHash(Digest::random(&mut rng));
+    let peers = vec![NodeId::random(&mut rng)];
+    let mut new_request = |root: &TrieRaw| SyncGlobalStateRequest {
+        block_hash: BlockHash::random(&mut rng),
+        state_root_hash: root.hash(),
+        responder: Responder::without_shutdown(oneshot::channel().0),
+    };
+
+    for root in [&root, &other_root] {
+        let _ =
+            global_state_synchronizer.handle_request(new_request(root), reactor.effect_builder());
+    }
+    let _ = global_state_synchronizer
+        .parallel_fetch_with_peers(peers.clone(), reactor.effect_builder());
+
+    // The root is fetched, but its child can't be.
+    let root_hash = TrieHash(root.hash());
+    global_state_synchronizer.in_flight.remove(&root_hash);
+    let _ = global_state_synchronizer.handle_trie_missing_children(
+        reactor.effect_builder(),
+        root_hash,
+        root.clone(),
+        vec![missing_trie],
+    );
+    let _ = global_state_synchronizer
+        .parallel_fetch_with_peers(peers.clone(), reactor.effect_builder());
+    let _ = global_state_synchronizer.handle_fetched_trie(
+        missing_trie,
+        Err(TrieAccumulatorError::Absent(missing_trie.0, 0, vec![])),
+        reactor.effect_builder(),
+    );
+    assert_eq!(global_state_synchronizer.request_states.len(), 1);
+
+    // If it is requested again, we must notice that the child is still missing, and fetch it.
+    let mut effects =
+        global_state_synchronizer.handle_request(new_request(&root), reactor.effect_builder());
+    tokio::spawn(effects.remove(0));
+    reactor.expect_put_trie_request(&root).await;
+    let _ = global_state_synchronizer.handle_put_trie_result(
+        root.hash(),
+        PutTrieResult::Failure(GlobalStateError::MissingTrieNodeChildren(
+            root.hash(),
+            root.clone(),
+            vec![missing_trie.0],
+        )),
+        reactor.effect_builder(),
+    );
+    let _ = global_state_synchronizer.parallel_fetch_with_peers(peers, reactor.effect_builder());
+    assert!(global_state_synchronizer.in_flight.contains(&missing_trie));
+
+    let mut effects =
+        global_state_synchronizer.handle_trie_written(reactor.effect_builder(), missing_trie);
+    assert_eq!(effects.len(), 1);
+    tokio::spawn(effects.remove(0));
+    reactor.expect_put_trie_request(&root).await;
+}
