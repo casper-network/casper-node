@@ -1,4 +1,4 @@
-use casper_types::Timestamp;
+use casper_types::{TimeDiff, Timestamp};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -29,6 +29,52 @@ pub(super) enum ValidateInstruction {
     Fatal(String),
 }
 
+/// How the next block heights expected by consensus and by the contract runtime relate.
+#[derive(Debug, PartialEq, Eq)]
+enum HeightAlignment {
+    Aligned,
+    /// The contract runtime has executed a block which consensus hasn't been notified of yet.
+    AwaitingAnnouncement,
+    Misaligned,
+}
+
+impl HeightAlignment {
+    /// Compares the next heights expected by consensus and by the contract runtime.
+    ///
+    /// The contract runtime moves on to the next height as soon as a block is executed, but
+    /// consensus is only notified once that block has been stored and announced. Until then, the
+    /// contract runtime is expected to be one block ahead.
+    ///
+    /// `behind_since` keeps track of when consensus was first seen to be behind, and at which
+    /// height. The time since the last block must not be used for this, since it is also long when
+    /// the network resumes after a stall.
+    fn check(
+        next_consensus_height: u64,
+        next_runtime_height: u64,
+        behind_since: &mut Option<(u64, Timestamp)>,
+        now: Timestamp,
+        tolerance: TimeDiff,
+    ) -> Self {
+        // Consensus doesn't expect any particular height until it is notified of a block.
+        if next_consensus_height == 0 || next_consensus_height == next_runtime_height {
+            *behind_since = None;
+            return HeightAlignment::Aligned;
+        }
+        if next_consensus_height.checked_add(1) == Some(next_runtime_height) {
+            let since = match *behind_since {
+                Some((height, since)) if height == next_consensus_height => since,
+                _ => now,
+            };
+            if now.saturating_diff(since) <= tolerance {
+                *behind_since = Some((next_consensus_height, since));
+                return HeightAlignment::AwaitingAnnouncement;
+            }
+        }
+        *behind_since = None;
+        HeightAlignment::Misaligned
+    }
+}
+
 impl MainReactor {
     pub(super) fn validate_instruction(
         &mut self,
@@ -46,13 +92,33 @@ impl MainReactor {
 
         let execution_pre_state = self.contract_runtime.execution_pre_state();
         let next_consensus_height = self.consensus.next_executed_height();
-        if next_consensus_height != 0
-            && next_consensus_height != execution_pre_state.next_block_height()
-        {
-            warn!(
-                "Validate: misalignment of expected block height between consensus and contract runtime"
-            );
-            return ValidateInstruction::CatchUp;
+        let next_runtime_height = execution_pre_state.next_block_height();
+        match HeightAlignment::check(
+            next_consensus_height,
+            next_runtime_height,
+            &mut self.consensus_behind_since,
+            Timestamp::now(),
+            self.idle_tolerance,
+        ) {
+            HeightAlignment::Aligned => {}
+            HeightAlignment::AwaitingAnnouncement => {
+                debug!(
+                    next_consensus_height,
+                    next_runtime_height, "Validate: consensus not notified of executed block yet"
+                );
+                return ValidateInstruction::CheckLater(
+                    "allow time for consensus to be notified of executed block".to_string(),
+                    self.control_logic_default_delay.into(),
+                );
+            }
+            HeightAlignment::Misaligned => {
+                warn!(
+                    next_consensus_height,
+                    next_runtime_height,
+                    "Validate: misalignment of expected block height between consensus and contract runtime"
+                );
+                return ValidateInstruction::CatchUp;
+            }
         }
 
         let queue_depth = self.contract_runtime.queue_depth();
@@ -237,5 +303,86 @@ impl MainReactor {
             create_required_eras
                 .map(|effects| reactor::wrap_effects(MainEvent::Consensus, effects)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOLERANCE_SECS: u32 = 60;
+
+    fn check(
+        next_consensus_height: u64,
+        next_runtime_height: u64,
+        behind_since: &mut Option<(u64, Timestamp)>,
+        now_secs: u32,
+    ) -> HeightAlignment {
+        HeightAlignment::check(
+            next_consensus_height,
+            next_runtime_height,
+            behind_since,
+            Timestamp::zero() + TimeDiff::from_seconds(now_secs),
+            TimeDiff::from_seconds(TOLERANCE_SECS),
+        )
+    }
+
+    #[test]
+    fn should_be_aligned_if_heights_match_or_consensus_has_no_expectation() {
+        let mut since = None;
+        assert_eq!(check(10, 10, &mut since, 0), HeightAlignment::Aligned);
+        assert_eq!(check(0, 10, &mut since, 0), HeightAlignment::Aligned);
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn should_wait_for_announcement_of_executed_block() {
+        let mut since = None;
+        // The first check may be long after the previous block, e.g. if the network was stalled.
+        let start = 10 * TOLERANCE_SECS;
+        assert_eq!(
+            check(10, 11, &mut since, start),
+            HeightAlignment::AwaitingAnnouncement
+        );
+        assert_eq!(
+            check(10, 11, &mut since, start + TOLERANCE_SECS),
+            HeightAlignment::AwaitingAnnouncement
+        );
+        assert_eq!(
+            check(11, 11, &mut since, start + TOLERANCE_SECS + 1),
+            HeightAlignment::Aligned
+        );
+        // This is about the next block, so the time starts over.
+        assert_eq!(
+            check(11, 12, &mut since, start + 2 * TOLERANCE_SECS),
+            HeightAlignment::AwaitingAnnouncement
+        );
+        // The same applies if no check happened to see the heights aligned in between.
+        assert_eq!(
+            check(12, 13, &mut since, start + 4 * TOLERANCE_SECS),
+            HeightAlignment::AwaitingAnnouncement
+        );
+    }
+
+    #[test]
+    fn should_be_misaligned_if_announcement_is_overdue() {
+        let mut since = None;
+        assert_eq!(
+            check(10, 11, &mut since, 0),
+            HeightAlignment::AwaitingAnnouncement
+        );
+        assert_eq!(
+            check(10, 11, &mut since, TOLERANCE_SECS + 1),
+            HeightAlignment::Misaligned
+        );
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn should_be_misaligned_if_runtime_is_behind_or_several_blocks_ahead() {
+        let mut since = None;
+        assert_eq!(check(10, 9, &mut since, 0), HeightAlignment::Misaligned);
+        assert_eq!(check(10, 12, &mut since, 0), HeightAlignment::Misaligned);
+        assert_eq!(since, None);
     }
 }
