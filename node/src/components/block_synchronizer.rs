@@ -985,7 +985,8 @@ impl BlockSynchronizer {
                         hash_being_synced,
                         hash_requested,
                     } => {
-                        warn!(%hash_being_synced, %hash_requested,
+                        // This should never happen, it is handled before getting here.
+                        error!(%hash_being_synced, %hash_requested,
                         "BlockSynchronizer: global state sync is processing another request");
                         (None, Vec::new())
                     }
@@ -996,6 +997,10 @@ impl BlockSynchronizer {
         if let Some(builder) = &mut self.historical {
             if builder.block_hash() != block_hash {
                 debug!(%block_hash, "BlockSynchronizer: not currently synchronizing block");
+                // The current block may have been waiting for the global state synchronizer.
+                if builder.waiting_for_global_state() {
+                    builder.latch_decrement();
+                }
             } else {
                 builder.latch_decrement();
                 if let Some(root_hash) = maybe_root_hash {
@@ -1527,6 +1532,25 @@ impl<REv: ReactorEvent> Component<REv> for BlockSynchronizer {
                 Event::GotExecutionResultsChecksum { block_hash, result } => {
                     self.got_execution_results_checksum(block_hash, result);
                     self.need_next(effect_builder, rng)
+                }
+                // the global state synchronizer is busy with another block; asking again right away
+                // would be refused again, so the builder stays latched until that is finished. the
+                // timeout only matters if we don't get notified about it
+                Event::GlobalStateSynced {
+                    block_hash,
+                    result:
+                        Err(GlobalStateSynchronizerError::ProcessingAnotherRequest {
+                            hash_being_synced,
+                            hash_requested,
+                        }),
+                } => {
+                    debug!(
+                        %block_hash, %hash_being_synced, %hash_requested,
+                        "BlockSynchronizer: global state sync is processing another request"
+                    );
+                    effect_builder
+                        .set_timeout(self.config.latch_reset_interval.into())
+                        .event(|_| Event::Request(BlockSynchronizerRequest::NeedNext))
                 }
                 // historical sync needs to know that global state has been sync'd
                 Event::GlobalStateSynced { block_hash, result } => {

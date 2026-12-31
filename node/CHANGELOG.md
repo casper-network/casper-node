@@ -9,6 +9,14 @@ All notable changes to this project will be documented in this file.  The format
 [comment]: <> (Fixed:      any bug fixes)
 [comment]: <> (Security:   in case of vulnerabilities)
 
+## Unreleased
+
+### Changed
+
+- Store global state tries received during sync in batches, sharing one transaction and one disk flush.
+- Don't rewrite block headers and finality signatures which are already stored; a node catching up receives them repeatedly.
+- Stop the block synchronizer from continuously repeating global state requests while another one is being processed.
+
 ## 2.2.4
 
 ### Added

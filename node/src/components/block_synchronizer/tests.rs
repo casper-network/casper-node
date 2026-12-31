@@ -343,6 +343,91 @@ fn need_next_inner_check(
     assert_eq!(need_next, expected, "{}", msg);
 }
 
+/// Returns a synchronizer whose next step is to get the global state of the block in `test_env`.
+fn synchronizer_needing_global_state(rng: &mut TestRng, test_env: &TestEnv) -> BlockSynchronizer {
+    let block = test_env.block();
+    let validator_matrix = test_env.gen_validator_matrix();
+    let chain_name_hash = validator_matrix.chain_name_hash();
+    let mut block_synchronizer =
+        BlockSynchronizer::new_initialized(rng, validator_matrix, Config::default());
+    block_synchronizer.register_block_by_hash(*block.hash(), true);
+    block_synchronizer.register_peers(*block.hash(), test_env.peers().clone());
+    let builder = block_synchronizer.historical.as_mut().unwrap();
+    builder
+        .register_block_header(block.clone_header(), None)
+        .unwrap();
+    builder.register_era_validator_weights(&block_synchronizer.validator_matrix);
+    let keys = test_env.validator_keys();
+    let weak_finality = weak_finality_threshold(keys.len());
+    register_multiple_signatures(
+        builder,
+        block,
+        keys.iter().take(weak_finality),
+        chain_name_hash,
+    );
+    builder.register_block(block.clone(), None).unwrap();
+    register_multiple_signatures(
+        builder,
+        block,
+        keys.iter().skip(weak_finality),
+        chain_name_hash,
+    );
+    block_synchronizer
+}
+
+#[tokio::test]
+async fn should_wait_while_global_state_synchronizer_is_busy() {
+    let mut rng = TestRng::new();
+    let mock_reactor = MockReactor::new();
+    let test_env = TestEnv::random(&mut rng).with_block(
+        TestBlockBuilder::new()
+            .era(1)
+            .random_transactions(1, &mut rng)
+            .build(&mut rng)
+            .into(),
+    );
+    let block = test_env.block();
+    let mut block_synchronizer = synchronizer_needing_global_state(&mut rng, &test_env);
+
+    let events = need_next(&mut rng, &mock_reactor, &mut block_synchronizer, 1).await;
+    for event in events {
+        check_sync_global_state_event(event, block);
+    }
+
+    // The global state of an earlier target is still being fetched, so the request is refused.
+    let earlier_root_hash = Digest::random(&mut rng);
+    let retry_effects = block_synchronizer.handle_event(
+        mock_reactor.effect_builder(),
+        &mut rng,
+        Event::GlobalStateSynced {
+            block_hash: *block.hash(),
+            result: Err(GlobalStateSynchronizerError::ProcessingAnotherRequest {
+                hash_being_synced: earlier_root_hash,
+                hash_requested: *block.state_root_hash(),
+            }),
+        },
+    );
+    assert_eq!(retry_effects.len(), 1, "should only schedule a later retry");
+    need_next(&mut rng, &mock_reactor, &mut block_synchronizer, 0).await;
+
+    // As soon as the earlier one is finished, we should ask again.
+    let earlier_block_hash = BlockHash::random(&mut rng);
+    let mut effects = block_synchronizer.handle_event(
+        mock_reactor.effect_builder(),
+        &mut rng,
+        Event::GlobalStateSynced {
+            block_hash: earlier_block_hash,
+            result: Ok(GlobalStateSynchronizerResponse::new(
+                earlier_root_hash.into(),
+                vec![],
+            )),
+        },
+    );
+    assert_eq!(effects.len(), 1);
+    tokio::spawn(effects.remove(0));
+    check_sync_global_state_event(mock_reactor.crank().await, block);
+}
+
 #[tokio::test]
 async fn global_state_sync_wont_stall_with_bad_peers() {
     let mut rng = TestRng::new();

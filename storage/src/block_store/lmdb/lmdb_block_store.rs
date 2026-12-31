@@ -225,6 +225,12 @@ impl LmdbBlockStore {
     /// Stores a header and publishes its hash to the recent history cache.
     pub fn put_block_header(&mut self, header: &BlockHeader) -> Result<BlockHash, BlockStoreError> {
         let mut txn = self.env.begin_rw_txn().map_err(internal_storage)?;
+        // A node which is catching up receives the same headers over and over again. Every commit
+        // waits for the disk, so don't write what is already stored.
+        let hash = header.block_hash();
+        if self.block_header_exists(&txn, &hash)? {
+            return Ok(hash);
+        }
         let hash = self.write_block_header(&mut txn, header)?;
         self.commit_with_recent_hashes(txn, [(header.height(), hash)])?;
         Ok(hash)
@@ -689,9 +695,14 @@ impl LmdbBlockStore {
         let signatures = match self.get_block_signatures(&txn, signatures.block_hash())? {
             None => signatures,
             Some(mut stored) => {
+                let stored_count = stored.len();
                 if let Err(error) = stored.merge(signatures) {
                     error!(%error, "failed to put block signatures");
                     return Ok(false);
+                }
+                if stored.len() == stored_count {
+                    // All of them are already stored.
+                    return Ok(true);
                 }
                 stored
             }
@@ -722,6 +733,14 @@ impl LmdbBlockStore {
                 .into(),
             },
         };
+        if signatures
+            .finality_signature(signature.public_key())
+            .as_ref()
+            == Some(signature)
+        {
+            // It is already stored.
+            return Ok(true);
+        }
         match (&mut signatures, signature) {
             (BlockSignatures::V1(signatures), FinalitySignature::V1(signature)) => {
                 signatures.insert_signature(signature.public_key().clone(), *signature.signature());

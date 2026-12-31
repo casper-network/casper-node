@@ -117,6 +117,64 @@ impl LmdbGlobalState {
         )
     }
 
+    /// Persists several trie elements in a single transaction.
+    ///
+    /// Results are returned in the order of `requests`. As with `put_trie`, an element is only
+    /// stored if all of its children are already present, which includes children stored earlier in
+    /// the same batch. Nothing in the batch is visible to readers until all of it is committed.
+    pub fn put_tries(&self, requests: Vec<PutTrieRequest>) -> Vec<PutTrieResult> {
+        match self.try_put_tries(&requests) {
+            Ok(results) => results,
+            Err(error) => {
+                // The transaction was rolled back. Retry one by one, so that a single bad element
+                // cannot fail the others.
+                warn!(%error, "failed to store a batch of tries, storing them individually");
+                requests
+                    .into_iter()
+                    .map(|request| self.put_trie(request))
+                    .collect()
+            }
+        }
+    }
+
+    fn try_put_tries(
+        &self,
+        requests: &[PutTrieRequest],
+    ) -> Result<Vec<PutTrieResult>, GlobalStateError> {
+        let mut txn = self.environment.create_read_write_txn()?;
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let bytes = request.raw().inner();
+            let missing = missing_children::<
+                Key,
+                StoredValue,
+                RwTransaction,
+                LmdbTrieStore,
+                GlobalStateError,
+            >(&txn, &self.trie_store, bytes);
+            results.push(match missing {
+                Ok(missing) if missing.is_empty() => {
+                    let hash = put_trie::<
+                        Key,
+                        StoredValue,
+                        RwTransaction,
+                        LmdbTrieStore,
+                        GlobalStateError,
+                    >(&mut txn, &self.trie_store, bytes)?;
+                    PutTrieResult::Success { hash }
+                }
+                Ok(missing) => PutTrieResult::Failure(GlobalStateError::MissingTrieNodeChildren(
+                    Digest::hash_into_chunks_if_necessary(bytes),
+                    request.raw().clone(),
+                    missing,
+                )),
+                Err(error) => PutTrieResult::Failure(error),
+            });
+        }
+        txn.commit()?;
+        Ok(results)
+    }
+
     /// Gets a scratch trie store.
     pub(crate) fn get_scratch_store(&self) -> ScratchTrieStore {
         ScratchTrieStore::new(Arc::clone(&self.trie_store), Arc::clone(&self.environment))
@@ -575,6 +633,60 @@ mod tests {
         let (state, root_hash, _tempdir) = make_temporary_global_state(test_pairs.clone());
         let checkout = state.checkout(root_hash).unwrap().unwrap();
         for (key, value) in test_pairs {
+            assert_eq!(Some(value), checkout.read(&key).unwrap());
+        }
+    }
+
+    #[test]
+    fn put_tries_should_store_only_tries_with_all_children_present() {
+        let (source, root_hash, _source_dir) = make_temporary_global_state(create_test_pairs());
+        let (target, _, _target_dir) = make_temporary_global_state(vec![]);
+        let raw_trie = |hash| {
+            source
+                .trie(TrieRequest::new(hash, None))
+                .into_raw()
+                .unwrap()
+                .unwrap()
+        };
+
+        // All tries under the root, parents first.
+        let mut hashes = vec![root_hash];
+        let mut next = 0;
+        while let Some(hash) = hashes.get(next).copied() {
+            let bytes = raw_trie(hash).into_inner();
+            let trie: Trie<Key, StoredValue> =
+                casper_types::bytesrepr::deserialize_from_slice(&*bytes).unwrap();
+            hashes.extend(trie.iter_children());
+            next += 1;
+        }
+        assert!(hashes.len() > 2);
+        let requests = |hashes: &[Digest]| -> Vec<_> {
+            hashes
+                .iter()
+                .map(|hash| PutTrieRequest::new(raw_trie(*hash)))
+                .collect()
+        };
+
+        // The root comes before its children, so it must be refused.
+        let results = target.put_tries(requests(&hashes[..1]));
+        assert!(matches!(
+            results.as_slice(),
+            [PutTrieResult::Failure(GlobalStateError::MissingTrieNodeChildren(hash, _, missing))]
+                if *hash == root_hash && !missing.is_empty()
+        ));
+        assert!(target.checkout(root_hash).unwrap().is_none());
+
+        // Children first: everything fits in one batch. A malformed trie only fails itself.
+        hashes.reverse();
+        let mut batch = requests(&hashes);
+        batch.insert(0, PutTrieRequest::new(TrieRaw::new(vec![1, 255].into())));
+        let results = target.put_tries(batch);
+        assert!(matches!(results[0], PutTrieResult::Failure(_)));
+        for (result, expected) in results[1..].iter().zip(&hashes) {
+            assert!(matches!(result, PutTrieResult::Success { hash } if hash == expected));
+        }
+        let checkout = target.checkout(root_hash).unwrap().unwrap();
+        for (key, value) in create_test_pairs() {
             assert_eq!(Some(value), checkout.read(&key).unwrap());
         }
     }
